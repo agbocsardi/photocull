@@ -188,6 +188,12 @@ public struct SyncClient: Sendable {
         try saveLedger()
         defer { try? saveLedger() }
 
+        // Two-way decision sync (§7): after the manifest PUT, so the server
+        // session exists, and before any RAW is sent, so a reject the phone
+        // made is already in the Mac sidecar when this same pass decides which
+        // RAWs it still has to upload — and before its safe-to-wipe claim.
+        try await reconcileDecisions(date: date, photos: photos, folder: folder)
+
         let ready = Set(initial.previews)
         for photo in manifest.photos where !ready.contains(photo.stem) {
             try Task.checkCancellation()
@@ -327,12 +333,14 @@ public struct SyncClient: Sendable {
         guard mode != .dev || LibraryMode.devContains(url.path) else { throw Issue("Sync path is outside the DEV library.") }
     }
 
-    private func decode<T: Decodable>(_ path: [String], body: Data? = nil, type: String? = nil,
-                                     offset: Int64? = nil) async throws -> T {
-        try JSONDecoder().decode(T.self, from: await request(path, body: body, type: type, offset: offset))
+    func decode<T: Decodable>(_ path: [String], body: Data? = nil, type: String? = nil,
+                              offset: Int64? = nil, method: String? = nil) async throws -> T {
+        try JSONDecoder().decode(T.self, from: await request(path, body: body, type: type,
+                                                             offset: offset, method: method))
     }
 
-    private func request(_ path: [String], body: Data?, type: String?, offset: Int64? = nil) async throws -> Data {
+    private func request(_ path: [String], body: Data?, type: String?, offset: Int64? = nil,
+                         method: String? = nil) async throws -> Data {
         try Task.checkCancellation()
         let url = path.reduce(origin) { $0.appendingPathComponent($1) }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
@@ -341,7 +349,7 @@ public struct SyncClient: Sendable {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let response: (Data, URLResponse)
         if let body {
-            req.httpMethod = "PUT"
+            req.httpMethod = method ?? "PUT"
             req.setValue(type, forHTTPHeaderField: "Content-Type")
             response = try await session.upload(for: req, from: body)
         } else {
@@ -356,7 +364,7 @@ public struct SyncClient: Sendable {
     }
 
     private struct ServerError: Decodable { let error: String }
-    private struct Issue: LocalizedError {
+    struct Issue: LocalizedError {
         let message: String
         init(_ message: String) { self.message = message }
         var errorDescription: String? { message }

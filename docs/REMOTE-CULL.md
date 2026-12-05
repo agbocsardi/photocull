@@ -93,7 +93,11 @@ When a host cannot serve a preview yet (e.g. a Linux server waiting for a Mac
 preview upload), `preview` carries a `-pending` suffix on `?v=`; once the
 preview arrives it switches to `?v=<etag>`, matching the preview's `ETag`.
 `decision` is always present (`undecided` when unset). `crop` is
-`{"x","y","w","h"}` or null.
+`{"x","y","w","h"}` or null. `stamps` is additive:
+`{"decision": <unix ms>, "rotation": <unix ms>}` carries the sidecar's own
+per-field stamps (§2), so another writer can tell which side last changed a
+field of the shared session (§7). A field without a stamp is omitted, and the
+key is absent when neither has one; a client that does not use it ignores it.
 
 ### GET /api/sessions/{date}/photos/{stem}/preview
 `image/jpeg`, long edge ≤ 2048 px, EXIF orientation already applied, no crop,
@@ -257,14 +261,55 @@ For each date the Mac sends all previews, then all JPGs, then RAWs (including
 unpaired RAW-only stems). For RAW-only photos, the Mac renders and uploads a
 preview via ImageIO when supported; if ImageIO cannot decode that RAW, no
 preview is uploaded and the RAW original is still synced (its preview route
-answers 404). Before RAWs it reads server decisions; it skips RAWs rejected on
-either device (including rejected RAW-only stems) and checks again on
-subsequent passes. It neither writes decisions to the server nor applies server
-decisions locally. Unrejecting a photo makes its RAW eligible again; rejecting
-one never deletes an already-uploaded RAW. Sessions with same-stem same-kind
-duplicates fail the pass rather than reporting "Up to date"; entries that are
-not syncable photos never fail it, they block that session's wipe claim (below)
-and are counted in the status line.
+answers 404). Before RAWs it re-reads the reject set and skips RAWs rejected on
+either device (including rejected RAW-only stems), and checks again on
+subsequent passes. It also reconciles decisions and rotations with the server
+on every pass (next subsection). Unrejecting a photo makes its RAW eligible
+again; rejecting one never deletes an already-uploaded RAW. Sessions with
+same-stem same-kind duplicates fail the pass rather than reporting "Up to
+date"; entries that are not syncable photos never fail it, they block that
+session's wipe claim (below) and are counted in the status line.
+
+### Decisions travel both ways
+
+`decision` and `rotation` are shared state, not upload bookkeeping: the phone
+culls against the server's sidecar, the Mac culls against its own, and each
+pass reconciles the two. Crop and tilt stay Mac-only (§3) — never sent, never
+applied. There is no queue on either side. Per date, after the manifest `PUT`
+(so the server session exists) and **before** any RAW is sent:
+
+1. **Pull** — `GET /api/sessions/{date}` names a stamp for every field (§3).
+   Every field whose server stamp is newer than the Mac's is written into the
+   Mac sidecar through the same locked read→merge→write the embedded API uses
+   (`SessionStore.apply`), so an open session reloads through its sidecar watch
+   and a closed one through the sidebar.
+2. **Push** — every field whose Mac stamp is newer goes out as
+   `POST /api/sessions/{date}/changes` with `at` set to that stamp, at most
+   1,000 changes per request.
+
+Because the whole state is compared every pass and both stores merge by stamp,
+the "offline queue" needs nothing special: edits made while the server was
+unreachable are simply newer local stamps, and the first reachable pass pushes
+them. Repeating a pass is free — nothing is written on either side when the two
+agree, so no Mac sidecar rewrite and no server `rev` change.
+
+The host clamps `at` to its own now + 60 s (§3), so a Mac clock running ahead
+would otherwise keep a higher stamp than the server and re-send the same field
+forever. After a push the Mac therefore adopts the host's stamp for each field
+the host reports back with the value it sent (the `stamps` in the response
+body). A field that comes back with a *different* value was overruled by a
+newer write on the other side; that stamp wins and is pulled like any other.
+Interleaved edits therefore converge on both hosts by the §2 rule alone.
+
+The pull happens before the RAW pass and before the wipe claim is computed, so
+a reject made on the phone is already in the Mac sidecar when this same pass
+decides which RAWs it still has to upload and whether the session is safe to
+wipe. Stems the Mac does not have locally are ignored, never created, and
+`last_index` is never sent or applied in this direction. Fields stamped 0 on
+both sides — values written before this contract had stamps, for example by the
+Go app — are never "newer", so they do not converge on their own; decide the
+photo once on either side to stamp it. A date the host refuses (for example as
+finalized) is skipped for that pass, and the next pass retries it.
 
 ### Per-file state and “safe to wipe”
 
@@ -313,8 +358,9 @@ A file copied into a session folder outside Ingest is not seen until a pass
 runs — and a pass reads the folder again as it finishes, so a copy that lands
 while it runs is counted and blocks instead of being invisible to the claim.
 A decision changed on the server (a phone talking to a home-server host) is
-picked up the same way: the pass re-reads server decisions every pass even when
-no RAW is pending. What lands after the badge is shown waits for the next pass,
+pulled into the Mac sidecar at the start of the pass (see above), and the pass
+re-reads the reject set on both sides at its end even when no RAW is pending.
+What lands after the badge is shown waits for the next pass,
 and the freshness bound limits how long that answer can stand.
 
 The session list marks safe-to-wipe sessions with a shield, and Settings →
