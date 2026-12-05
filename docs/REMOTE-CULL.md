@@ -61,7 +61,10 @@ may already serve another app there).
 
 Errors: `{"error": "<message>"}` with 400 (bad input), 401 (bad or missing
 token), 404 (unknown session or stem), 409 (session locked, e.g. Finalize is
-running: retry later), 500.
+running: retry later; or the request conflicts with the session's state, §8),
+500. One 409 — §7's "this date was finalized on the server" — adds
+`"finalized": true` to that body. The field is optional and absent everywhere
+else, so a client that does not know it keeps seeing an ordinary 409.
 
 `date` must exactly equal a session folder name returned by `GET /api/sessions`.
 `stem` must exactly equal a stem in that session (uppercased). Anything else
@@ -152,6 +155,7 @@ root instead of reading the app's config.
 
 ```
 photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
+                [--trash-retention-days N]
 ```
 
 - **DEV is the default.** Without `--real` the host serves the throwaway dev
@@ -177,6 +181,9 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
 - `--pwa DIR` serves that folder; otherwise `PWAStaticRoot.resolve(mode:)`, the
   same resolution the app uses — a REAL host with no bundled PWA serves the API
   only.
+- `--trash-retention-days N` (default 30, `0` = keep forever) is how long
+  `trash/<date>/` folders from §8 Finalize survive. Checked once at startup,
+  never by a timer.
 - Startup prints the mode, data root, `127.0.0.1:<port>` and the PWA folder (or
   "API only") to stderr. SIGINT/SIGTERM stop the listener cleanly.
 - Exit codes: 2 for a usage error (unknown flag, missing value, bad `--port`,
@@ -208,7 +215,12 @@ settings. The server is designed for one source library per data root.
   `jpg`; RAW-only photos omit `jpg`). Files are immutable: resubmitting a
   manifest is safe, and additional stems or a previously undeclared `jpg`/`raw`
   may be added. Changing a declared file is a 409. Omitting a previously
-  declared photo never deletes anything on the server.
+  declared photo never deletes anything on the server. If a server-side
+  Finalize (§8) already moved this date, the manifest, preview and file PUTs are
+  all a 409 with `"finalized": true`: the session is gone on purpose and must
+  not be recreated. A manifest PUT is written under the session-folder lock as
+  well, so a stem cannot be added between a server-side Finalize's in-lock check
+  and its first move (§8).
 - **GET S** — status of the stored manifest. Both routes return 200 with
   `{"date":"…","previews":["IMG1"],"files":[{"name":"IMG1.JPG","state":"partial","received":42}]}`.
   File states: `missing` (offset 0), `partial` (resume at `received`),
@@ -246,6 +258,16 @@ or same-stem/same-name collision (re-read status before retrying), 413 size
 limit, 422 SHA-256 mismatch (partial is discarded; retry from zero), and 500
 storage or symlink-safety failure. After interruption, GET status (or repeat
 the manifest PUT) and continue from the reported offset.
+
+A date the server answers with `"finalized": true` is skipped for the rest of
+that pass and is not a sync error: every other date still syncs and the pass
+still succeeds. §8 already moved the photos it knew about, and the skip also
+covers photos ingested into that date on the Mac afterwards — they are not
+uploaded either, so re-import them under a new date.
+
+`GET /api/sessions/{date}` for a finalized date is a plain 404 (§8), not one of
+these 409s, so a Finalize that lands in the middle of a pass can fail that one
+pass; the next pass skips the date.
 
 For each date the Mac sends all previews, then all JPGs, then RAWs (including
 unpaired RAW-only stems). For RAW-only photos, the Mac renders and uploads a
@@ -327,13 +349,120 @@ filesystem as the inbox. Only verified originals reach `inbox/<date>/`,
 alongside the regular sidecar. Previews use `.photocull-previews/` as before.
 Both reads and writes refuse symlinked `.photocull-incoming/` or
 `.photocull-previews/` directories (and their date subfolders or files).
-Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` may
-persist until a later server Finalize phase cleans them up; they are safe to
-delete manually when no upload is running. Mac checksum bookkeeping lives in
-`<parent of inbox>/.photocull-sync/`, outside all session folders, and is not a
-substitute for checking the server's status.
+Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` persist
+until a server-side Finalize (§8) empties that date's staging folder; they are
+safe to delete manually when no upload is running. Per-file `.lock` files are
+never unlinked (a retry must contend on the same inode), so a synced date keeps
+an otherwise empty staging folder holding only those locks — inert, because the
+date's finalized marker outlives it.
+Mac checksum bookkeeping lives in `<parent of inbox>/.photocull-sync/`, outside
+all session folders, and is not a substitute for checking the server's status.
 
-## 8. Immich upload (library only)
+`<parent of inbox>/.photocull-finalized/<date>` is the durable record that a
+server-side Finalize moved that date (§8). It is one small JSON file, written as
+soon as the last photo has moved — before the session folder, its sidecar and
+the staging folder go — and it is what makes the 409 above outlive both the
+session folder and a restart. Its folder is flushed after the write, so the
+record survives a power cut with the move. Deleting it puts the date back on the
+uploader's list; recreate it only if you know the archived copy can take another
+pass. If `archive/<date>/` exists but `.photocull-finalized/<date>` does not (a
+crash between the last move and the marker), recreate the marker by hand before
+the Mac syncs again.
+
+## 8. Server-side Finalize
+
+Mac Finalize (`Finalize.swift`) uses the macOS Trash and Apple's image library.
+A `photocull-serve` host runs the plain-file part itself, so a session can be
+finalized next to the photos and their decisions: keepers into the archive,
+rejects into a trash folder of its own.
+
+### POST /api/sessions/{date}/finalize
+Only hosts that register it have it — `photocull-serve`, like §7 — so on the
+Mac's embedded API the path is an ordinary 404.
+
+Body optional: `{"confirm": true}`, or no body at all; anything else – any other
+field, any other value, invalid JSON – is a 400. The field records the client's
+confirmation, it carries no data.
+
+Every refusal is checked under the session lock and before a destination exists
+— in the archive *and* in the host's trash — so a refused finalize moves
+nothing:
+
+- 404: not a session folder of this host (including one that vanished while the
+  request was in flight).
+- 409 `still arriving`: the date has a §7 manifest and at least one declared
+  file is not `complete` yet (still missing, partial, or unverified). The body
+  names the count. Finalizing now would move a subset and delete the sidecar's
+  decisions for the rest, so finish the upload pass first.
+- 409 `undecided`: at least one photo in the session is still **undecided**; the
+  body names the count. The photo set is the one every other route serves: the
+  files on disk (orphan RAWs included) unioned with the manifest's declarations,
+  so a RAW-only stem counts like any other. This is stricter than the Mac, which
+  treats undecided as keep: a phone-driven Finalize must not archive photos the
+  owner never looked at.
+- 409 `collision`: a destination name is already taken in `archive/<date>/`, or
+  a name this run would put in `trash/<date>/` is already there. The Mac
+  suffixes `_2` while the owner watches; a host has nobody to ask, so it refuses
+  — silently renaming an archived photo would be worse.
+- 409 `locked`: another Finalize owns the session lock. Retry later.
+- 500: the move failed, or `trash/` or `trash/<date>/` is not a real directory
+  (a symlink is never followed). The §3 error body carries the safety message; a
+  failed run leaves the recovery record and claims folder Finalize documents, and
+  is never retried automatically.
+
+The checks run under the lock, so the plan cannot change between them and the
+first move. A name that appears in a destination *after* that point (another
+process writing into `archive/<date>/`, or into `trash/<date>/`) makes the move
+fail safely with a 500 and its recovery record: the exclusive rename never
+replaces a file, and nothing is ever renamed around it.
+
+The response is the summary (`GET /api/sessions` shape) of what Finalize moved —
+the whole session, because a date with a manifest only finalizes once all of it
+has arrived: `keep` + `reject` = `total`, `undecided` 0, `status` `complete`.
+Then the date is recorded as finalized (§7's
+`.photocull-finalized/<date>` marker, written as soon as the last photo has moved
+and before the session folder, its sidecar and the staging folder go; a crash in
+that window leaves `archive/<date>/` without a marker, and §7 says how to
+recreate it), so later uploads for it are a 409 with `"finalized": true` instead
+of recreating the session. The session folder is normally gone afterwards, so the
+date no longer appears in `GET /api/sessions`.
+
+A session folder kept for foreign files (step below) is the exception: it still
+exists, holds none of the finalized photos, and is therefore listed again — as
+`empty` with `total` 0 when nothing else is in it, or with a higher `total` when
+a foreign file or a same-stem duplicate photo stayed behind. That row is not a
+resumable session; the date stays finalized for uploads either way.
+
+What moves, where, and with what guarantees:
+
+- Keepers — whole JPG+RAW pairs, and kept orphan RAWs — →
+  `<data root>/archive/<date>/`, byte for byte. Rejects, their RAWs and rejected
+  orphan RAWs → `<data root>/trash/<date>/`; Linux has no Trash, so the server
+  owns one, and `--trash-retention-days` (§6) decides how long it lives. The two
+  policies differ on RAW-only stems: the Mac archives an orphan RAW whatever its
+  decision (`CORE-SPEC.md` §7), while the server sends a RAW-only stem decided
+  `reject` to its trash like any other reject. A rejects-only date therefore
+  leaves an empty `archive/<date>/` behind. `<data root>` is the inbox's parent,
+  exactly like `.photocull-incoming/` and `.photocull-previews/`, so DEV writes
+  under the dev root.
+- The moves are the Mac's: the same session lock (`flock`), claims directory,
+  per-file identity checks, exclusive renames that never replace a destination,
+  recovery record and progress journal, plus one destination inventory per run.
+  A session left with anything besides its sidecar is retained, not deleted.
+- The emptied session folder and its sidecar are removed the way the Mac does
+  it, so nothing but the photos is archived.
+- `<parent of inbox>/.photocull-incoming/<date>/` — manifest, partials,
+  receipts — is emptied once the move succeeded, which is where §7's leftover
+  partials go; its per-file `.lock` files stay, as §7 explains.
+  `.photocull-previews/<date>/` is dropped too: previews are disposable. Both
+  cleanups are best effort; a leftover folder is inert and safe to delete
+  manually.
+- No crop, tilt or rotation is rendered, and no `dump`/exports are written: that
+  needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. A Mac renders edited
+  keepers before upload in a later phase. There is no Immich upload and no eviction
+  of Mac files here.
+
+## 9. Immich upload (library only)
 
 The server's Finalize will end by handing keepers to the owner's own Immich
 instance. That hand-off is a later phase: nothing starts an upload today, and no
@@ -355,7 +484,7 @@ folder under the system temp directory (1 MiB reads) and streamed from disk by
 at once **per client** (a second client has its own two). The spool needs
 temporary space about the size of the largest file, so a host whose `TMPDIR` is
 RAM-backed must point it at a disk
-([HOME-SERVER.md §9](HOME-SERVER.md#9-immich-upload-later-phase)).
+([HOME-SERVER.md §10](HOME-SERVER.md#10-immich-upload-later-phase)).
 
 Dedupe is Immich's, not a second index of our own: the client sends
 `x-immich-checksum`, the base64 SHA-1 of the file (streamed while the body is

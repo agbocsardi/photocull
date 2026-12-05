@@ -75,6 +75,7 @@ private func mapped<T>(_ body: () throws -> T) throws -> T {
         case .badRequest(let message): throw CullBackendError.badRequest(message)
         case .notFound(let message): throw CullBackendError.notFound(message)
         case .conflict(let message): throw CullBackendError.locked(message)
+        case .finalized(let message): throw CullBackendError.finalized(message)
         case .hashMismatch(let message): throw SyncReceiverError.hashMismatch(message)
         case .tooLarge(let message): throw SyncReceiverError.tooLarge(message)
         case .failure(let message): throw CullBackendError.failure(message)

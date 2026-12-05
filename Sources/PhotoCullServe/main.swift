@@ -67,6 +67,8 @@ func run(_ options: ServeOptions) async throws {
     }
 
     let server = CullServer()
+    // Both once, at startup: the retention sweep and the listener.
+    TrashRetention.sweep(cfg: library.cfg, days: options.trashRetentionDays, log: log)
     do {
         try await server.start(host: CullServer.defaultHost,
                                port: options.port,
@@ -75,8 +77,11 @@ func run(_ options: ServeOptions) async throws {
                                backend: CoreCullBackend(cfg: library.cfg,
                                                         hostName: ProcessInfo.processInfo.hostName,
                                                         readsUploads: true),
-                               // This host receives a Mac's library (§7); the app's API does not.
-                               sync: CoreSyncReceiver(cfg: library.cfg))
+                               // This host receives a Mac's library (§7) and
+                               // finalizes sessions where they live (§8); the
+                               // app's API does neither.
+                               sync: CoreSyncReceiver(cfg: library.cfg),
+                               finalize: CoreFinalizer(cfg: library.cfg))
     } catch {
         throw StartupError("could not start the server: \(error)")
     }

@@ -42,15 +42,22 @@ private func descriptorPath(_ fd: Int32, fallback: String) -> String {
     #endif
 }
 
-struct FinalizeSafetyError: LocalizedError {
-    let message: String
+/// A Finalize refusal or failure. Public so a host can map its lock
+/// contention and its strict-destination refusal onto the API's 409
+/// (`docs/REMOTE-CULL.md` §8).
+public struct FinalizeSafetyError: LocalizedError {
+    public let message: String
     /// True when the failure is the cooperative session lock being held
     /// elsewhere; `SessionStore` maps that to `SessionLockedError` (HTTP 409).
-    var lockContention = false
-    init(_ message: String, lockContention: Bool = false) {
+    public var lockContention = false
+    /// True when the opt-in strict-destination policy refused a name that is
+    /// already taken. No destination was touched.
+    public var destinationTaken = false
+    public init(_ message: String, lockContention: Bool = false, destinationTaken: Bool = false) {
         self.message = message; self.lockContention = lockContention
+        self.destinationTaken = destinationTaken
     }
-    var errorDescription: String? { message }
+    public var errorDescription: String? { message }
 }
 
 func finalizePOSIX(_ action: String, code: Int32 = errno) -> Error {
@@ -324,11 +331,50 @@ final class FinalizeRecovery {
     }
 }
 
+/// Everything the session holds, captured under the session lock and before any
+/// destination exists. Handed to `FinalizeHooks.prepare` so a host can refuse a
+/// session without moving a byte (`docs/REMOTE-CULL.md` §8).
+package struct FinalizePreparation {
+    /// The sidecar as Finalize read it.
+    package let session: Session
+    /// Every photo on disk, by uppercased stem: JPG pairs and orphan RAWs. A
+    /// host adds the upload manifest's stems to get the same photo set the
+    /// other API routes serve.
+    package let stems: [String]
+    /// Filenames this run will move to the host's trash: rejected JPGs, their
+    /// RAWs, and (with `rejectOrphanRAWs`) rejected orphan RAWs. Inert for the
+    /// Mac; a host checks them against its trash folder before anything moves.
+    package let rejectedNames: [String]
+}
+
 /// Only per-invocation seams. Production never reads a Trash override from config/environment.
 package struct FinalizeHooks {
     package var boundary: ((String, URL) throws -> Void)?
     package var trash: ((URL) throws -> URL?)?
-    package init(boundary: ((String, URL) throws -> Void)? = nil, trash: ((URL) throws -> URL?)? = nil) {
+    /// Runs after the session lock is taken and the session is scanned, before
+    /// any destination folder is created. Throwing aborts with nothing moved.
+    package var prepare: ((FinalizePreparation) throws -> Void)?
+    /// Opt-in: refuse a destination name that is already taken instead of
+    /// suffixing it with `_2`. Off by default — the Mac suffixes while the
+    /// owner watches; a headless host has nobody to ask.
+    package var strictDestinations: Bool
+    /// Runs once every move succeeded and before the emptied session folder and
+    /// its sidecar are removed. A host writes its durable finalized marker here
+    /// (`docs/REMOTE-CULL.md` §7/§8), so the window between the last move and
+    /// the marker is as small as it can be.
+    package var allMoved: (() throws -> Void)?
+    /// Opt-in: a RAW-only stem decided `reject` goes through the `trash` seam
+    /// like any other reject. Off by default — the Mac archives orphan RAWs
+    /// whatever the decision (`docs/CORE-SPEC.md` §7).
+    package var rejectOrphanRAWs: Bool
+    package init(boundary: ((String, URL) throws -> Void)? = nil,
+                 trash: ((URL) throws -> URL?)? = nil,
+                 prepare: ((FinalizePreparation) throws -> Void)? = nil,
+                 strictDestinations: Bool = false,
+                 allMoved: (() throws -> Void)? = nil,
+                 rejectOrphanRAWs: Bool = false) {
         self.boundary = boundary; self.trash = trash
+        self.prepare = prepare; self.strictDestinations = strictDestinations
+        self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
     }
 }

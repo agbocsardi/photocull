@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-// ImmichClient.swift — the Immich upload client (docs/REMOTE-CULL.md §8).
+// ImmichClient.swift — the Immich upload client (docs/REMOTE-CULL.md §9).
 //
 // Only the two calls a later Finalize hand-off needs: check the server is
 // there, and upload one original. No decoding, no stacking, no metadata edits:

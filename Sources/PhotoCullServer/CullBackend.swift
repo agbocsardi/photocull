@@ -31,6 +31,12 @@ public enum CullBackendError: Error, Sendable, Equatable {
     case notFound(String)
     /// 409 — the session is locked (for example Finalize is running); retry later.
     case locked(String)
+    /// 409 — the request conflicts with the session's current state: photos are
+    /// still undecided, or a destination already holds that name.
+    case conflict(String)
+    /// 409 — a server-side Finalize already moved this date, so no upload for it
+    /// is accepted any more (§7). The body adds `"finalized": true`.
+    case finalized(String)
     /// 500 — the backend failed.
     case failure(String)
 }
@@ -76,6 +82,18 @@ public protocol SyncReceiver: Sendable {
     func storePreview(date: String, stem: String, jpeg: Data) async throws
     /// Opens `name` for writing at `offset`, which must equal the bytes held.
     func beginUpload(date: String, name: String, offset: Int64) async throws -> any SyncUploadSink
+}
+
+/// Finalizes a session where its photos live (docs/REMOTE-CULL.md §8).
+///
+/// Only hosts that own the files hand one to the server, so only
+/// `photocull-serve` has the route: the Mac app keeps finalizing through its
+/// own UI, and its embedded API answers 404 there.
+public protocol SessionFinalizer: Sendable {
+    /// Moves the session's photos as §8 describes and returns the summary of
+    /// what moved (the folder itself is gone afterwards). Validates `date`
+    /// itself, like every other backend call.
+    func finalize(date: String) async throws -> SessionSummary
 }
 
 /// One upload request's destination. Owned by one request; blocking writes.

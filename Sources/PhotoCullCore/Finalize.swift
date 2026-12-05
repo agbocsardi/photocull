@@ -107,6 +107,19 @@ public enum Finalize {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
         try sidecar.verify(input)
+        // Opt-in host policy, under the session lock and before any destination
+        // exists: a host that refuses undecided photos, half-arrived sessions or
+        // taken destination names aborts here with nothing moved.
+        let rejectOrphans = hooks.rejectOrphanRAWs
+        func rejectedOrphan(_ raw: URL) -> Bool {
+            rejectOrphans && session.get(stem(of: raw)) == .reject
+        }
+        try hooks.prepare?(FinalizePreparation(
+            session: session,
+            stems: pairs.map(\.stem) + orphans.map(stem(of:)),
+            rejectedNames: pairs.filter { session.get($0.stem) == .reject }
+                .flatMap { [$0.jpg.lastPathComponent] + ($0.raw.map { [$0.lastPathComponent] } ?? []) }
+                + orphans.filter(rejectedOrphan).map { $0.lastPathComponent }))
         let archiveURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)).appendingPathComponent(date))
         let dumpURL = canonical(dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date))
         try validateOutputs(input: input.url, outputs: dump ? [archiveURL, dumpURL] : [archiveURL])
@@ -127,7 +140,8 @@ public enum Finalize {
             var kind = Plan.Kind.clone, dumpDst: URL?
             if session.get(pair.stem) == .reject { kind = .reject }
             else if dump {
-                let dst = reserveDestination(for: pair.jpg, in: dumpURL, reservations: &reservations)
+                let dst = try planDestination(for: pair.jpg, in: dumpURL, reservations: &reservations,
+                                              strict: hooks.strictDestinations)
                 let crop = cropMode == .applyCrop ? session.crop(for: pair.stem) : nil
                 let tilt = cropMode == .applyCrop ? session.tilt(for: pair.stem) : 0
                 let turns = cropMode == .applyCrop ? session.quarterTurns(for: pair.stem) : 0
@@ -138,12 +152,27 @@ public enum Finalize {
             }
             var jpgDst: URL?, rawDst: URL?
             if case .reject = kind {} else if let raw = pair.raw {
-                let destinations = reservePair(jpg: pair.jpg, raw: raw, in: archiveURL, reservations: &reservations)
+                let destinations = try planPair(jpg: pair.jpg, raw: raw, in: archiveURL,
+                                                reservations: &reservations, strict: hooks.strictDestinations)
                 jpgDst = destinations.jpg; rawDst = destinations.raw
-            } else { jpgDst = reserveDestination(for: pair.jpg, in: archiveURL, reservations: &reservations) }
+            } else {
+                jpgDst = try planDestination(for: pair.jpg, in: archiveURL, reservations: &reservations,
+                                             strict: hooks.strictDestinations)
+            }
             plans.append(Plan(kind: kind, jpg: pair.jpg, raw: pair.raw, dumpDst: dumpDst, jpgDst: jpgDst, rawDst: rawDst))
         }
-        let orphanPlans = orphans.map { ($0, reserveDestination(for: $0, in: archiveURL, reservations: &reservations)) }
+        // Raw-only stems are archived, except under the opt-in host policy that
+        // moves a RAW-only stem decided `reject` to the trash seam too (§8). A
+        // nil destination marks a reject; it has no archive name to reserve.
+        var orphanPlans: [(raw: URL, dst: URL?)] = []
+        for raw in orphans {
+            var dst: URL?
+            if !rejectedOrphan(raw) {
+                dst = try planDestination(for: raw, in: archiveURL, reservations: &reservations,
+                                          strict: hooks.strictDestinations)
+            }
+            orphanPlans.append((raw, dst))
+        }
         let invocation = UUID().uuidString
         let claims = try input.privateDirectory(".photocull-claims-\(invocation)-")
         var record: FinalizeRecovery?
@@ -181,7 +210,9 @@ public enum Finalize {
         }
         for (raw, dst) in orphanPlans {
             recoveryPlans.append(try recoveryPlan(raw, claim: claims.url.appendingPathComponent(raw.lastPathComponent),
-                                                   destination: dst, dump: nil, action: "archive orphan", identity: identities[raw.lastPathComponent]!))
+                                                   destination: dst, dump: nil,
+                                                   action: dst == nil ? "Trash" : "archive orphan",
+                                                   identity: identities[raw.lastPathComponent]!))
         }
         try sidecar.verify(input); try archive.verifyVisible(); try output?.verifyVisible()
         do { record = try FinalizeRecovery(directory: input, claims: claims, invocation: invocation, plans: recoveryPlans) }
@@ -236,13 +267,27 @@ public enum Finalize {
             for (raw, dst) in orphanPlans {
                 try sidecar.verify(input)
                 try claim([raw], input: input, claims: claims, identities: identities, sidecar: sidecar, hooks: hooks)
-                try hooks.boundary?("orphan", dst)
-                try archiveClaimed(raw, to: archive, destination: dst, claims: claims, input: input,
-                                   expected: identities[raw.lastPathComponent]!, hooks: hooks)
-                archived += 1
-                try record!.completed(raw, at: dst, action: "archive orphan")
+                if let dst {
+                    try hooks.boundary?("orphan", dst)
+                    try archiveClaimed(raw, to: archive, destination: dst, claims: claims, input: input,
+                                       expected: identities[raw.lastPathComponent]!, hooks: hooks)
+                    archived += 1
+                    try record!.completed(raw, at: dst, action: "archive orphan")
+                } else {
+                    try hooks.boundary?("rejectRAW", claims.url.appendingPathComponent(raw.lastPathComponent))
+                    try verifyOwned(raw, claims: claims, input: input, expected: identities[raw.lastPathComponent]!)
+                    let owned = claims.url.appendingPathComponent(raw.lastPathComponent)
+                    let destination: URL?
+                    if let handler = hooks.trash { destination = try handler(owned) }
+                    else { destination = try trash(owned) }
+                    trashed += 1
+                    try record!.completed(raw, at: destination, action: "Trash")
+                }
             }
             try sidecar.verify(input)
+            // Every photo has moved. A host records its durable finalized marker
+            // here, before the session folder and its sidecar disappear (§7/§8).
+            try hooks.allMoved?()
             try hooks.boundary?("recordRemoval", input.url.appendingPathComponent(FinalizeRecovery.name))
             try record!.removeOwned()
             try input.removeEmptyChild(claims)
@@ -555,8 +600,37 @@ public enum Finalize {
     private static func reservationKey(for url: URL) -> String {
         url.deletingLastPathComponent().standardizedFileURL.path + "/" + url.lastPathComponent.uppercased()
     }
+    /// The session's key for a file: its extension-less name, uppercased.
+    private static func stem(of url: URL) -> String {
+        url.deletingPathExtension().lastPathComponent.uppercased()
+    }
     private static func destinationReservations(in dir: URL) throws -> Set<String> {
         Set(try FileManager.default.contentsOfDirectory(atPath: dir.path).map { reservationKey(for: dir.appendingPathComponent($0)) })
+    }
+    /// Plans one destination. With `strict` (opt-in, server hosts) a name that
+    /// is already in the inventory is refused instead of suffixed.
+    private static func planDestination(for src: URL, in dir: URL, reservations: inout Set<String>,
+                                        strict: Bool) throws -> URL {
+        guard strict else { return reserveDestination(for: src, in: dir, reservations: &reservations) }
+        let candidate = named(src, in: dir, suffix: 1)
+        guard !reservations.contains(reservationKey(for: candidate)) else {
+            throw FinalizeSafetyError("\(candidate.path) already exists; nothing was moved",
+                                      destinationTaken: true)
+        }
+        reservations.insert(reservationKey(for: candidate))
+        return candidate
+    }
+    private static func planPair(jpg: URL, raw: URL, in dir: URL, reservations: inout Set<String>,
+                                 strict: Bool) throws -> (jpg: URL, raw: URL) {
+        guard strict else { return reservePair(jpg: jpg, raw: raw, in: dir, reservations: &reservations) }
+        let jpgDst = named(jpg, in: dir, suffix: 1), rawDst = named(raw, in: dir, suffix: 1)
+        let jpgKey = reservationKey(for: jpgDst), rawKey = reservationKey(for: rawDst)
+        guard !reservations.contains(jpgKey), !reservations.contains(rawKey) else {
+            throw FinalizeSafetyError("\(dir.path)/\(jpgDst.lastPathComponent) already exists; "
+                + "nothing was moved", destinationTaken: true)
+        }
+        reservations.insert(jpgKey); reservations.insert(rawKey)
+        return (jpgDst, rawDst)
     }
     private static func reserveDestination(for src: URL, in dir: URL, reservations: inout Set<String>) -> URL {
         var suffix = 1
