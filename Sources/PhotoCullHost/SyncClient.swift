@@ -55,6 +55,7 @@ public struct SyncClient: Sendable {
         }.sorted(by: >)
 
         var skipped = 0
+        var blocked = 0
         var statuses: [SyncSessionStatus] = []
         var firstError: String?
         for date in dates {
@@ -67,25 +68,33 @@ public struct SyncClient: Sendable {
                 guard SyncStore.validDate(date) else { throw Issue("Not a syncable session date.") }
                 try checkNoSameStemDuplicates(in: folder, cfg: cfg)
                 let photos = try SyncLedger.localPhotos(folder: folder, cfg: cfg)
+                // Nothing syncable: report it blocked (the folder does hold
+                // visible entries) instead of failing every other session.
                 guard !photos.isEmpty else {
-                    throw Issue("Contains unsupported files that cannot be synced.")
+                    let unsyncable = try SyncUnsyncable.scan(folder: folder, photos: photos)
+                    statuses.append(SyncLedger.status(date: date, photos: [], rejects: [], states: [:],
+                                                      checked: Date(), unsyncable: unsyncable))
+                    blocked += 1
+                    continue
                 }
                 try requireDevPath(inbox.deletingLastPathComponent().appendingPathComponent(".photocull-previews/\(date)"))
                 try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: true)
-                let outcome = try await sync(date: date, photos: photos, cfg: cfg, origin: origin, inbox: inbox,
+                let outcome = try await sync(date: date, photos: photos, cfg: cfg,
                                              folder: folder, ledger: ledger.appendingPathComponent(date + ".json"),
                                              progress: progress)
                 skipped += outcome.skipped
-                if let status = outcome.status { statuses.append(status) }
+                if outcome.status.blocked != nil { blocked += 1 }
+                statuses.append(outcome.status)
             } catch {
                 try Task.checkCancellation()
                 if firstError == nil { firstError = "\(date): \(error.localizedDescription)" }
             }
         }
         if let firstError { throw Issue(firstError) }
-        let summary = skipped == 0
-            ? "Up to date"
-            : (skipped == 1 ? "Up to date · 1 rejected RAW skipped" : "Up to date · \(skipped) rejected RAWs skipped")
+        var notes: [String] = []
+        if skipped > 0 { notes.append("\(skipped) rejected RAW\(skipped == 1 ? "" : "s") skipped") }
+        if blocked > 0 { notes.append("\(blocked) session\(blocked == 1 ? "" : "s") blocked") }
+        let summary = notes.isEmpty ? "Up to date" : "Up to date · " + notes.joined(separator: " · ")
         return SyncRunResult(summary: summary, sessions: statuses)
     }
 
@@ -132,10 +141,10 @@ public struct SyncClient: Sendable {
         }
     }
 
-    private func sync(date: String, photos: [SyncLocalPhoto], cfg: PCConfig, origin: URL, inbox: URL,
+    private func sync(date: String, photos: [SyncLocalPhoto], cfg: PCConfig,
                       folder: URL, ledger: URL,
                       progress: @Sendable (String) async -> Void) async throws
-        -> (skipped: Int, status: SyncSessionStatus?) {
+        -> (skipped: Int, status: SyncSessionStatus) {
         let previous = (try? Data(contentsOf: ledger))
             .flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
         var entries: [String: Entry] = [:]
@@ -171,6 +180,7 @@ public struct SyncClient: Sendable {
         guard body.count <= SyncStore.maxManifestBytes else { throw Issue("Manifest is too large.") }
         let route = ["api", "sync", "sessions", date]
         let initial: SyncStatusResponse = try await decode(route + ["manifest"], body: body, type: "application/json")
+        var checked = Date()
         guard initial.date == date else { throw Issue("The server returned a different session.") }
         let states = Dictionary(initial.files.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         for name in Array(entries.keys) { entries[name]?.confirmed = states[name]?.state == "complete" }
@@ -261,34 +271,32 @@ public struct SyncClient: Sendable {
         // The Mac's own ledger proves nothing about the server's disk: record
         // what the server says now — a fresh GET after uploads, otherwise the
         // manifest response the pass already got.
-        let status: SyncStatusResponse = uploaded ? try await decode(route) : initial
+        let status: SyncStatusResponse
+        if uploaded {
+            status = try await decode(route)
+            checked = Date()
+        } else {
+            status = initial
+        }
         guard status.date == date else { throw Issue("The server returned a different session.") }
         var reported: [String: SyncFileState.State] = [:]
         for file in status.files {
             reported[file.name] = SyncFileState.State(rawValue: file.state) ?? .missing
         }
-        let recorded = SyncLedgerSession(
-            date: date,
-            files: manifest.photos.flatMap { photo -> [SyncLedgerFile] in
-                var files: [SyncLedgerFile] = []
-                if let jpg = photo.jpg {
-                    files.append(SyncLedgerFile(name: jpg.name, stem: photo.stem, kind: .jpg,
-                                                state: reported[jpg.name] ?? .missing))
-                }
-                if let raw = photo.raw {
-                    files.append(SyncLedgerFile(name: raw.name, stem: photo.stem, kind: .raw,
-                                                state: reported[raw.name] ?? .missing))
-                }
-                return files
-            },
-            checked: Date())
-        try SyncLedger.save(recorded, origin: origin, inbox: inbox)
-        // Same reject set the uploader used: local decisions plus the server's,
-        // which the RAW pass just read when any RAW was still pending.
-        let sidecar = (try? Session.load(folder: folder)) ?? Session.fresh()
-        var rejects = Set(photos.filter { sidecar.get($0.stem) == .reject }.map(\.stem))
-        rejects.formUnion(rejected)
-        return (skipped, SyncLedger.status(date: date, photos: photos, rejects: rejects, ledger: recorded))
+        // Decisions and folder contents in force at the *end* of this pass,
+        // read fresh on both sides. An un-reject while the pass ran — or a
+        // phone's, or the server's — lifts the RAW exception, so the
+        // upload-time decision set can never stand in for the wipe claim. A
+        // photo that arrived mid-pass is already in the folder and not on the
+        // server, so it blocks instead of being invisible to the claim.
+        let remote: SessionDetail = try await decode(["api", "sessions", date])
+        let sidecar = try Session.load(folder: folder, strict: true)
+        let current = try SyncLedger.localPhotos(folder: folder, cfg: cfg)
+        let unsyncable = try SyncUnsyncable.scan(folder: folder, photos: current)
+        var rejects = Set(current.filter { sidecar.get($0.stem) == .reject }.map(\.stem))
+        rejects.formUnion(remote.photos.filter { $0.decision == .reject }.map(\.stem))
+        return (skipped, SyncLedger.status(date: date, photos: current, rejects: rejects,
+                                           states: reported, checked: checked, unsyncable: unsyncable))
     }
 
     private func sendOriginal(_ file: SyncFile, from url: URL, status: SyncFileStatus, route: [String]) async throws {

@@ -1,15 +1,12 @@
 import Foundation
 
-// SyncLedger.swift — per-file upload state the Mac records for one server
-// (docs/REMOTE-CULL.md §7). It lives beside the inbox like the rest of the
-// upload bookkeeping:
+// SyncLedger.swift — what one Mac → server pass may claim, and what it must
+// not (docs/REMOTE-CULL.md §7). Nothing here is persisted and nothing here is
+// evidence: the server's own answer, read during the pass, is the only source
+// of truth for "verified". The uploader's bookkeeping beside the inbox is its
+// hash cache — about resuming uploads, never about what the server holds:
 //
-//   <parent of inbox>/.photocull-sync/<server + inbox digest>/<date>.json   hash cache
-//   <parent of inbox>/.photocull-sync/<server + inbox digest>/state/<date>.json
-//
-// The state file is the last per-file answer the server gave for a session.
-// The server is the only source of truth for "verified": the uploader writes
-// these states from a status response, never from what it uploaded itself.
+//   <parent of inbox>/.photocull-sync/<server + inbox digest>/<date>.json
 
 /// One local photo the uploader would send: JPG, RAW, or both.
 public struct SyncLocalPhoto: Sendable, Equatable {
@@ -23,39 +20,68 @@ public struct SyncLocalPhoto: Sendable, Equatable {
     }
 }
 
-/// Which original a ledger entry describes.
-public enum SyncFileKind: String, Codable, Sendable {
-    case jpg, raw
-}
+/// Session-folder entries the uploader cannot send: every non-dot regular file
+/// that is not one of the session's syncable photos, and every non-dot
+/// subfolder. They are why such a session is never safe to wipe — a wipe would
+/// lose files the server never received. Dot-prefixed entries (the sidecar,
+/// `.DS_Store`, …) never count.
+public struct SyncUnsyncable: Sendable, Equatable {
+    /// File names, sorted by UTF-8 bytes.
+    public var files: [String]
+    /// Subfolder names, sorted by UTF-8 bytes.
+    public var folders: [String]
 
-/// One original and the state the server reported for it.
-public struct SyncLedgerFile: Codable, Sendable, Equatable {
-    public var name: String
-    /// UPPERCASED stem this file belongs to.
-    public var stem: String
-    public var kind: SyncFileKind
-    public var state: SyncFileState.State
-
-    public init(name: String, stem: String, kind: SyncFileKind, state: SyncFileState.State) {
-        self.name = name; self.stem = stem; self.kind = kind; self.state = state
+    public init(files: [String] = [], folders: [String] = []) {
+        self.files = files; self.folders = folders
     }
-}
 
-/// The server's last answer for one session.
-public struct SyncLedgerSession: Codable, Sendable, Equatable {
-    public var date: String
-    /// Every file in the manifest, in manifest order.
-    public var files: [SyncLedgerFile]
-    /// When the Mac asked (this machine's clock).
-    public var checked: Date
+    public var isEmpty: Bool { files.isEmpty && folders.isEmpty }
 
-    public init(date: String, files: [SyncLedgerFile], checked: Date) {
-        self.date = date; self.files = files; self.checked = checked
+    /// `nil` when nothing blocks the session, otherwise the reason shown in
+    /// the Settings list, e.g. "1 file sync can’t upload".
+    public var reason: String? {
+        guard !isEmpty else { return nil }
+        var parts: [String] = []
+        if !files.isEmpty { parts.append(Self.count(files.count, "file")) }
+        if !folders.isEmpty { parts.append(Self.count(folders.count, "folder")) }
+        return parts.joined(separator: " and ") + " sync can’t upload"
+    }
+
+    private static func count(_ number: Int, _ noun: String) -> String {
+        "\(number) \(noun)\(number == 1 ? "" : "s")"
+    }
+
+    /// `photos` must come from `localPhotos`, so "syncable" here means exactly
+    /// "the uploader would send it".
+    public static func scan(folder: URL, photos: [SyncLocalPhoto]) throws -> SyncUnsyncable {
+        let syncable = Set(photos.flatMap {
+            [$0.jpg?.lastPathComponent, $0.raw?.lastPathComponent].compactMap { $0 }
+        })
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey])
+        var files: [String] = [], folders: [String] = []
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name.utf8.first == UInt8(ascii: ".") { continue }
+            if (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                folders.append(name)
+            } else if !syncable.contains(name) {
+                files.append(name)
+            }
+        }
+        return SyncUnsyncable(files: files.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) },
+                              folders: folders.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) })
     }
 }
 
 /// Per-session progress shown in the sidebar and the Settings panel.
 public struct SyncSessionStatus: Sendable, Equatable {
+    /// How long a pass's server answer counts as evidence. The uploader passes
+    /// every 30 s, so a running uploader is always well inside this. Anything
+    /// older is treated as unknown — a stalled pass or a slept machine is not
+    /// evidence that a wipe is safe.
+    public static let freshness: TimeInterval = 120
+
     public var date: String
     /// Required files the server reports `complete`.
     public var verified: Int
@@ -64,13 +90,28 @@ public struct SyncSessionStatus: Sendable, Equatable {
     public var required: Int
     /// When the server reported this state.
     public var checked: Date
-    /// True when every required file is verified and there is at least one.
-    public var safeToWipe: Bool
+    /// Why a wipe would lose something the sync cannot replace (files or
+    /// folders in the session folder that it cannot upload); `nil` when
+    /// nothing blocks the session.
+    public var blocked: String?
 
-    public init(date: String, verified: Int, required: Int, checked: Date, safeToWipe: Bool) {
+    public init(date: String, verified: Int, required: Int, checked: Date, blocked: String? = nil) {
         self.date = date; self.verified = verified; self.required = required
-        self.checked = checked; self.safeToWipe = safeToWipe
+        self.checked = checked; self.blocked = blocked
     }
+
+    /// Every required file is `complete` on the server, there is at least one,
+    /// and nothing in the folder is beyond the sync's reach. Says nothing
+    /// about how old the answer is.
+    public var serverVerified: Bool { blocked == nil && required > 0 && verified == required }
+
+    public func isFresh(at now: Date = Date()) -> Bool {
+        now.timeIntervalSince(checked) <= Self.freshness
+    }
+
+    /// The badge: the server verified every required file and that answer is
+    /// still fresh. A stale or blocked session is unknown, never safe.
+    public var safeToWipe: Bool { serverVerified && isFresh() }
 }
 
 /// What one Mac → server pass accomplished: its status line plus the fresh
@@ -87,7 +128,6 @@ public struct SyncRunResult: Sendable, Equatable {
 public enum SyncLedger {
     /// `<parent of inbox>/.photocull-sync`.
     public static let folderName = ".photocull-sync"
-    static let stateFolderName = "state"
 
     /// `<parent of inbox>/.photocull-sync/<digest of server + inbox>`.
     public static func destinationFolder(origin: URL, inbox: URL) -> URL {
@@ -95,20 +135,6 @@ public enum SyncLedger {
         return inbox.deletingLastPathComponent()
             .appendingPathComponent(folderName, isDirectory: true)
             .appendingPathComponent(digest, isDirectory: true)
-    }
-
-    static func stateFile(date: String, origin: URL, inbox: URL) -> URL {
-        destinationFolder(origin: origin, inbox: inbox)
-            .appendingPathComponent(stateFolderName, isDirectory: true)
-            .appendingPathComponent(date + ".json")
-    }
-
-    /// Records the server's latest per-file answer for `session.date`.
-    public static func save(_ session: SyncLedgerSession, origin: URL, inbox: URL) throws {
-        let file = stateFile(date: session.date, origin: origin, inbox: inbox)
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try JSONEncoder().encode(session).write(to: file, options: .atomic)
     }
 
     /// The photos the uploader would send from `folder`, sorted by stem.
@@ -125,35 +151,26 @@ public enum SyncLedger {
         return photos.sorted { $0.stem < $1.stem }
     }
 
-    /// A session is safe to wipe when every file the sync would upload is
-    /// server-verified, except the RAW of a photo currently decided reject
-    /// (deliberately never uploaded). Undecided photos count in full. Required
-    /// files are the folder's current files plus the recorded manifest's, so a
-    /// name the server never verified keeps blocking it.
+    /// One session's wipe claim, from a pass that just ran.
+    ///
+    /// - `photos`: what the uploader would send from the folder as it is now.
+    /// - `rejects`: photos decided reject on the Mac **or** on the server, read
+    ///   fresh in that same pass. Their RAWs are the one deliberate exception:
+    ///   the uploader never sends them, so they are not required. Undecided
+    ///   photos count in full.
+    /// - `states`: the server's per-file answer from the same pass. Anything
+    ///   `missing`, `partial`, `present` or absent is unverified.
+    /// - `unsyncable`: entries the uploader cannot send; any of them blocks.
     public static func status(date: String, photos: [SyncLocalPhoto], rejects: Set<String>,
-                              ledger: SyncLedgerSession?) -> SyncSessionStatus? {
-        guard !photos.isEmpty else { return nil }
-        // Required: everything the uploader would send, from the folder as it is
-        // now and from the recorded manifest (a declared file keeps counting
-        // even if its Mac copy vanished). Rejected RAWs are the one exception.
+                              states: [String: SyncFileState.State], checked: Date,
+                              unsyncable: SyncUnsyncable) -> SyncSessionStatus {
         var required = Set<String>()
-        var rejectedRAWs = Set<String>()
         for photo in photos {
             if let jpg = photo.jpg { required.insert(jpg.lastPathComponent) }
-            if let raw = photo.raw {
-                if rejects.contains(photo.stem) { rejectedRAWs.insert(raw.lastPathComponent) }
-                else { required.insert(raw.lastPathComponent) }
-            }
+            if let raw = photo.raw, !rejects.contains(photo.stem) { required.insert(raw.lastPathComponent) }
         }
-        for file in ledger?.files ?? [] {
-            if file.kind == .raw, rejects.contains(file.stem) { rejectedRAWs.insert(file.name) }
-            else { required.insert(file.name) }
-        }
-        required.subtract(rejectedRAWs)
-        let verified = Set((ledger?.files ?? []).lazy.filter { $0.state == .complete }.map(\.name))
-        let count = required.lazy.filter { verified.contains($0) }.count
-        return SyncSessionStatus(date: date, verified: count, required: required.count,
-                                 checked: ledger?.checked ?? .distantPast,
-                                 safeToWipe: !required.isEmpty && count == required.count)
+        let verified = required.lazy.filter { states[$0] == .complete }.count
+        return SyncSessionStatus(date: date, verified: verified, required: required.count,
+                                 checked: checked, blocked: unsyncable.reason)
     }
 }
