@@ -120,6 +120,19 @@ public final class Session {
     /// Load from `folder/.photocull.json`; returns a fresh session when absent.
     /// A corrupt file also yields a fresh session; only I/O errors throw.
     public static func load(folder: URL, strict: Bool = false) throws -> Session {
+        try loadWithBytes(folder: folder, strict: strict).session
+    }
+
+    /// Load from `folder/.photocull.json`, returning both the decoded session
+    /// and the exact bytes that were decoded (or nil when the sidecar is absent).
+    /// When `strict` is true, reads through a pinned no-follow directory FD.
+    public static func loadWithBytes(folder: URL, strict: Bool = false) throws -> (session: Session, bytes: Data?) {
+        if strict {
+            let dir = try FinalizeDirectory(folder)
+            let captured = try FinalizeSidecar.capture(dir)
+            guard let bytes = captured.bytes else { return (Session.fresh(), nil) }
+            return (try decode(data: bytes, strict: true), bytes)
+        }
         let url = folder.appendingPathComponent(Session.fileName)
         let data: Data
         do {
@@ -128,15 +141,15 @@ public final class Session {
             // Missing file → fresh (Go: os.IsNotExist → newSession()).
             let ns = error as NSError
             if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError {
-                return Session.fresh()
+                return (Session.fresh(), nil)
             }
             if ns.domain == NSPOSIXErrorDomain && ns.code == ENOENT {
-                return Session.fresh()
+                return (Session.fresh(), nil)
             }
             throw error
         }
 
-        return try decode(data: data, strict: strict)
+        return (try decode(data: data, strict: false), data)
     }
 
     /// Destructive callers decode the exact bytes captured from their pinned input.
@@ -195,11 +208,9 @@ public final class Session {
                        stamps: stamps)
     }
 
-    /// Write to `folder/.photocull.json` with sorted keys and 2-space indent,
-    /// byte-compatible with Go's `json.MarshalIndent`. `crops`, `tilts`,
-    /// `rotations` and `stamps` are additive keys the Go app ignores; each is
-    /// included only when non-empty.
-    public func save(folder: URL) throws {
+    /// Serializes this session to UTF-8 JSON bytes with sorted keys and
+    /// 2-space indent, byte-compatible with Go's `json.MarshalIndent`.
+    public func encodedData() -> Data {
         var parts: [String] = []
         parts.append("  \"version\": \(version)")
         parts.append("  \"decisions\": \(Self.decisionsJSON(decisions))")
@@ -209,8 +220,16 @@ public final class Session {
         if !rotations.isEmpty { parts.append("  \"rotations\": \(Self.rotationsJSON(rotations))") }
         if !stamps.isEmpty { parts.append("  \"stamps\": \(Self.stampsJSON(stamps))") }
         let out = "{\n" + parts.joined(separator: ",\n") + "\n}"
+        return Data(out.utf8)
+    }
+
+    /// Write to `folder/.photocull.json` with sorted keys and 2-space indent,
+    /// byte-compatible with Go's `json.MarshalIndent`. `crops`, `tilts`,
+    /// `rotations` and `stamps` are additive keys the Go app ignores; each is
+    /// included only when non-empty.
+    public func save(folder: URL) throws {
         let url = folder.appendingPathComponent(Session.fileName)
-        try out.data(using: .utf8)?.write(to: url, options: .atomic)
+        try encodedData().write(to: url, options: .atomic)
     }
 
     public enum SidecarError: Error, LocalizedError {

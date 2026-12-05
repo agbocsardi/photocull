@@ -62,12 +62,16 @@ public struct SyncClient: Sendable {
             do {
                 let folder = inbox.appendingPathComponent(date)
                 try requireDevPath(folder)
+                let hasVisible = try hasVisibleEntries(in: folder)
+                guard hasVisible else { continue }
+                guard SyncStore.validDate(date) else { throw Issue("Not a syncable session date.") }
                 try checkNoSameStemDuplicates(in: folder, cfg: cfg)
                 let scanned = try FilePairs.scan(folder: folder,
                                                  jpgExts: cfg.jpgExtSet,
                                                  rawExts: cfg.rawExtSet)
-                guard !scanned.pairs.isEmpty || !scanned.orphanRAWs.isEmpty else { continue }
-                guard SyncStore.validDate(date) else { throw Issue("Not a syncable session date.") }
+                guard !scanned.pairs.isEmpty || !scanned.orphanRAWs.isEmpty else {
+                    throw Issue("Contains unsupported files that cannot be synced.")
+                }
                 try requireDevPath(parent.appendingPathComponent(".photocull-previews/\(date)"))
                 var localPhotos = scanned.pairs.map {
                     LocalPhoto(stem: $0.stem, jpg: $0.jpg, raw: $0.raw)
@@ -102,6 +106,13 @@ public struct SyncClient: Sendable {
         var confirmed: Bool
     }
 
+    /// True when `folder` holds any non-dot entry (file or subfolder).
+    private func hasVisibleEntries(in folder: URL) throws -> Bool {
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: nil)
+        return entries.contains { $0.lastPathComponent.utf8.first != UInt8(ascii: ".") }
+    }
+
     /// Rejects sessions with multiple JPGs or multiple RAWs sharing one stem,
     /// so `FilePairs.scan` cannot silently omit one and report "Up to date".
     private func checkNoSameStemDuplicates(in folder: URL, cfg: PCConfig) throws {
@@ -109,7 +120,9 @@ public struct SyncClient: Sendable {
             at: folder, includingPropertiesForKeys: [.isDirectoryKey])
         var seenJPG: [String: String] = [:]
         var seenRAW: [String: String] = [:]
-        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+        for url in entries.sorted(by: {
+            $0.lastPathComponent.utf8.lexicographicallyPrecedes($1.lastPathComponent.utf8)
+        }) {
             let name = url.lastPathComponent
             if name.utf8.first == UInt8(ascii: ".") { continue }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
@@ -183,8 +196,7 @@ public struct SyncClient: Sendable {
                 guard entries[jpg.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: jpg.path)) else {
                     throw Issue("\(jpg.lastPathComponent) changed before preview upload.")
                 }
-                let preview = try PreviewStore.preview(cfg: cfg, date: date, stem: item.stem, source: jpg)
-                let jpeg = try Data(contentsOf: preview.url)
+                let jpeg = try PreviewStore.previewData(cfg: cfg, date: date, stem: item.stem, source: jpg).data
                 guard entries[jpg.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: jpg.path)) else {
                     throw Issue("\(jpg.lastPathComponent) changed during preview generation.")
                 }
@@ -196,14 +208,13 @@ public struct SyncClient: Sendable {
                 guard entries[raw.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: raw.path)) else {
                     throw Issue("\(raw.lastPathComponent) changed before preview upload.")
                 }
-                let preview: Preview
+                let jpeg: Data
                 do {
-                    preview = try PreviewStore.preview(cfg: cfg, date: date, stem: item.stem, source: raw)
+                    jpeg = try PreviewStore.previewData(cfg: cfg, date: date, stem: item.stem, source: raw).data
                 } catch PreviewError.decodeFailed, PreviewError.generationUnavailable {
                     continue
                 }
                 await progress("Sending previews · \(date)")
-                let jpeg = try Data(contentsOf: preview.url)
                 guard entries[raw.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: raw.path)) else {
                     throw Issue("\(raw.lastPathComponent) changed during preview generation.")
                 }

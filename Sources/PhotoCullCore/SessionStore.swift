@@ -42,7 +42,13 @@ public enum SessionStore {
     /// return the written session. Replaying a queue is idempotent.
     @discardableResult
     public static func apply(_ changes: [SessionChange], folder: URL) throws -> Session {
-        try update(folder, retryFor: lockRetryWindow) { disk in
+        try applyWithBytes(changes, folder: folder).session
+    }
+
+    /// Apply remote changes and return both the merged session and the exact
+    /// JSON bytes written, so callers can hash the exact state they return.
+    public static func applyWithBytes(_ changes: [SessionChange], folder: URL) throws -> (session: Session, bytes: Data) {
+        try updateWithBytes(folder, retryFor: lockRetryWindow) { disk in
             for change in changes { disk.apply(change) }
             return disk
         }
@@ -54,14 +60,20 @@ public enum SessionStore {
     /// being replaced.
     private static func update(_ folder: URL, retryFor window: TimeInterval,
                                _ merge: (Session) throws -> Session) throws -> Session {
+        try updateWithBytes(folder, retryFor: window, merge).session
+    }
+
+    private static func updateWithBytes(_ folder: URL, retryFor window: TimeInterval,
+                                        _ merge: (Session) throws -> Session) throws -> (session: Session, bytes: Data) {
         let directory = try lock(folder, retryFor: window)
         defer { directory.releaseLock() }
         let disk = try FinalizeSidecar.capture(directory).session()
         let merged = try merge(disk)
+        let bytes = merged.encodedData()
         // The lock pins the original inode; refuse if the path now names another folder.
         try directory.verifyVisible()
-        try merged.save(folder: directory.url)
-        return merged
+        try bytes.write(to: directory.url.appendingPathComponent(Session.fileName), options: .atomic)
+        return (merged, bytes)
     }
 
     /// Take the session folder lock, retrying briefly while another writer

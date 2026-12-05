@@ -199,6 +199,33 @@ public enum SyncStore {
             && !value.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f })
     }
 
+    /// Exact UTF-8 byte equality (never treats NFC and NFD spellings as equal on Linux).
+    static func exactBytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    static func sameDeclaredFile(_ lhs: SyncFile?, _ rhs: SyncFile?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (a?, b?):
+            return exactBytesEqual(a.name, b.name)
+                && a.size == b.size
+                && a.sha256 == b.sha256
+                && a.mtimeNs == b.mtimeNs
+        default: return false
+        }
+    }
+
+    private static func sameManifest(_ lhs: SyncManifest?, _ rhs: SyncManifest?) -> Bool {
+        guard let lhs, let rhs, lhs.photos.count == rhs.photos.count else { return lhs == nil && rhs == nil }
+        for (a, b) in zip(lhs.photos, rhs.photos) {
+            guard exactBytesEqual(a.stem, b.stem),
+                  sameDeclaredFile(a.jpg, b.jpg),
+                  sameDeclaredFile(a.raw, b.raw) else { return false }
+        }
+        return true
+    }
+
     static func fileKind(of name: String, cfg: PCConfig) -> FileKind? {
         guard plainComponent(name) else { return nil }
         let ext = URL(fileURLWithPath: "/").appendingPathComponent(name).pathExtension.uppercased()
@@ -260,8 +287,9 @@ public enum SyncStore {
     }
 
     /// Cheap structural JPEG validation without an image library: starts with
-    /// SOI (`FF D8`), ends with EOI (`FF D9`), valid marker framing up to SOS,
-    /// and a SOF marker whose dimensions are within `1...maxPixel`.
+    /// SOI (`FF D8`), ends with EOI (`FF D9`), valid marker framing, a SOF
+    /// marker with dimensions in `1...maxPixel`, and at least one framed SOS
+    /// (`FF DA`) followed by non-empty entropy-coded scan data before EOI.
     public static func isValidPreviewJPEG(_ data: Data, maxPixel: Int = PreviewStore.maxPixel) -> Bool {
         let count = data.count
         guard count >= 4 else { return false }
@@ -273,6 +301,8 @@ public enum SyncStore {
             }
             var i = 2
             var foundSOF = false
+            var foundSOS = false
+            var hasScanData = false
             while i < count {
                 guard bytes[i] == 0xFF else { return false }
                 while i < count && bytes[i] == 0xFF { i += 1 }
@@ -281,8 +311,7 @@ public enum SyncStore {
                 i += 1
                 if marker == 0x00 || marker == 0xD8 { return false }
                 if marker == 0xD9 {
-                    // EOI reached before SOS: only accept if at the end and SOF was seen.
-                    return foundSOF && i == count
+                    return foundSOF && foundSOS && hasScanData && i == count
                 }
                 if marker == 0x01 || (0xD0...0xD7).contains(marker) {
                     continue
@@ -291,8 +320,37 @@ public enum SyncStore {
                 let segLen = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
                 guard segLen >= 2, i + segLen <= count else { return false }
                 if marker == 0xDA {
-                    // Start of Scan: SOF must precede SOS, and EOI trails scan data.
-                    return foundSOF && i + segLen <= count - 2
+                    guard foundSOF, segLen >= 6 else { return false }
+                    let components = Int(bytes[i + 2])
+                    guard components >= 1, segLen == 6 + 2 * components else { return false }
+                    i += segLen
+                    foundSOS = true
+                    var scanBytes = 0
+                    while i < count {
+                        if bytes[i] != 0xFF {
+                            scanBytes += 1
+                            i += 1
+                            continue
+                        }
+                        let markerStart = i
+                        while i < count && bytes[i] == 0xFF { i += 1 }
+                        guard i < count else { return false }
+                        let next = bytes[i]
+                        if next == 0x00 {
+                            scanBytes += 1
+                            i += 1
+                            continue
+                        }
+                        if (0xD0...0xD7).contains(next) {
+                            i += 1
+                            continue
+                        }
+                        i = markerStart
+                        break
+                    }
+                    guard scanBytes > 0 else { return false }
+                    hasScanData = true
+                    continue
                 }
                 if isSOFMarker(marker) {
                     guard segLen >= 8 else { return false }
@@ -359,12 +417,40 @@ public enum SyncStore {
     private static func existingIncomingDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
         guard validDate(date) else { return nil }
         guard let root = try openExistingDirectory(try incomingRoot(cfg: cfg)) else { return nil }
-        return try openExistingDirectory(root.url.appendingPathComponent(date))
+        do {
+            return try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
     }
 
     private static func incomingDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
         let root = try ensureDirectory(try incomingRoot(cfg: cfg))
-        return try ensureDirectory(root.url.appendingPathComponent(date))
+        do {
+            return try root.ensureChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+    }
+
+    private static func existingSessionDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
+        guard let inbox = try openExistingDirectory(Library.inboxFolder(cfg: cfg, date: "")) else { return nil }
+        do {
+            return try inbox.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+    }
+
+    private static func ensureSessionDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
+        guard let inbox = try openExistingDirectory(Library.inboxFolder(cfg: cfg, date: "")) else {
+            throw SyncError.failure("the inbox folder does not exist on this host")
+        }
+        do {
+            return try inbox.ensureChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
     }
 
     /// The session folder; created only from a manifest, never from a file upload.
@@ -413,7 +499,7 @@ public enum SyncStore {
         } else if errno != ENOENT {
             throw SyncError.failure("cannot stat \(name)")
         }
-        let tempName = ".\(name).\(UUID().uuidString).tmp"
+        let tempName = ".tmp.\(UUID().uuidString)"
         let fd = openat(dir.fd, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw SyncError.failure("cannot create temp file for \(name)") }
         var committed = false
@@ -451,7 +537,10 @@ public enum SyncStore {
             throw SyncError.failure("cannot read session folder \(dir.url.lastPathComponent)")
         }
         var map: [StemKind: [String]] = [:]
-        for name in entries.map({ $0.lastPathComponent }).sorted() {
+        let sortedNames = entries.map(\.lastPathComponent).sorted {
+            $0.utf8.lexicographicallyPrecedes($1.utf8)
+        }
+        for name in sortedNames {
             if name.utf8.first == UInt8(ascii: ".") { continue }
             var st = stat()
             guard fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
@@ -464,12 +553,13 @@ public enum SyncStore {
     }
 
     /// Other files in `dir` sharing the same case-insensitive stem and same
-    /// kind (JPG or RAW) as `fileName`.
+    /// kind (JPG or RAW) as `fileName`, compared by exact filename UTF-8 bytes
+    /// so canonically equivalent Linux filenames (e.g. NFC vs NFD) collide.
     static func collidingFiles(for fileName: String, in dir: FinalizeDirectory, cfg: PCConfig) throws -> [String] {
         guard let kind = fileKind(of: fileName, cfg: cfg) else { return [] }
         let key = StemKind(stem: uppercasedStem(of: fileName), kind: kind)
         let byStemKind = try scanStemKinds(in: dir, cfg: cfg)
-        return (byStemKind[key] ?? []).filter { $0 != fileName }
+        return (byStemKind[key] ?? []).filter { !exactBytesEqual($0, fileName) }
     }
 
     // MARK: - Manifest
@@ -479,11 +569,7 @@ public enum SyncStore {
     public static func saveManifest(_ manifest: SyncManifest, cfg: PCConfig, date: String) throws -> SyncSessionState {
         try requireDate(date)
         let manifest = try validated(manifest, cfg: cfg)
-        let inbox = Library.inboxFolder(cfg: cfg, date: "")
-        guard (try openExistingDirectory(inbox)) != nil else {
-            throw SyncError.failure("the inbox folder does not exist on this host")
-        }
-        let sessionDir = try ensureDirectory(sessionURL(cfg: cfg, date: date))
+        let sessionDir = try ensureSessionDirectory(cfg: cfg, date: date)
         let incoming = try incomingDirectory(cfg: cfg, date: date)
         guard directoryFlock(incoming.fd, LOCK_EX) == 0 else {
             throw SyncError.failure("cannot lock manifest for \(date)")
@@ -495,8 +581,8 @@ public enum SyncStore {
             var photos = Dictionary(uniqueKeysWithValues: (previous?.photos ?? []).map { ($0.stem, $0) })
             for var photo in manifest.photos {
                 if let old = photos[photo.stem] {
-                    guard (old.jpg == nil || photo.jpg == nil || old.jpg == photo.jpg),
-                          (old.raw == nil || photo.raw == nil || old.raw == photo.raw) else {
+                    guard (old.jpg == nil || photo.jpg == nil || sameDeclaredFile(old.jpg, photo.jpg)),
+                          (old.raw == nil || photo.raw == nil || sameDeclaredFile(old.raw, photo.raw)) else {
                         throw SyncError.conflict("the manifest already declares different files for \(photo.stem)")
                     }
                     photo.jpg = photo.jpg ?? old.jpg
@@ -505,7 +591,7 @@ public enum SyncStore {
                 photos[photo.stem] = photo
             }
             merged = try validated(SyncManifest(photos: Array(photos.values)), cfg: cfg)
-            if merged != previous {
+            if !sameManifest(merged, previous) {
                 let data: Data
                 do { data = try JSONEncoder().encode(merged) } catch {
                     throw SyncError.failure("cannot encode manifest for \(date)")
@@ -593,13 +679,17 @@ public enum SyncStore {
                     if entry.jpg == nil, let jpg = declaredJPG {
                         entry.jpg = folder.appendingPathComponent(jpg.name)
                         entry.declaredPreviewSource = jpg
-                    } else if let jpg = declaredJPG, entry.jpg?.lastPathComponent == jpg.name {
+                    } else if let jpg = declaredJPG,
+                              let diskJPG = entry.jpg?.lastPathComponent,
+                              exactBytesEqual(diskJPG, jpg.name) {
                         entry.declaredPreviewSource = jpg
                     }
                     if entry.raw == nil, let raw = declaredRAW {
                         entry.raw = folder.appendingPathComponent(raw.name)
                         if entry.jpg == nil { entry.declaredPreviewSource = raw }
-                    } else if entry.jpg == nil, let raw = declaredRAW, entry.raw?.lastPathComponent == raw.name {
+                    } else if entry.jpg == nil, let raw = declaredRAW,
+                              let diskRAW = entry.raw?.lastPathComponent,
+                              exactBytesEqual(diskRAW, raw.name) {
                         entry.declaredPreviewSource = raw
                     }
                     byStem[photo.stem] = entry
@@ -623,14 +713,13 @@ public enum SyncStore {
               let manifest = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest else {
             throw SyncError.notFound("no manifest for session \(date)")
         }
-        let session = try openExistingDirectory(sessionURL(cfg: cfg, date: date))
+        let session = try existingSessionDirectory(cfg: cfg, date: date)
         return try state(cfg: cfg, date: date, manifest: manifest, incoming: incoming, session: session)
     }
 
     private static func state(cfg: PCConfig, date: String, manifest: SyncManifest,
                               incoming: FinalizeDirectory, session: FinalizeDirectory?) throws -> SyncSessionState {
         let stemKinds = try session.map { try scanStemKinds(in: $0, cfg: cfg) } ?? [:]
-        var verified = Set<String>()
         let files: [SyncFileState] = try manifest.files.map { file in
             guard plainComponent(file.name) else {
                 throw SyncError.failure("invalid file name in manifest")
@@ -642,12 +731,12 @@ public enum SyncStore {
                     && receipt?.sha256 == file.sha256
                     && receipt?.stamp == SyncHash.FileStamp(st)
                 // Never report complete when another same-stem file of the same
-                // kind exists in the session folder (would shadow/collide).
+                // kind exists in the session folder (including Unicode-equivalent
+                // byte-distinct names on Linux).
                 let siblings = fileKind(of: file.name, cfg: cfg)
                     .flatMap { stemKinds[StemKind(stem: uppercasedStem(of: file.name), kind: $0)] } ?? []
-                let unshadowed = siblings == [file.name]
+                let unshadowed = siblings.count == 1 && exactBytesEqual(siblings[0], file.name)
                 let committed = receiptMatches && unshadowed
-                if committed { verified.insert(file.name) }
                 return SyncFileState(name: file.name, state: committed ? .complete : .present,
                                      received: committed ? file.size : 0)
             }
@@ -657,15 +746,31 @@ public enum SyncStore {
             }
             return SyncFileState(name: file.name, state: .missing, received: 0)
         }
+        // Use the exact same source-selection rule as session detail and
+        // preview serving, so status never disagrees with what gets served.
+        let present: (pairs: [FilePair], orphanRAWs: [URL])
+        if let session {
+            present = (try? FilePairs.scan(folder: session.url,
+                                           jpgExts: cfg.jpgExtSet,
+                                           rawExts: cfg.rawExtSet)) ?? ([], [])
+        } else {
+            present = ([], [])
+        }
+        let resolvedByStem = Dictionary(
+            sessionPhotos(cfg: cfg, date: date,
+                          presentPairs: present.pairs,
+                          orphanRAWs: present.orphanRAWs,
+                          manifest: manifest).map { ($0.stem, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var previews: [String] = []
         for photo in manifest.photos {
-            guard let previewSource = photo.previewSource else { continue }
-            let sourceURL = (verified.contains(previewSource.name) && session != nil)
-                ? session!.url.appendingPathComponent(previewSource.name) : nil
+            guard let item = resolvedByStem[photo.stem],
+                  let sourceURL = item.previewSourceURL else { continue }
             let current: Bool
             do {
-                current = try PreviewStore.isCurrent(cfg: cfg, date: date, stem: photo.stem,
-                                                     source: previewSource, verifiedURL: sourceURL)
+                current = try PreviewStore.isCurrent(cfg: cfg, date: date, stem: item.stem,
+                                                     source: sourceURL, declared: item.declaredPreviewSource)
             } catch {
                 throw SyncError.failure("cannot check preview cache: \(error)")
             }
@@ -695,7 +800,7 @@ public enum SyncStore {
         do {
             try PreviewStore.store(cfg: cfg, date: date, stem: photo.stem, jpeg: jpeg, source: previewSource)
             if let incoming = try existingIncomingDirectory(cfg: cfg, date: date),
-               let session = try openExistingDirectory(sessionURL(cfg: cfg, date: date)),
+               let session = try existingSessionDirectory(cfg: cfg, date: date),
                try collidingFiles(for: previewSource.name, in: session, cfg: cfg).isEmpty,
                let receipt = try readReceipt(for: previewSource, in: incoming) {
                 let source = session.url.appendingPathComponent(previewSource.name)
@@ -753,14 +858,17 @@ public enum SyncStore {
             throw SyncError.notFound("unknown file \(name) in the manifest for \(date)")
         }
         guard let manifest = try manifest(cfg: cfg, date: date),
-              let photo = manifest.photos.first(where: { $0.jpg?.name == name || $0.raw?.name == name }),
-              let file = (photo.jpg?.name == name ? photo.jpg : photo.raw) else {
+              let photo = manifest.photos.first(where: {
+                  ($0.jpg.map { exactBytesEqual($0.name, name) } ?? false) ||
+                  ($0.raw.map { exactBytesEqual($0.name, name) } ?? false)
+              }),
+              let file = ((photo.jpg.map { exactBytesEqual($0.name, name) } ?? false) ? photo.jpg : photo.raw) else {
             throw SyncError.notFound("unknown file \(name) in the manifest for \(date)")
         }
         guard plainComponent(file.name) else {
             throw SyncError.failure("invalid file name in manifest")
         }
-        guard let session = try openExistingDirectory(sessionURL(cfg: cfg, date: date)) else {
+        guard let session = try existingSessionDirectory(cfg: cfg, date: date) else {
             throw SyncError.notFound("unknown session \(date)")
         }
         let incoming = try incomingDirectory(cfg: cfg, date: date)
@@ -769,7 +877,7 @@ public enum SyncStore {
         // Take the stable per-file lock before checking the destination or
         // opening the partial, and hold it through write/verify/rename/unlink.
         let lockFD = try acquireFileLock(in: incoming, fileName: file.name)
-        let isPreviewSource = photo.previewSource?.name == file.name
+        let isPreviewSource = photo.previewSource.map { exactBytesEqual($0.name, file.name) } ?? false
         let upload = SyncUpload(cfg: cfg, date: date, stem: photo.stem, file: file,
                                 isPreviewSource: isPreviewSource, session: session,
                                 incoming: incoming, lockFD: lockFD)

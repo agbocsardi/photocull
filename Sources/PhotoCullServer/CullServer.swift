@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Hummingbird
 import Logging
 import ServiceLifecycle
@@ -363,11 +368,27 @@ private func bodyBytes(of asset: PreviewAsset) throws -> Data {
     guard let url = asset.fileURL else {
         throw CullBackendError.failure("preview has no data")
     }
-    do {
-        return try Data(contentsOf: url)
-    } catch {
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard fd >= 0 else {
         throw CullBackendError.failure("preview could not be read")
     }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+        throw CullBackendError.failure("preview could not be read")
+    }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 16384)
+    while true {
+        let n = read(fd, &buffer, buffer.count)
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw CullBackendError.failure("preview could not be read")
+        }
+        if n == 0 { break }
+        data.append(contentsOf: buffer.prefix(n))
+    }
+    return data
 }
 
 /// Strips weak markers and quotes so callers may hand over either form.

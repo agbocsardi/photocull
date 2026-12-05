@@ -81,8 +81,8 @@ public struct CoreCullBackend: CullBackend {
     public func sessionDetail(date: String) async throws -> SessionDetail {
         let folder = try sessionFolder(date: date)
         let (items, manifestBytes) = try sessionPhotos(in: folder, date: date)
-        let session = try loadSession(folder, date: date)
-        return try detail(date: date, folder: folder, session: session,
+        let (session, sidecarBytes) = try loadSessionWithBytes(folder, date: date)
+        return try detail(date: date, session: session, sidecarBytes: sidecarBytes,
                           items: items, manifestBytes: manifestBytes)
     }
 
@@ -92,10 +92,10 @@ public struct CoreCullBackend: CullBackend {
             throw CullBackendError.notFound("no preview source for \(stem) in session \(date)")
         }
         do {
-            let preview = try PreviewStore.preview(cfg: cfg, date: date, stem: item.stem,
-                                                   source: source, declared: item.declaredPreviewSource,
-                                                   allowGenerate: item.jpg != nil)
-            return PreviewAsset(fileURL: preview.url, etag: preview.etag)
+            let preview = try PreviewStore.previewData(cfg: cfg, date: date, stem: item.stem,
+                                                       source: source, declared: item.declaredPreviewSource,
+                                                       allowGenerate: item.jpg != nil)
+            return PreviewAsset(data: preview.data, etag: preview.etag)
         } catch let error as PreviewError {
             switch error {
             case .invalidComponent: throw CullBackendError.notFound(error.description)
@@ -136,14 +136,14 @@ public struct CoreCullBackend: CullBackend {
 
         // Nothing to do: do not rewrite the sidecar (and churn `rev`) for a no-op.
         if incoming.isEmpty {
-            let session = try loadSession(folder, date: date)
-            return try detail(date: date, folder: folder, session: session,
+            let (session, sidecarBytes) = try loadSessionWithBytes(folder, date: date)
+            return try detail(date: date, session: session, sidecarBytes: sidecarBytes,
                               items: items, manifestBytes: manifestBytes)
         }
 
-        let session: Session
+        let applied: (session: Session, bytes: Data)
         do {
-            session = try SessionStore.apply(incoming, folder: folder)
+            applied = try SessionStore.applyWithBytes(incoming, folder: folder)
         } catch is SessionLockedError {
             throw CullBackendError.locked("session \(date) is locked by another writer; retry")
         } catch let error as Session.SidecarError {
@@ -156,7 +156,7 @@ public struct CoreCullBackend: CullBackend {
         // the open session is merged by its own ~1 s sidecar poll.
         NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
                                         userInfo: [RemoteSessionNotice.dateKey: date])
-        return try detail(date: date, folder: folder, session: session,
+        return try detail(date: date, session: applied.session, sidecarBytes: applied.bytes,
                           items: items, manifestBytes: manifestBytes)
     }
 
@@ -213,11 +213,11 @@ public struct CoreCullBackend: CullBackend {
         return item
     }
 
-    private func loadSession(_ folder: URL, date: String) throws -> Session {
+    private func loadSessionWithBytes(_ folder: URL, date: String) throws -> (session: Session, bytes: Data?) {
         do {
             // Strict: a corrupt or unsafe sidecar is reported rather than
             // shown (and later written back) as an empty session.
-            return try Session.load(folder: folder, strict: true)
+            return try Session.loadWithBytes(folder: folder, strict: true)
         } catch let error as Session.SidecarError {
             throw CullBackendError.failure(error.localizedDescription)
         } catch {
@@ -227,7 +227,7 @@ public struct CoreCullBackend: CullBackend {
 
     // MARK: - Wire mapping
 
-    private func detail(date: String, folder: URL, session: Session,
+    private func detail(date: String, session: Session, sidecarBytes: Data?,
                         items: [SyncSessionPhoto], manifestBytes: Data?) throws -> SessionDetail {
         let photos = try items.map { item -> SessionPhoto in
             let crop = session.crop(for: item.stem).map {
@@ -242,7 +242,7 @@ public struct CoreCullBackend: CullBackend {
                                 crop: crop,
                                 preview: previewPath(date: date, stem: item.stem, etag: etag))
         }
-        let rev = Self.revision(folder, readsUploads: readsUploads,
+        let rev = Self.revision(sidecarBytes: sidecarBytes, readsUploads: readsUploads,
                                 manifestBytes: manifestBytes, photos: photos)
         return SessionDetail(date: date, rev: rev, lastIndex: session.lastIndex, photos: photos)
     }
@@ -253,29 +253,25 @@ public struct CoreCullBackend: CullBackend {
         "/api/sessions/\(Self.pathComponent(date))/photos/\(Self.pathComponent(stem))/preview?v=\(etag)"
     }
 
-    /// Source-derived, so it matches what the preview route will serve once
-    /// available, and carries `-pending` while no preview can be served yet so
-    /// the PWA's poll re-fetches once a preview arrives.
+    /// Source- and content-derived, matching what the preview route serves once
+    /// available, and carrying `-pending` while no preview can be served yet so
+    /// the PWA's poll re-fetches once a preview arrives or is replaced.
     private func previewETag(date: String, item: SyncSessionPhoto) throws -> String {
         guard let source = item.previewSourceURL else {
             return "v\(PreviewStore.formatVersion)-pending"
         }
-        let baseTag = (try? PreviewStore.etag(forSource: source, declared: item.declaredPreviewSource))
-            ?? "v\(PreviewStore.formatVersion)"
-        let available: Bool
         do {
-            available = try PreviewStore.isAvailable(cfg: cfg, date: date, stem: item.stem,
-                                                     source: source, declared: item.declaredPreviewSource,
-                                                     allowGenerate: item.jpg != nil)
+            return try PreviewStore.previewStatus(cfg: cfg, date: date, stem: item.stem,
+                                                  source: source, declared: item.declaredPreviewSource,
+                                                  allowGenerate: item.jpg != nil).etag
         } catch let error as PreviewError {
             switch error {
             case .unsafePath:
                 throw CullBackendError.failure(error.description)
             case .invalidComponent, .sourceUnreadable, .decodeFailed, .generationUnavailable:
-                available = false
+                return "v\(PreviewStore.formatVersion)-pending"
             }
         }
-        return available ? baseTag : "\(baseTag)-pending"
     }
 
     private static func pathComponent(_ value: String) -> String {
@@ -312,21 +308,21 @@ public struct CoreCullBackend: CullBackend {
                               reject: row.reject, undecided: row.undecided, status: status)
     }
 
-    /// Opaque `rev`: hashes the sidecar bytes and — on a host receiving uploads —
-    /// the stored manifest and every photo's preview URL (including availability),
-    /// so open PWA clients pick up newly declared photos and arriving previews.
-    private static func revision(_ folder: URL, readsUploads: Bool,
+    /// Opaque `rev`: hashes the exact sidecar bytes decoded for this response
+    /// and — on a host receiving uploads — the stored manifest and every photo's
+    /// preview URL (including availability and content hash), so open PWA
+    /// clients never see mismatched decisions + `rev` and pick up arriving or
+    /// replaced previews.
+    private static func revision(sidecarBytes: Data?, readsUploads: Bool,
                                  manifestBytes: Data?, photos: [SessionPhoto]) -> String {
-        let url = folder.appendingPathComponent(Session.fileName)
-        let sidecar = try? Data(contentsOf: url)
         if !readsUploads {
-            guard let sidecar else { return "0" }
+            guard let sidecarBytes else { return "0" }
             var hash: UInt64 = 0xcbf2_9ce4_8422_2325   // FNV-1a
-            mix(&hash, bytes: sidecar)
+            mix(&hash, bytes: sidecarBytes)
             return String(hash, radix: 16)
         }
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        if let sidecar { mix(&hash, bytes: sidecar) }
+        if let sidecarBytes { mix(&hash, bytes: sidecarBytes) }
         mixByte(&hash, 0x00)
         if let manifestBytes { mix(&hash, bytes: manifestBytes) }
         mixByte(&hash, 0x00)

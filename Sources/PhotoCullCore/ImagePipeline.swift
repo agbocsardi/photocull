@@ -86,6 +86,25 @@ public enum ImagePipeline {
         return image.cropping(to: CGRect(x: px, y: py, width: pwid, height: phei))
     }
 
+    /// Encode a CGImage as JPEG bytes in memory (never touches the filesystem).
+    public static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil)
+        else { throw pipelineError("could not create JPEG data destination") }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw pipelineError("could not finalize JPEG data")
+        }
+        return data as Data
+    }
+
+    /// True when `url` can be decoded by ImageIO via the same path as `load`.
+    public static func canDecode(url: URL) -> Bool {
+        load(url: url, maxPixel: 64) != nil
+    }
+
     /// Write a CGImage as JPEG.
     public static func writeJPEG(_ image: CGImage, to url: URL, quality: Double) throws {
         guard let dest = CGImageDestinationCreateWithURL(

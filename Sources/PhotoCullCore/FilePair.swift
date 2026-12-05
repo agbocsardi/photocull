@@ -34,13 +34,15 @@ public enum FilePairs {
         struct Entry { var jpg: URL?; var raw: URL? }
         var byKey: [String: Entry] = [:]
 
-        // Go's os.ReadDir enumerates in sorted filename order; match it so
-        // "last one wins" is deterministic.
-        let names = entries.map { $0.lastPathComponent }.sorted()
-        let byName = Dictionary(uniqueKeysWithValues: entries.map { ($0.lastPathComponent, $0) })
+        // Go's os.ReadDir enumerates in sorted filename byte order; sort
+        // entries directly by UTF-8 bytes so "last one wins" is deterministic
+        // and canonically equivalent Unicode filenames on Linux never collide.
+        let sortedEntries = entries.sorted {
+            $0.lastPathComponent.utf8.lexicographicallyPrecedes($1.lastPathComponent.utf8)
+        }
 
-        for name in names {
-            guard let url = byName[name] else { continue }
+        for url in sortedEntries {
+            let name = url.lastPathComponent
             if name.utf8.first == UInt8(ascii: ".") { continue }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             if isDir { continue }

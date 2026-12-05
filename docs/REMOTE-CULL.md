@@ -216,12 +216,14 @@ settings. The server is designed for one source library per data root.
   exists), and `present` (a same-name file exists, but has not been verified
   against this manifest or is shadowed by a same-stem collision; offset 0).
 - **PUT S/previews/{stem}** — a Mac-rendered `image/jpeg` (at most 16 MiB),
-  structurally checked for SOI, EOI, and a SOF marker with width and height in
-  1…2048 px, as in §4. Returns 204. A declared stem is listed before its
-  originals exist. Once its preview arrives it is served with the declared
+  structurally checked for SOI, EOI, a SOF marker with width and height in
+  1…2048 px, and a framed SOS segment with scan data before EOI, as in §4.
+  Returns 204. A declared stem is listed before its originals exist. Once its
+  preview arrives it is served with a content-hashed ETag bound to the declared
   preview source's stamp (`jpg`, or `raw` for RAW-only stems) until the original
-  arrives, and `GET /api/sessions/{date}` updates `rev` and drops `-pending`
-  from the preview URL so open phone sessions pick it up automatically.
+  arrives (and re-uploading new preview bytes changes the ETag and `rev`), and
+  `GET /api/sessions/{date}` updates `rev` and drops `-pending` from the
+  preview URL so open phone sessions pick it up automatically.
   Decisions already work via the usual sidecar API. Listing and detail show the
   union of the manifest and the files on disk (including RAW-only stems);
   `hasRaw` also reflects a declared but unreceived RAW.

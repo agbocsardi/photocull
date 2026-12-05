@@ -21,6 +21,7 @@ final class ServerSync: ObservableObject {
     private var timer: Task<Void, Never>?
     private var task: Task<Void, Never>?
     private var queued = false
+    private var ingesting = false
     private var generation: UInt64 = 0
 
     private var service: String? {
@@ -95,10 +96,18 @@ final class ServerSync: ObservableObject {
             ? "Not configured" : "Disconnected; could not remove the token from your Keychain."
     }
 
+    func setIngesting(_ active: Bool) {
+        ingesting = active
+        if !active, queued {
+            queued = false
+            request()
+        }
+    }
+
     func request() {
         let mode = LibraryMode.current
         guard configured, mode != .fixture, let cfg, let run else { return }
-        if task != nil { queued = true; return }
+        if ingesting || task != nil { queued = true; return }
         let server = self.server
         let token = self.token
         let gen = self.generation

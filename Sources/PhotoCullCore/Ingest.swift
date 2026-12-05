@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // Ingest.swift — Phase 1: scan source, read EXIF dates, copy into inbox.
 
@@ -171,7 +176,16 @@ public enum Ingest {
             // skips what landed completely) — the same user-visible outcome
             // as the old serial fail-fast.
             if !jobs.isEmpty {
-                try copyAllParallel(jobs: jobs, progressBox: progressBox, onProgress: onProgress)
+                let stagingParent = inboxRoot.deletingLastPathComponent()
+                    .appendingPathComponent(".photocull-ingest-tmp", isDirectory: true)
+                let stagingDir = stagingParent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                defer {
+                    try? fm.removeItem(at: stagingDir)
+                    _ = rmdir(stagingParent.path)
+                }
+                try copyAllParallel(jobs: jobs, stagingDir: stagingDir,
+                                    progressBox: progressBox, onProgress: onProgress)
             }
             result.copied = progressBox.snapshot().copied
 
@@ -282,6 +296,7 @@ extension Ingest {
     /// a detached task and the synchronous caller waits on a semaphore —
     /// `run` stays a synchronous API (AppState and the CLI call it directly).
     fileprivate static func copyAllParallel(jobs: [CopyJob],
+                                stagingDir: URL,
                                 progressBox: ProgressBox,
                                 onProgress: (@Sendable (IngestProgress) -> Void)?) throws {
         final class ErrorBox: @unchecked Sendable { var error: Error? }
@@ -298,16 +313,25 @@ extension Ingest {
                     func add(_ i: Int) {
                         let job = jobs[i]
                         group.addTask {
-                            try FileManager.default.copyItem(at: job.src, to: job.dest)
-                            #if !canImport(Darwin)
-                            // Linux's copyItem drops the modification date, which
-                            // also picks the inbox folder for EXIF-less files.
-                            if let attrs = try? FileManager.default.attributesOfItem(atPath: job.src.path),
-                               let mod = attrs[.modificationDate] as? Date {
-                                try? FileManager.default.setAttributes([.modificationDate: mod],
-                                                                       ofItemAtPath: job.dest.path)
+                            let staged = stagingDir.appendingPathComponent(UUID().uuidString)
+                            do {
+                                try FileManager.default.copyItem(at: job.src, to: staged)
+                                #if !canImport(Darwin)
+                                // Linux's copyItem drops the modification date, which
+                                // also picks the inbox folder for EXIF-less files.
+                                if let attrs = try? FileManager.default.attributesOfItem(atPath: job.src.path),
+                                   let mod = attrs[.modificationDate] as? Date {
+                                    try? FileManager.default.setAttributes([.modificationDate: mod],
+                                                                           ofItemAtPath: staged.path)
+                                }
+                                #endif
+                                // Atomic same-volume publish: readers/sync never see a half-copied
+                                // file at `job.dest`, and `moveItem` still refuses to overwrite.
+                                try FileManager.default.moveItem(at: staged, to: job.dest)
+                            } catch {
+                                try? FileManager.default.removeItem(at: staged)
+                                throw error
                             }
-                            #endif
                             let snap = progressBox.update {
                                 $0.copied += 1
                                 $0.current = job.dest.lastPathComponent

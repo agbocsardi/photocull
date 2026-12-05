@@ -80,6 +80,12 @@ final class FinalizeDirectory {
     let identity: FinalizeIdentity
     private var locked = false
 
+    private init(url: URL, fd: Int32, identity: FinalizeIdentity) {
+        self.url = url
+        self.fd = fd
+        self.identity = identity
+    }
+
     init(_ url: URL, lock: Bool = false) throws {
         self.url = url
         var before = stat()
@@ -161,6 +167,38 @@ final class FinalizeDirectory {
     func unlink(_ name: String) throws {
         try Self.basename(name)
         guard unlinkat(fd, name, 0) == 0 else { throw finalizePOSIX("unlink \(currentPath)/\(name)") }
+    }
+    /// Opens an existing real, non-symlink child directory relative to `fd`, or returns nil on ENOENT.
+    func openExistingChildDirectory(_ name: String) throws -> FinalizeDirectory? {
+        try Self.basename(name)
+        var before = stat()
+        if fstatat(fd, name, &before, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw finalizePOSIX("fstatat \(currentPath)/\(name)")
+        }
+        guard before.st_mode & S_IFMT == S_IFDIR else {
+            throw FinalizeSafetyError("Not a real directory: \(currentPath)/\(name)")
+        }
+        let opened = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard opened >= 0 else { throw finalizePOSIX("openat \(currentPath)/\(name)") }
+        var pinned = stat()
+        guard fstat(opened, &pinned) == 0,
+              FinalizeIdentity(before).sameObject(FinalizeIdentity(pinned)) else {
+            close(opened)
+            throw FinalizeSafetyError("Directory replaced while opening: \(currentPath)/\(name)")
+        }
+        return FinalizeDirectory(url: url.appendingPathComponent(name), fd: opened, identity: FinalizeIdentity(pinned))
+    }
+    /// Creates (if needed) and pins a real, non-symlink child directory relative to `fd`.
+    func ensureChildDirectory(_ name: String, mode: mode_t = 0o755) throws -> FinalizeDirectory {
+        try Self.basename(name)
+        if mkdirat(fd, name, mode) != 0, errno != EEXIST {
+            throw finalizePOSIX("mkdirat \(currentPath)/\(name)")
+        }
+        guard let child = try openExistingChildDirectory(name) else {
+            throw FinalizeSafetyError("Directory disappeared after creation: \(currentPath)/\(name)")
+        }
+        return child
     }
 }
 
