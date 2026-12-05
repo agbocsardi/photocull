@@ -43,7 +43,10 @@ chown -R "$PHOTOCULL_UID:$PHOTOCULL_GID" "$PHOTOCULL_DATA"
 
 The server never creates the root, the marker or the inbox. Session folders are
 `inbox/<YYYY-MM-DD>/`, holding photos plus the `.photocull.json` sidecar;
-`archive/` and `dump/` appear under the root when Finalize runs (a later phase).
+`.photocull-previews/` (uploaded previews) and `.photocull-incoming/` (upload
+manifests and staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no
+extra volume mounts are needed. `archive/` and `dump/` appear under the root
+when Finalize runs (a later phase).
 
 ## 4. Token file
 
@@ -107,7 +110,23 @@ https://<magicdns>:8443/#token=<token>
 
 The PWA stores the token and removes the fragment from the address bar.
 
-## 7. Stop, update, and what does not work yet
+## 7. Connect the Mac app
+
+In PhotoCull on the Mac, open **Settings → Server sync** and enter:
+
+- **Server URL**: the HTTPS origin from §6 (`https://<magicdns>:8443`, with no
+  path or `#token=…` fragment)
+- **Server token**: the bearer token stored in `$PHOTOCULL_TOKEN`
+
+The Mac uploads previews first, then JPGs, then non-rejected RAWs (including
+RAW-only photos) ([REMOTE-CULL.md §7](REMOTE-CULL.md#7-mac--server-upload)).
+Sessions appear in the phone PWA as soon as previews arrive, and culling
+(keep/reject/rotation) writes the session sidecar. Photos placed in
+`inbox/<YYYY-MM-DD>/` by hand still work, though Linux cannot decode previews
+on its own. Abandoned `.part` files under `.photocull-incoming/` are safe to
+delete when no upload is running.
+
+## 8. Stop, update, and what does not work yet
 
 ```bash
 docker compose -f deploy/compose.yaml down        # stop and remove the container
@@ -118,9 +137,5 @@ git pull && docker compose -f deploy/compose.yaml build \
 A startup refusal (missing marker, bad token file) is permanent, so with
 `restart: unless-stopped` the container restarts in a loop; `logs` shows why.
 
-Until Mac → server sync lands the server has no previews: there is no image
-decoding on Linux, so preview requests answer 404 ("this host cannot generate
-one") and the PWA shows placeholders. Photos have to be placed in
-`inbox/<YYYY-MM-DD>/` by hand, JPG and RAW sharing the stem (e.g.
-`IMG1.JPG` + `IMG1.RAF`). Culling (keep/reject/rotation) works and writes the
-session sidecar.
+Still pending (later phases): two-way decision sync back to the Mac, Mac cache
+eviction / "safe to wipe", Finalize on the server, and Immich upload.

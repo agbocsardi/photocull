@@ -7,7 +7,7 @@ import Glibc
 
 // Darwin and Glibc both import `struct flock` and flock(2). Bind the libc
 // symbol explicitly.
-@_silgen_name("flock") private func directoryFlock(_ fd: Int32, _ operation: Int32) -> Int32
+@_silgen_name("flock") func directoryFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 #if !canImport(Darwin)
 // Glibc's renameat2 has no declaration in the module map; bind it and its
@@ -20,7 +20,7 @@ private let renameNoReplace: UInt32 = 1
 #endif
 
 /// Rename `from` inside `fromFD` to `to` inside `toFD`, failing when `to` exists.
-private func exclusiveRename(_ fromFD: Int32, _ from: String, _ toFD: Int32, _ to: String) -> Int32 {
+func exclusiveRename(_ fromFD: Int32, _ from: String, _ toFD: Int32, _ to: String) -> Int32 {
     #if canImport(Darwin)
     return renameatx_np(fromFD, from, toFD, to, UInt32(RENAME_EXCL))
     #else
@@ -80,6 +80,12 @@ final class FinalizeDirectory {
     let identity: FinalizeIdentity
     private var locked = false
 
+    private init(url: URL, fd: Int32, identity: FinalizeIdentity) {
+        self.url = url
+        self.fd = fd
+        self.identity = identity
+    }
+
     init(_ url: URL, lock: Bool = false) throws {
         self.url = url
         var before = stat()
@@ -115,7 +121,13 @@ final class FinalizeDirectory {
         }
     }
     static func basename(_ name: String) throws {
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"), !name.utf8.contains(0) else {
+        let bytes = name.utf8
+        guard !bytes.isEmpty,
+              !bytes.elementsEqual([UInt8(ascii: ".")]),
+              !bytes.elementsEqual([UInt8(ascii: "."), UInt8(ascii: ".")]),
+              !bytes.contains(UInt8(ascii: "/")),
+              !bytes.contains(UInt8(ascii: "\\")),
+              !bytes.contains(0) else {
             throw FinalizeSafetyError("Invalid filename component")
         }
     }
@@ -140,7 +152,9 @@ final class FinalizeDirectory {
         try verifyVisible()
         let name = prefix + UUID().uuidString
         guard mkdirat(fd, name, 0o700) == 0 else { throw finalizePOSIX("mkdir private directory") }
-        let child = try FinalizeDirectory(url.appendingPathComponent(name))
+        guard let child = try openExistingChildDirectory(name) else {
+            throw FinalizeSafetyError("Private directory disappeared")
+        }
         let anchored = try readIdentity(name, regular: false)
         guard anchored.sameObject(child.identity) else { throw FinalizeSafetyError("Private directory replaced") }
         return child
@@ -155,6 +169,38 @@ final class FinalizeDirectory {
     func unlink(_ name: String) throws {
         try Self.basename(name)
         guard unlinkat(fd, name, 0) == 0 else { throw finalizePOSIX("unlink \(currentPath)/\(name)") }
+    }
+    /// Opens an existing real, non-symlink child directory relative to `fd`, or returns nil on ENOENT.
+    func openExistingChildDirectory(_ name: String) throws -> FinalizeDirectory? {
+        try Self.basename(name)
+        var before = stat()
+        if fstatat(fd, name, &before, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw finalizePOSIX("fstatat \(currentPath)/\(name)")
+        }
+        guard before.st_mode & S_IFMT == S_IFDIR else {
+            throw FinalizeSafetyError("Not a real directory: \(currentPath)/\(name)")
+        }
+        let opened = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard opened >= 0 else { throw finalizePOSIX("openat \(currentPath)/\(name)") }
+        var pinned = stat()
+        guard fstat(opened, &pinned) == 0,
+              FinalizeIdentity(before).sameObject(FinalizeIdentity(pinned)) else {
+            close(opened)
+            throw FinalizeSafetyError("Directory replaced while opening: \(currentPath)/\(name)")
+        }
+        return FinalizeDirectory(url: url.appendingPathComponent(name), fd: opened, identity: FinalizeIdentity(pinned))
+    }
+    /// Creates (if needed) and pins a real, non-symlink child directory relative to `fd`.
+    func ensureChildDirectory(_ name: String, mode: mode_t = 0o755) throws -> FinalizeDirectory {
+        try Self.basename(name)
+        if mkdirat(fd, name, mode) != 0, errno != EEXIST {
+            throw finalizePOSIX("mkdirat \(currentPath)/\(name)")
+        }
+        guard let child = try openExistingChildDirectory(name) else {
+            throw FinalizeSafetyError("Directory disappeared after creation: \(currentPath)/\(name)")
+        }
+        return child
     }
 }
 

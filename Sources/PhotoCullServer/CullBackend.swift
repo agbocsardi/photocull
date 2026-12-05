@@ -44,6 +44,9 @@ public protocol CullBackend: Sendable {
     /// Display name returned by `GET /api/health`.
     var hostName: String { get }
 
+    /// Library mode returned by `GET /api/health`: `dev`, `real` or `fixture`.
+    var libraryMode: String { get }
+
     /// Newest first.
     func listSessions() async throws -> [SessionSummary]
 
@@ -54,4 +57,38 @@ public protocol CullBackend: Sendable {
     /// Applies already validated and clock-clamped changes with the sidecar
     /// merge rules, then returns the full session body.
     func applyChanges(date: String, changes: [SessionChange]) async throws -> SessionDetail
+}
+
+/// Receives a Mac's library (docs/REMOTE-CULL.md §7). Only hosts that accept
+/// uploads (photocull-serve) hand one to the server; without it the
+/// `/api/sync` routes do not exist. Like `CullBackend`, it validates every
+/// `date` and `name` itself.
+public protocol SyncReceiver: Sendable {
+    /// Largest original body accepted per file.
+    var maxFileBytes: Int64 { get }
+    /// Largest preview body accepted.
+    var maxPreviewBytes: Int { get }
+    /// Largest manifest body accepted.
+    var maxManifestBytes: Int { get }
+
+    func saveManifest(date: String, body: Data) async throws -> SyncStatusResponse
+    func status(date: String) async throws -> SyncStatusResponse
+    func storePreview(date: String, stem: String, jpeg: Data) async throws
+    /// Opens `name` for writing at `offset`, which must equal the bytes held.
+    func beginUpload(date: String, name: String, offset: Int64) async throws -> any SyncUploadSink
+}
+
+/// One upload request's destination. Owned by one request; blocking writes.
+public protocol SyncUploadSink: AnyObject {
+    func write(_ bytes: UnsafeRawBufferPointer) throws
+    /// Verifies and commits a complete file, or reports the bytes held.
+    func finish() throws -> SyncFileStatus
+}
+
+/// Receiver failures beyond `CullBackendError`.
+public enum SyncReceiverError: Error, Sendable, Equatable {
+    /// 413 — more bytes than declared or allowed.
+    case tooLarge(String)
+    /// 422 — the complete file's SHA-256 did not match; the staged bytes are gone.
+    case hashMismatch(String)
 }

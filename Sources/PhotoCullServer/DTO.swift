@@ -9,11 +9,47 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     public var ok: Bool
     public var api: Int
     public var name: String
+    /// The host's library mode: `dev`, `real` or `fixture` (§7: an uploader
+    /// only syncs to a host in its own mode).
+    public var mode: String
+    /// Whether `/api/sync` upload routes exist on this host.
+    public var upload: Bool
 
-    public init(ok: Bool = true, api: Int = 1, name: String) {
+    public init(ok: Bool = true, api: Int = 1, name: String, mode: String, upload: Bool) {
         self.ok = ok
         self.api = api
         self.name = name
+        self.mode = mode
+        self.upload = upload
+    }
+}
+
+/// One original in a sync status (docs/REMOTE-CULL.md §7).
+public struct SyncFileStatus: Codable, Sendable, Equatable {
+    /// `missing`, `partial`, `complete` or `present`.
+    public var state: String
+    public var name: String
+    /// Bytes the host holds: the offset the next upload of this file starts at.
+    public var received: Int64
+
+    public init(name: String, state: String, received: Int64) {
+        self.name = name
+        self.state = state
+        self.received = received
+    }
+}
+
+/// Body of `GET /api/sync/sessions/{date}` and `PUT …/manifest`.
+public struct SyncStatusResponse: Codable, Sendable, Equatable {
+    public var date: String
+    /// Stems whose stored preview matches the manifest's preview source.
+    public var previews: [String]
+    public var files: [SyncFileStatus]
+
+    public init(date: String, previews: [String], files: [SyncFileStatus]) {
+        self.date = date
+        self.previews = previews
+        self.files = files
     }
 }
 
@@ -133,7 +169,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
 /// Body of `GET /api/sessions/{date}` and `POST /api/sessions/{date}/changes`.
 public struct SessionDetail: Codable, Sendable, Equatable {
     public var date: String
-    /// Opaque revision that changes whenever the sidecar changes.
+    /// Opaque revision that changes whenever the sidecar, manifest, or preview availability changes.
     public var rev: String
     public var lastIndex: Int
     /// Ascending stem, the order the Mac app shows.

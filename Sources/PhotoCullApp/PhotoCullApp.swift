@@ -184,6 +184,9 @@ enum RemoteCullWiring {
         guard !installed, !app.fixtureMode, Snapshot.requestedPath == nil else { return }
         installed = true
         config = app.cfg
+        ServerSync.shared.install(cfg: app.cfg) { cfg, server, token, mode, progress in
+            try await SyncClient(server: server, token: token, mode: mode).run(cfg: cfg, progress: progress)
+        }
         RemoteCull.shared.hooks = .init(
             start: { port, token in
                 guard let cfg = config else { throw CullServerHost.HostError.notConfigured }
@@ -194,6 +197,7 @@ enum RemoteCullWiring {
         // from the folders the app has left behind.
         app.configDidApply = { [weak app] applied in
             config = applied
+            ServerSync.shared.updateConfig(applied)
             Task { @MainActor in
                 do { try await server.reconfigure(cfg: applied) }
                 catch {
@@ -207,6 +211,7 @@ enum RemoteCullWiring {
     }
 
     static func shutdown() async {
+        ServerSync.shared.stop()
         await server.stop()
     }
 }

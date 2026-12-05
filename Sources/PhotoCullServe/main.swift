@@ -73,7 +73,10 @@ func run(_ options: ServeOptions) async throws {
                                token: token,
                                staticRoot: pwa,
                                backend: CoreCullBackend(cfg: library.cfg,
-                                                        hostName: ProcessInfo.processInfo.hostName))
+                                                        hostName: ProcessInfo.processInfo.hostName,
+                                                        readsUploads: true),
+                               // This host receives a Mac's library (§7); the app's API does not.
+                               sync: CoreSyncReceiver(cfg: library.cfg))
     } catch {
         throw StartupError("could not start the server: \(error)")
     }

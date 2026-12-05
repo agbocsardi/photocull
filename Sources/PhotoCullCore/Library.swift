@@ -32,9 +32,10 @@ public enum Library {
 
         var rows: [SessionRow] = []
         for entry in entries {
+            let date = entry.lastPathComponent
+            if date.utf8.first == UInt8(ascii: ".") { continue }
             let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             guard isDir else { continue }
-            let date = entry.lastPathComponent
 
             guard let row = row(cfg: cfg, folder: entry, date: date) else { continue }
             rows.append(row)
@@ -48,6 +49,7 @@ public enum Library {
     /// session folder. Cheap enough for the sidebar to refresh a single row
     /// after another writer (the embedded API) changed that session.
     public static func row(cfg: PCConfig, date: String) -> SessionRow? {
+        guard date.utf8.first != UInt8(ascii: ".") else { return nil }
         let folder = inboxFolder(cfg: cfg, date: date)
         let isDir = (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         guard isDir else { return nil }
