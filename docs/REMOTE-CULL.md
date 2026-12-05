@@ -39,9 +39,11 @@ Single-machine mode needs no server: everything below is opt-in.
 - `stamps[STEM][field]` = Unix milliseconds of the last change to that field.
   Fields: `decision`, `crop`, `tilt`, `rotation`. Missing stamp = 0.
 - Merge, per (stem, field): the larger stamp wins. An equal stamp keeps the
-  value already on disk. Clearing a value (undecided, no crop, zero tilt,
-  zero rotation) removes it from its map but **keeps its stamp**, so a clear
-  can win over an older set.
+  value already on disk. Clearing a value **keeps its stamp**, so a clear can
+  win over an older set. A cleared crop, tilt or rotation removes its entry
+  from the map; a cleared *decision* is written back as `undecided` on purpose
+  — the Mac's toggle-to-clear stores the value, and a session must not count as
+  complete just because its decisions were cleared.
 - `last_index` is a per-device cursor: it is not merged; the writer's own
   value is written.
 - `stamps` is written only when non-empty, sorted keys, same formatting as the
@@ -108,7 +110,11 @@ immutable` (the URL carries `?v=<etag>`).
   (value integer quarter turns 0–3). v1 accepts only these two; `crop` and
   `tilt` stay Mac-only for now.
 - `at`: client Unix ms. The server clamps `at` to at most its own now + 60 s.
-- Applied with the merge rule above, so replaying a queue is idempotent.
+- Applied with the merge rule above, so replaying a queue is idempotent —
+  approximately: when a client's `at` is ahead of the server clock, the clamp
+  stores `now + 60 s`, so a later replay of the same request can stamp the
+  field again, a little further on. The value is the same either way; only the
+  stamp moves.
 - Response: the full session body, as `GET /api/sessions/{date}`.
 
 ## 4. Previews
