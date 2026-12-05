@@ -167,3 +167,10 @@ The client spools each upload body to the system temporary directory, which is
 `tmpfs` in this container. Before the upload phase ships, give it a disk-backed
 `TMPDIR` (e.g. a folder under the data root) so a large RAW is not written
 into RAM.
+
+A process killed mid-upload (SIGKILL, container stop, power loss) leaves its
+`photocull-immich-*` folder behind. That is harmless while nothing is uploading
+— every folder belongs to one upload that never finished — so delete stale ones
+by hand, or let the upload phase sweep them at startup. This matters more once
+`TMPDIR` is disk-backed: leftovers then survive a reboot instead of vanishing
+with `tmpfs`.

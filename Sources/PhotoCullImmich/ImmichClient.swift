@@ -7,8 +7,9 @@ import FoundationNetworking
 //
 // Only the two calls a later Finalize hand-off needs: check the server is
 // there, and upload one original. No decoding, no stacking, no metadata edits:
-// Immich's own RAW+JPG auto-stacker groups the two assets of one capture, so
-// both go up separately with the same capture timestamps.
+// a capture's JPG and RAW go up as two separate assets with the same capture
+// timestamps. Immich v3 has no automatic RAW+JPG stacking (only the manual
+// `/api/stacks` CRUD), so grouping — if wanted — belongs to the hand-off.
 //
 // Targeted at Immich v3's OpenAPI spec (v3.4.2, `open-api/immich-openapi-specs.json`
 // in the Immich repository):
@@ -51,8 +52,8 @@ public enum ImmichError: Error, CustomStringConvertible, Sendable, Equatable {
 /// adds `/api/...` itself. One client can be shared: uploads are capped at
 /// `maxConcurrentUploads` inside it.
 public struct ImmichClient: Sendable {
-    /// Uploads in flight at once. Two is enough for Immich's importer and keeps
-    /// a RAW+JPG pair from saturating the link.
+    /// Uploads in flight at once per client. Two is enough for Immich's
+    /// importer and keeps a RAW+JPG pair from saturating the link.
     public static let maxConcurrentUploads = 2
 
     private let origin: URL
@@ -92,12 +93,20 @@ public struct ImmichClient: Sendable {
     /// from disk by URLSession, so a RAW never sits in memory; the SHA-1
     /// Immich dedupes by is computed in the same pass.
     ///
-    /// `deviceAssetId` is PhotoCull's stable id for the photo. Immich v2 removed
-    /// `deviceAssetId` from its upload DTO — dedupe is by checksum now — so it
-    /// is not sent; the parameter stays for the caller's retry bookkeeping.
+    /// Cancelling the calling task cancels the transfer, drops the spool file
+    /// and frees the slot at once (and throws `CancellationError`), whether the
+    /// upload was streaming or still queued behind `maxConcurrentUploads`.
+    ///
+    /// `deviceAssetId` is PhotoCull's stable id for the photo (the session
+    /// stem). It is accepted for the agreed signature and not sent — Immich v3
+    /// has no such field (v3.0 removed it; dedupe is by checksum), so the value
+    /// stays for the caller's retry bookkeeping only.
     public func upload(fileAt file: URL, deviceAssetId: String,
                        fileCreatedAt: Date, fileModifiedAt: Date) async throws {
         try Task.checkCancellation()
+        // `withSlot` takes a `@Sendable` closure, which keeps `sendUpload` off the
+        // limiter's executor: the two spools are disk work and must not
+        // serialise behind each other.
         try await uploads.withSlot {
             try await sendUpload(file, createdAt: fileCreatedAt, modifiedAt: fileModifiedAt)
         }
@@ -154,20 +163,32 @@ public struct ImmichClient: Sendable {
 
     /// Streams `body` from disk: URLSession reads the file itself, so neither the
     /// RAW nor the multipart copy is ever held in memory.
+    ///
+    /// The transfer follows the calling task: cancelling it cancels the
+    /// URLSession task too, which a bare continuation cannot do. Without this a
+    /// cancelled upload would hold its connection, spool file and limiter slot
+    /// until the 30-minute timeout, and then report success.
     private func send(_ request: URLRequest, uploading body: URL) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-            http.session.uploadTask(with: request, fromFile: body) { data, response, error in
-                if let error {
-                    continuation.resume(throwing: ImmichError.transport(error.localizedDescription))
-                    return
-                }
-                guard let http = response as? HTTPURLResponse else {
-                    continuation.resume(throwing: ImmichError.unexpectedResponse("no HTTP response"))
-                    return
-                }
-                continuation.resume(returning: (data ?? Data(), http))
-            }.resume()
+        let transfer = UploadTransfer()
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                transfer.start(http.session, request: request, file: body, continuation)
+            }
+        } onCancel: {
+            transfer.cancel()
+        }
+        // Checked again after the wait: the transfer may have failed *because*
+        // it was cancelled, or finished just as the caller gave up.
+        try Task.checkCancellation()
+        switch outcome {
+        case .success(let (data, response)):
+            guard let http = response as? HTTPURLResponse else {
+                throw ImmichError.unexpectedResponse("no HTTP response")
+            }
+            return (data, http)
+        case .failure(let error):
+            throw (error as? ImmichError) ?? ImmichError.transport(error.localizedDescription)
         }
     }
 
@@ -211,33 +232,126 @@ public struct ImmichClient: Sendable {
     private struct UploadResponse: Decodable { let status: String }
 }
 
+/// One in-flight upload: the handle that lets a calling task's cancellation
+/// reach its URLSession task, which a bare continuation cannot do.
+private final class UploadTransfer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var cancelled = false
+
+    func start(_ session: URLSession, request: URLRequest, file: URL,
+               _ continuation: CheckedContinuation<Result<(Data, URLResponse), Error>, Never>) {
+        lock.lock()
+        // Cancellation can arrive before the task exists; answer it here rather
+        // than start a transfer nobody will ever cancel.
+        guard !cancelled else {
+            lock.unlock()
+            continuation.resume(returning: .failure(CancellationError()))
+            return
+        }
+        let task = session.uploadTask(with: request, fromFile: file) { data, response, error in
+            if let error {
+                continuation.resume(returning: .failure(error))
+            } else if let response {
+                continuation.resume(returning: .success((data ?? Data(), response)))
+            } else {
+                continuation.resume(returning: .failure(ImmichError.unexpectedResponse("no HTTP response")))
+            }
+        }
+        self.task = task
+        lock.unlock()
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+    }
+}
+
 /// At most `limit` uploads in flight; a slot is held until the transfer ends.
+///
+/// Waiting for a slot is cancellable: a cancelled upload leaves the queue at
+/// once instead of waiting for a transfer to finish, and it is never handed a
+/// slot it will not use.
 private actor UploadLimiter {
     private let limit: Int
     private var active = 0
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var waiting: [Waiter] = []
 
     init(limit: Int) { self.limit = limit }
 
-    func withSlot<T>(_ operation: () async throws -> T) async throws -> T {
-        if active == limit {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                waiting.append(continuation)
-            }
-        } else {
-            active += 1
+    /// Runs `operation` holding a slot. `operation` is `@Sendable`, so it runs
+    /// off this actor: spooling a RAW is disk work that must not serialise the
+    /// other upload (or anyone waiting on the limiter).
+    func withSlot<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        let waiter = Waiter()
+        try await withTaskCancellationHandler {
+            try await acquire(waiter)
+        } onCancel: {
+            // Detached: the cancellation path must not queue behind the caller's
+            // actor (a blocked MainActor would otherwise delay it).
+            Task.detached { await self.cancel(waiter) }
         }
         defer { release() }
         return try await operation()
     }
 
-    private func release() {
-        if waiting.isEmpty {
-            active -= 1
-        } else {
-            // Hand the slot straight to the oldest waiter.
-            waiting.removeFirst().resume()
+    /// Takes a slot now, or queues `waiter` until one frees.
+    private func acquire(_ waiter: Waiter) async throws {
+        if Task.isCancelled { throw CancellationError() }
+        if active < limit, waiting.isEmpty {
+            active += 1
+            return
         }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            // The cancellation handler may already have run, found no waiter to
+            // drop and left the flag set: never queue a cancelled upload.
+            guard !waiter.cancelled else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            waiter.continuation = continuation
+            waiting.append(waiter)
+        }
+    }
+
+    /// Stops waiting: the caller was cancelled.
+    private func cancel(_ waiter: Waiter) {
+        waiter.cancelled = true
+        guard let continuation = waiter.continuation else { return }
+        waiter.continuation = nil
+        waiting.removeAll { $0 === waiter }
+        continuation.resume(throwing: CancellationError())
+    }
+
+    /// Frees a slot: the oldest live waiter inherits it, cancelled waiters are
+    /// answered instead, and only an empty queue lowers the in-flight count.
+    private func release() {
+        while let waiter = waiting.first {
+            waiting.removeFirst()
+            guard let continuation = waiter.continuation else { continue }
+            waiter.continuation = nil
+            guard !waiter.cancelled else {
+                continuation.resume(throwing: CancellationError())
+                continue
+            }
+            continuation.resume()
+            return
+        }
+        active -= 1
+    }
+
+    /// One queued upload's registration. Only this actor reads or writes it
+    /// (`@unchecked Sendable` is the hand-off into the actor, not shared use);
+    /// the flags make a cancellation and a freed slot mutually exclusive, so the
+    /// continuation is resumed exactly once.
+    private final class Waiter: @unchecked Sendable {
+        var continuation: CheckedContinuation<Void, Error>?
+        var cancelled = false
     }
 }
 

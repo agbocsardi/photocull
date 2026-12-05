@@ -36,7 +36,12 @@ enum ImmichMultipart {
                              createdAt: createdAt, modifiedAt: modifiedAt)
         } catch {
             try? FileManager.default.removeItem(at: folder)
-            throw error
+            // Disk-full, I/O errors and a truncated source arrive as POSIX or
+            // Cocoa errors; keep them inside `ImmichError` for the caller. Only
+            // the file's own name is quoted, never anything secret.
+            if error is ImmichError || error is CancellationError { throw error }
+            throw ImmichError.file("cannot prepare \(source.lastPathComponent) for upload: "
+                + error.localizedDescription)
         }
     }
 

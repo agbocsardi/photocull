@@ -291,20 +291,33 @@ key surfaces as a 401 from an upload.
 `fileCreatedAt` and `fileModifiedAt`. The body is written to a private
 folder under the system temp directory (1 MiB reads) and streamed from disk by
 `URLSession`, so the client never holds a RAW in memory; at most two uploads run
-at once. The spool needs temporary space about the size of the largest file, so
-a host whose `TMPDIR` is RAM-backed must point it at a disk
+at once **per client** (a second client has its own two). The spool needs
+temporary space about the size of the largest file, so a host whose `TMPDIR` is
+RAM-backed must point it at a disk
 ([HOME-SERVER.md §9](HOME-SERVER.md#9-immich-upload-later-phase)).
 
 Dedupe is Immich's, not a second index of our own: the client sends
 `x-immich-checksum`, the base64 SHA-1 of the file (streamed while the body is
 spooled), and Immich answers `duplicate` (HTTP 200) without storing anything
 when the user already has those bytes. `created` (201) and `duplicate` are both
-success, so repeating an upload is safe. JPG and RAW are uploaded as separate
-assets with the same timestamps; Immich's own auto-stacker groups them by
-capture time. The client does no decoding, no stacking and no metadata edits.
+success, so repeating an upload is safe. The client does no decoding and no
+metadata edits.
 
-`deviceAssetId` is PhotoCull's stable id for the photo (the session stem).
-Immich v2 removed that field from its upload DTO, so it is not sent; the
+Uploads arrive as **separate assets**: JPG and RAW go up with the same capture
+timestamps, but Immich v3 has no automatic RAW+JPG stacking — only the manual
+`/api/stacks` CRUD. If the owner wants each capture as one stack, the future
+Finalize → Immich hand-off has to create those stacks itself; that is a
+follow-up, deliberately not in the client.
+
+An upload follows its caller's task. Cancelling it aborts the HTTP transfer,
+deletes the spool file and frees its slot at once, and throws
+`CancellationError`; a queued upload leaves the queue the same way instead of
+waiting for a slot. Nothing keeps uploading after the caller is gone, and no
+cancelled upload reports success.
+
+`deviceAssetId` is PhotoCull's stable id for the photo (the session stem). It is
+accepted for the agreed signature and not sent — Immich v3 has no such field
+(v3.0 removed `deviceId`/`deviceAssetId`; dedupe is by checksum) — so the
 parameter stays for the Finalize pass's retry bookkeeping.
 
 Still missing, by design: reading keepers from a finalized session, deleting
