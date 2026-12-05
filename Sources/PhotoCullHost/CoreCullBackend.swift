@@ -141,7 +141,7 @@ public struct CoreCullBackend: CullBackend {
                               items: items, manifestBytes: manifestBytes)
         }
 
-        let applied: (session: Session, bytes: Data)
+        let applied: (session: Session, bytes: Data, changed: Bool)
         do {
             applied = try SessionStore.applyWithBytes(incoming, folder: folder)
         } catch is SessionLockedError {
@@ -153,9 +153,12 @@ public struct CoreCullBackend: CullBackend {
         }
 
         // Lets the Mac's sidebar catch up on a session it does not have open;
-        // the open session is merged by its own ~1 s sidecar poll.
-        NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
-                                        userInfo: [RemoteSessionNotice.dateKey: date])
+        // the open session is merged by its own ~1 s sidecar poll. A batch that
+        // lost every field to an equal or larger stamp wrote nothing to merge.
+        if applied.changed {
+            NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
+                                            userInfo: [RemoteSessionNotice.dateKey: date])
+        }
         return try detail(date: date, session: applied.session, sidecarBytes: applied.bytes,
                           items: items, manifestBytes: manifestBytes)
     }

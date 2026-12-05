@@ -30,27 +30,34 @@ extension SyncClient {
         let known = Set(photos.map(\.stem))
         var detail: SessionDetail = try await decode(route)
         guard detail.date == date else { throw Issue("The server returned a different session.") }
-        try pull(from: detail, known: known, date: date, folder: folder)
+        do {
+            try pull(from: detail, known: known, date: date, folder: folder)
 
-        var pushes = try pushes(to: detail, known: known, folder: folder)
-        guard !pushes.isEmpty else { return }
-        // At most `CullServer.maxChanges` per request (§3), so a Mac that culled
-        // a whole session while offline still reconciles in a few batches.
-        while !pushes.isEmpty {
-            let batch = Array(pushes.prefix(CullServer.maxChanges))
-            pushes.removeFirst(batch.count)
-            let body = try JSONEncoder().encode(ChangesBody(changes: batch))
-            detail = try await decode(route + ["changes"], body: body,
-                                      type: "application/json", method: "POST")
-            // The host clamps `at` to its own now + 60 s (§3), so a Mac clock
-            // that runs ahead lands a *smaller* stamp than it sent. Adopting the
-            // host's stamp for a value it reports as ours keeps the next pass
-            // from sending the same field again.
-            try adopt(from: detail, pushed: batch, folder: folder)
+            var pushes = try pushes(to: detail, known: known, folder: folder)
+            guard !pushes.isEmpty else { return }
+            // At most `CullServer.maxChanges` per request (§3), so a Mac that culled
+            // a whole session while offline still reconciles in a few batches.
+            while !pushes.isEmpty {
+                let batch = Array(pushes.prefix(CullServer.maxChanges))
+                pushes.removeFirst(batch.count)
+                let body = try JSONEncoder().encode(ChangesBody(changes: batch))
+                detail = try await decode(route + ["changes"], body: body,
+                                          type: "application/json", method: "POST")
+                // The host clamps `at` to its own now + 60 s (§3), so a Mac clock
+                // that runs ahead lands a *smaller* stamp than it sent. Adopting the
+                // host's stamp for a value it reports as ours keeps the next pass
+                // from sending the same field again.
+                try adopt(from: detail, pushed: batch, date: date, folder: folder)
+            }
+            // A value that came back different was overruled by a newer write while
+            // the push was in flight; that writer's stamp wins, so pull it.
+            try pull(from: detail, known: known, date: date, folder: folder)
+        } catch is SessionLockedError {
+            // A raw `SessionLockedError` carries the session folder's absolute
+            // path; the owner only needs to know the date and that it is busy.
+            // Nothing is lost: the next pass retries the same stamps.
+            throw Issue("Session \(date) is locked by another writer; its decisions were not merged.")
         }
-        // A value that came back different was overruled by a newer write while
-        // the push was in flight; that writer's stamp wins, so pull it.
-        try pull(from: detail, known: known, date: date, folder: folder)
     }
 
     // MARK: - Wire
@@ -88,17 +95,9 @@ extension SyncClient {
             switch value {
             case .decision(let decision):
                 return .init(stem: stem, field: .decision,
-                             value: .decision(Self.decision(decision)), at: stamp)
+                             value: .decision(SyncClient.decision(decision)), at: stamp)
             case .rotation(let turns):
                 return .init(stem: stem, field: .rotation, value: .rotation(turns), at: stamp)
-            }
-        }
-
-        static func decision(_ value: PhotoCullServer.DecisionValue) -> PhotoCullCore.Decision {
-            switch value {
-            case .keep: return .keep
-            case .reject: return .reject
-            case .undecided: return .undecided
             }
         }
     }
@@ -107,33 +106,47 @@ extension SyncClient {
 
     /// Apply every field the server stamped later than this Mac.
     ///
-    /// Goes through `SessionStore.apply`, the same locked read→merge→write path
-    /// the embedded API uses, so an open session picks the change up through the
-    /// app's own sidecar watcher and no writer can clobber the other.
+    /// Goes through `SessionStore.applyWithBytes`, the same locked read→merge→write
+    /// path the embedded API uses, so an open session picks the change up through
+    /// the app's own sidecar watcher and no writer can clobber the other.
     private func pull(from detail: SessionDetail, known: Set<String>, date: String, folder: URL) throws {
         let local = try Session.load(folder: folder, strict: true)
         var changes: [PhotoCullCore.SessionChange] = []
         for photo in detail.photos where known.contains(photo.stem) {
             if let at = photo.stamps?.decision, at > local.stamp(photo.stem, .decision) {
+                try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .decision,
                                      value: .decision(Self.decision(photo.decision)), at: at))
             }
             if let at = photo.stamps?.rotation, at > local.stamp(photo.stem, .rotation) {
+                try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .rotation,
                                      value: .rotation(photo.rotation), at: at))
             }
         }
         guard !changes.isEmpty else { return }
-        do {
-            try SessionStore.apply(changes, folder: folder)
-        } catch is SessionLockedError {
-            throw Issue("Session \(date) is locked by another writer; its decisions were not merged.")
-        }
+        // A batch another writer already applied changes nothing on disk; then
+        // there is no row to refresh either.
+        guard try SessionStore.applyWithBytes(changes, folder: folder).changed else { return }
         // The same notice the embedded API posts: a sidebar row for a session the
         // app does not have open has to be re-derived from disk, while the open
         // one reloads through its ~1 s sidecar poll.
         NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
                                         userInfo: [RemoteSessionNotice.dateKey: date])
+    }
+
+    /// How far past this Mac's clock a host stamp may sit before the 60 s clamp
+    /// window (§3) is treated as broken: the host's own `now + 60 s` plus a few
+    /// seconds of round-trip slack.
+    private static let clockSkewLimitMs: Int64 = 65_000
+
+    /// Refuse a host stamp this Mac's clock could never out-stamp (§7). Pulling
+    /// it would put an unbeatable stamp on a field, so the owner's next decision
+    /// there would lose the merge and silently revert; name the clock instead.
+    private func checkClock(_ at: Int64, date: String, stem: String) throws {
+        guard at > Session.nowStamp() + Self.clockSkewLimitMs else { return }
+        throw Issue("Session \(date): the host stamped \(stem) more than 65 s ahead of this Mac. "
+                    + "The two clocks disagree; fix this Mac's clock and sync again.")
     }
 
     // MARK: - Push
@@ -160,21 +173,29 @@ extension SyncClient {
     /// Record the host's stamp for every pushed field it reports with the value
     /// that was sent. A field reported with another value lost to a newer write
     /// and is left alone — the pull after the last batch applies it.
-    private func adopt(from detail: SessionDetail, pushed: [Push], folder: URL) throws {
-        var changes: [PhotoCullCore.SessionChange] = []
+    private func adopt(from detail: SessionDetail, pushed: [Push], date: String, folder: URL) throws {
+        let byStem = Dictionary(detail.photos.map { ($0.stem, $0) }, uniquingKeysWith: { first, _ in first })
+        var alignments: [SessionStampAlignment] = []
         for push in pushed {
-            guard let photo = detail.photos.first(where: { $0.stem == push.stem }),
-                  Self.holds(push, photo) else { continue }
+            guard let photo = byStem[push.stem], Self.holds(push, photo) else { continue }
             let stamp: Int64
             switch push.value {
             case .decision: stamp = photo.stamps?.decision ?? 0
             case .rotation: stamp = photo.stamps?.rotation ?? 0
             }
             guard stamp > 0 else { continue }
-            changes.append(push.change(at: stamp))
+            alignments.append(.init(change: push.change(at: stamp), pushedAt: push.at))
         }
-        guard !changes.isEmpty else { return }
-        try SessionStore.alignStamps(changes, folder: folder)
+        guard !alignments.isEmpty else { return }
+        let adopted = try SessionStore.alignStamps(alignments, folder: folder)
+        // An open session keeps its own copy of the sidecar: it has to lower the
+        // same stamps or its next save writes the pre-clamp stamp back and the
+        // next pass pushes the field again. Values do not change, so this is a
+        // stamp notice, not a change notice.
+        guard !adopted.isEmpty else { return }
+        NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
+                                        userInfo: [RemoteSessionNotice.dateKey: date,
+                                                   RemoteSessionNotice.alignedStampsKey: adopted])
     }
 
     /// True when the server reports exactly the value that was pushed.

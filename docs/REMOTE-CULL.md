@@ -303,8 +303,8 @@ applied. There is no queue on either side. Per date, after the manifest `PUT`
 1. **Pull** — `GET /api/sessions/{date}` names a stamp for every field (§3).
    Every field whose server stamp is newer than the Mac's is written into the
    Mac sidecar through the same locked read→merge→write the embedded API uses
-   (`SessionStore.apply`), so an open session reloads through its sidecar watch
-   and a closed one through the sidebar.
+   (the `SessionStore` merge), so an open session reloads through its sidecar
+   watch and a closed one through the sidebar.
 2. **Push** — every field whose Mac stamp is newer goes out as
    `POST /api/sessions/{date}/changes` with `at` set to that stamp, at most
    1,000 changes per request.
@@ -317,11 +317,27 @@ agree, so no Mac sidecar rewrite and no server `rev` change.
 
 The host clamps `at` to its own now + 60 s (§3), so a Mac clock running ahead
 would otherwise keep a higher stamp than the server and re-send the same field
-forever. After a push the Mac therefore adopts the host's stamp for each field
-the host reports back with the value it sent (the `stamps` in the response
-body). A field that comes back with a *different* value was overruled by a
-newer write on the other side; that stamp wins and is pulled like any other.
-Interleaved edits therefore converge on both hosts by the §2 rule alone.
+forever — and every replay re-stamps it near a minute into the future, where a
+phone's own writes cannot win until real time catches up. After a push the Mac
+therefore adopts the host's stamp for each field the host reports back with the
+value it sent (the `stamps` in the response body). The adoption applies to the
+sidecar **and** to the session the app has open: if only the file were lowered,
+the open session's next save would write its pre-clamp stamp back and the field
+would be pushed again. A field the owner edited between the push and the
+adoption keeps its newer local stamp — adoption only replaces the stamp that
+was actually pushed, never a later one — and the next pass sends it. A field
+that comes back with a *different* value was overruled by a newer write on the
+other side; that stamp wins and is pulled like any other. Interleaved edits
+therefore converge on both hosts by the §2 rule alone.
+
+This assumes the two clocks agree within that 60 s window, in the direction the
+clamp covers: a Mac up to a minute ahead of the host still gets its stamps to
+stick. If the Mac's clock is **behind** by more than the window, a host stamp
+can sit further in the future than any later local edit can reach, so that edit
+would lose the next merge and look undone. A host stamp more than 65 s ahead of
+the Mac's clock is therefore never pulled: the date fails that pass with a
+clock-skew message naming it, nothing is written, and fixing the clock and
+syncing again applies the same pull.
 
 The pull happens before the RAW pass and before the wipe claim is computed, so
 a reject made on the phone is already in the Mac sidecar when this same pass
@@ -330,8 +346,16 @@ wipe. Stems the Mac does not have locally are ignored, never created, and
 `last_index` is never sent or applied in this direction. Fields stamped 0 on
 both sides — values written before this contract had stamps, for example by the
 Go app — are never "newer", so they do not converge on their own; decide the
-photo once on either side to stamp it. A date the host refuses (for example as
-finalized) is skipped for that pass, and the next pass retries it.
+photo once on either side to stamp it. The same holds for an identical stamp
+carrying different values: the §2 merge keeps the value already on disk and
+neither side is newer, so that field does not converge either — re-decide the
+photo on either side to stamp it again. A date the host refuses (a server-side
+Finalize moved it, §8, for example) is skipped for that pass and is not a sync
+error: every other date still syncs and the pass still succeeds, and every
+later pass skips it the same way until the Mac's own copy of the date is
+finalized or removed. Whichever write reaches the refusal first — the manifest
+`PUT` before this reconcile or the `POST …/changes` inside it — ends that
+date's pass the same way.
 
 ### Per-file state and “safe to wipe”
 
