@@ -26,7 +26,8 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 
 ## Wave 4 — Finalize on server → Immich
 - [ ] Server-side Finalize (Linux port: no macOS Trash; server trash folder with retention)
-- [ ] Immich upload API for keepers (checksum dedupe, RAW+JPG stack), delete own copy after confirm
+- [ ] Immich upload API for keepers (checksum dedupe; RAW+JPG grouping via the stacks API — Immich has no auto-stacker), delete own copy after confirm
+  - [x] W4b: `PhotoCullImmich` client library (ping + streamed upload, SHA-1 pre-dedupe, cancellable, 2 per client); not wired yet
 - [ ] Cropped keepers: rendered on Mac before Finalize, uploaded as separate asset
 - [ ] Optional Immich target for single-machine users
 
@@ -70,3 +71,4 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - Owner decisions: this slice builds the safe-to-wipe indicator only — Mac original eviction waits for server-side Finalize (Wave 4) and will move files to the macOS Trash. All implementer and reviewer agents are now Pi DeepSeek V4.1 Flash (thinking max); the coordinator writes briefs, verifies live-data isolation and merges. Live data stays untouched: fixtures/dev libraries/temp dirs only.
 - W2-e2e done on merged main (DeepSeek, fixtures only): API + PWA + mode-gate refusals all green, token never logged, live-data find empty (re-verified by coordinator). Two doc nits found, deferred to the decision-sync slice: §2 says a cleared decision "removes it from its map" but the app intentionally writes an `.undecided` value back (crop/tilt/rotation clears do remove); §3 "replaying a queue is idempotent" is only approximate for a future-dated `at` (per-request clamp can bump the stamp).
 - Parallel wave of 4 small tasks launched (S2-state was already running): W2-e2e (headless DEV validation of main, no code changes), W4a server-side Finalize (archive + trash-with-retention + staging cleanup; closes the abandoned-partials waiver), W4b Immich upload client module (library only, no wiring). Deferred until these land: two-way decision sync and Mac-side crop rendering (both touch the same files as running tasks).
+- W4b merged (`8ed458e`): Immich v3 client library. Review (DeepSeek): no high; fixed cancellation not reaching the transfer or the queue, untyped local I/O errors, and two doc errors (deviceAssetId was removed in v3, not v2; Immich v3 has no automatic RAW+JPG stacking, so the Finalize hand-off must group via `/api/stacks` if wanted). Coordinator re-verified on merged main: `scripts/test.sh` 21/0, full Linux build incl. PhotoCullImmich, Package.resolved unchanged, live-data find empty. Open for the hand-off: point `TMPDIR` at disk in the container before uploads ship.
