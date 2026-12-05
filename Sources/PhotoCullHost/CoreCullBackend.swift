@@ -243,7 +243,14 @@ public struct CoreCullBackend: CullBackend {
                                 rotation: session.quarterTurns(for: item.stem),
                                 tilt: session.tilt(for: item.stem),
                                 crop: crop,
-                                preview: previewPath(date: date, stem: item.stem, etag: etag))
+                                preview: previewPath(date: date, stem: item.stem, etag: etag),
+                                // The two fields a client may write (§3):
+                                // the uploading Mac compares these with its
+                                // own sidecar's stamps instead of guessing
+                                // which side changed a field last (§7).
+                                stamps: PhotoCullServer.SessionStamps(
+                                    decision: session.stamp(item.stem, .decision),
+                                    rotation: session.stamp(item.stem, .rotation)))
         }
         let rev = Self.revision(sidecarBytes: sidecarBytes,
                                 manifestBytes: manifestBytes, photos: photos)
