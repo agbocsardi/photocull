@@ -271,3 +271,55 @@ persist until a later server Finalize phase cleans them up; they are safe to
 delete manually when no upload is running. Mac checksum and upload bookkeeping
 lives in `<parent of inbox>/.photocull-sync/`, outside all session folders, and
 is not a substitute for checking the server's status.
+
+## 8. Immich upload (library only)
+
+The server's Finalize will end by handing keepers to the owner's own Immich
+instance. That hand-off is a later phase: nothing starts an upload today, and no
+route or flag exposes one. `PhotoCullImmich` is the piece that exists now — a
+library that talks to Immich's upload API and nothing else. It targets Immich
+v3's OpenAPI spec (`open-api/immich-openapi-specs.json`, v3.4.2):
+
+- `ImmichClient(baseURL:apiKey:)` takes the server origin (`http://<host>:2283`;
+a trailing `/api` is accepted). The key is always a parameter — never read from
+a file, an environment variable or a config — and travels in `x-api-key`.
+- `ping()` is `GET /api/server/ping`: `true` when Immich answers `pong`. Ping
+needs no credentials in Immich, so it proves reachability, not the key; a wrong
+key surfaces as a 401 from an upload.
+- `upload(fileAt:deviceAssetId:fileCreatedAt:fileModifiedAt:)` is one
+`POST /api/assets` multipart upload with `assetData`, `filename`,
+`fileCreatedAt` and `fileModifiedAt`. The body is written to a private
+folder under the system temp directory (1 MiB reads) and streamed from disk by
+`URLSession`, so the client never holds a RAW in memory; at most two uploads run
+at once **per client** (a second client has its own two). The spool needs
+temporary space about the size of the largest file, so a host whose `TMPDIR` is
+RAM-backed must point it at a disk
+([HOME-SERVER.md §9](HOME-SERVER.md#9-immich-upload-later-phase)).
+
+Dedupe is Immich's, not a second index of our own: the client sends
+`x-immich-checksum`, the base64 SHA-1 of the file (streamed while the body is
+spooled), and Immich answers `duplicate` (HTTP 200) without storing anything
+when the user already has those bytes. `created` (201) and `duplicate` are both
+success, so repeating an upload is safe. The client does no decoding and no
+metadata edits.
+
+Uploads arrive as **separate assets**: JPG and RAW go up with the same capture
+timestamps, but Immich v3 has no automatic RAW+JPG stacking — only the manual
+`/api/stacks` CRUD. If the owner wants each capture as one stack, the future
+Finalize → Immich hand-off has to create those stacks itself; that is a
+follow-up, deliberately not in the client.
+
+An upload follows its caller's task. Cancelling it aborts the HTTP transfer,
+deletes the spool file and frees its slot at once, and throws
+`CancellationError`; a queued upload leaves the queue the same way instead of
+waiting for a slot. Nothing keeps uploading after the caller is gone, and no
+cancelled upload reports success.
+
+`deviceAssetId` is PhotoCull's stable id for the photo (the session stem). It is
+accepted for the agreed signature and not sent — Immich v3 has no such field
+(v3.0 removed `deviceId`/`deviceAssetId`; dedupe is by checksum) — so the
+parameter stays for the Finalize pass's retry bookkeeping.
+
+Still missing, by design: reading keepers from a finalized session, deleting
+PhotoCull's copy only after Immich confirmed the asset, and wiring the client
+into `photocull-serve`. Neither the app nor the server links it yet.

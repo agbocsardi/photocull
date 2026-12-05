@@ -22,6 +22,8 @@ let package = Package(
         .library(name: "PhotoCullServer", targets: ["PhotoCullServer"]),
         // The host behind the HTTP API: PhotoCullCore answers CullServer's questions.
         .library(name: "PhotoCullHost", targets: ["PhotoCullHost"]),
+        // Immich upload client (docs/REMOTE-CULL.md §8). No flow calls it yet.
+        .library(name: "PhotoCullImmich", targets: ["PhotoCullImmich"]),
         // Headless host for a home server: the same API and PWA, own data root.
         .executable(name: "photocull-serve", targets: ["PhotoCullServe"]),
         .executable(name: "PhotoCullTests", targets: ["PhotoCullTests"]),
@@ -52,6 +54,15 @@ let package = Package(
         // the server stays usable by a headless host.
         .target(name: "PhotoCullHost",
                 dependencies: ["PhotoCullCore", "PhotoCullServer"],
+                swiftSettings: [.swiftLanguageMode(.v5)]),
+        // Immich's upload API for the later server-side Finalize hand-off:
+        // ping and one streamed multipart upload. Deliberately free of
+        // PhotoCullCore: it needs no library, decoding or stacking logic.
+        .target(name: "PhotoCullImmich",
+                dependencies: [
+                    // SHA-1 (Immich's checksum) on Linux; macOS uses CryptoKit.
+                    .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
+                ],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         // The home-server host: PhotoCullCore's library behind CullServer, with its
         // own mode gate and data root instead of the Mac app's config. Built on
