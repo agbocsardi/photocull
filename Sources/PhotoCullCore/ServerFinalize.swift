@@ -19,7 +19,9 @@ import Glibc
 // Mac keeps its own behaviour (undecided → keep, `_2` suffix on collision):
 // under the session lock, before any destination exists, the host refuses a
 // photo set it cannot honestly move — still-arriving files, undecided photos —
-// and it refuses a taken destination name instead of renaming around it.
+// and it refuses a taken destination name, in the archive *and* in its trash,
+// instead of renaming around it. It also trashes a RAW-only stem that was
+// decided `reject` instead of archiving it like the Mac does.
 
 /// A finalize the host must refuse instead of attempting (HTTP 409).
 public enum ServerFinalizeRefusal: Error, CustomStringConvertible, Sendable {
@@ -79,15 +81,24 @@ public enum ServerFinalize {
         // Filled by the in-lock policy check below; a finalize that moves
         // anything has passed it.
         var counted: (total: Int, keep: Int, reject: Int)?
+        let hooks = FinalizeHooks(
+            trash: { try mover.move($0) },
+            prepare: { preparation in
+                counted = try readiness(preparation: preparation, cfg: cfg, date: date)
+                // The trash side is a destination set too: a symlinked trash
+                // folder or a taken reject name is refused here, under the lock
+                // and before anything moves, instead of failing the move phase
+                // with photos already parked in the claims folder.
+                try mover.verifyDestinations(preparation.rejectedNames)
+            },
+            strictDestinations: true,
+            allMoved: { try recordFinalized(cfg: cfg, date: date) },
+            rejectOrphanRAWs: true)
         let result: FinalizeResult
         do {
             // No dump: exports need ImageIO. Keepers keep their own bytes.
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
-                                      dumpOverride: nil,
-                                      hooks: FinalizeHooks(trash: { try mover.move($0) },
-                                                           prepare: { preparation in
-                counted = try readiness(preparation: preparation, cfg: cfg, date: date)
-            }, strictDestinations: true))
+                                      dumpOverride: nil, hooks: hooks)
         } catch let error as FinalizeSafetyError where error.lockContention {
             throw ServerFinalizeRefusal.locked("another Finalize owns session \(date); retry later")
         } catch let error as FinalizeSafetyError where error.destinationTaken {
@@ -99,6 +110,18 @@ public enum ServerFinalize {
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
                                     retainedFolders: result.retainedFolders)
+    }
+
+    /// The durable §7 marker, written by `FinalizeHooks.allMoved` the moment the
+    /// last photo has moved and before the session folder and sidecar are
+    /// removed: a crash in that short window leaves an archived date without a
+    /// marker (re-create it by hand, §7), never a date the Mac may recreate.
+    private static func recordFinalized(cfg: PCConfig, date: String) throws {
+        do { try SyncStore.markFinalized(cfg: cfg, date: date) } catch {
+            throw FinalizeSafetyError("every photo moved, but this server could not record \(date) as "
+                + "finalized: \(error). Do not sync this date again; re-create "
+                + "\(SyncStore.finalizedFolderName)/\(date) by hand (docs/REMOTE-CULL.md §7).")
+        }
     }
 
     /// The host's policy, run by Finalize under the session lock and before any
@@ -183,5 +206,34 @@ private final class TrashMover {
         let created = try FinalizeDirectory(root).ensureChildDirectory(date)
         dayFolder = created
         return created
+    }
+
+    /// Checks the reject destinations the way Finalize checks the archive ones:
+    /// under the session lock and before any move. `trash/` and `trash/<date>/`
+    /// must be absent or real directories, and no reject name may already be
+    /// taken. Nothing is created here, so a refusal leaves no destination behind
+    /// (`docs/REMOTE-CULL.md` §8).
+    func verifyDestinations(_ names: [String]) throws {
+        var st = stat()
+        if lstat(root.path, &st) != 0 {
+            guard errno == ENOENT else { throw finalizePOSIX("inspect \(root.path)") }
+            return
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR else {
+            throw FinalizeSafetyError("\(root.path) is not a real directory; refusing to move rejects "
+                + "into it; nothing was moved")
+        }
+        let day: FinalizeDirectory?
+        do {
+            day = try FinalizeDirectory(root).openExistingChildDirectory(date)
+        } catch {
+            throw FinalizeSafetyError("\(root.path)/\(date) is not a real directory; refusing to move "
+                + "rejects into it; nothing was moved")
+        }
+        guard let day else { return }
+        let taken = Set(try FileManager.default.contentsOfDirectory(atPath: day.url.path).map { $0.uppercased() })
+        guard let clash = names.first(where: { taken.contains($0.uppercased()) }) else { return }
+        throw FinalizeSafetyError("\(day.url.path)/\(clash) already exists; nothing was moved",
+                                  destinationTaken: true)
     }
 }

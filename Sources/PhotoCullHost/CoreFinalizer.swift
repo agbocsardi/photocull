@@ -40,14 +40,9 @@ public struct CoreFinalizer: SessionFinalizer {
             throw CullBackendError.failure("finalize \(date) failed: \(error.localizedDescription)")
         }
 
-        // The photos are gone from the inbox; record that durably *before*
-        // cleaning up, so the Mac's next pass cannot recreate this date (§7).
-        do {
-            try SyncStore.markFinalized(cfg: cfg, date: date)
-        } catch {
-            throw CullBackendError.failure("session \(date) was finalized, but the server could not "
-                + "record it: \(error). Do not sync this date again.")
-        }
+        // The photos are gone from the inbox and the durable §7 marker is
+        // already written: `ServerFinalize` records it as soon as the last photo
+        // has moved, before the session folder and its sidecar are removed.
         dropDerivedData(date: date)
         return SessionSummary(date: date, total: result.total, keep: result.keep,
                               reject: result.reject, undecided: 0, status: .complete)

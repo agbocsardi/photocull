@@ -218,7 +218,9 @@ settings. The server is designed for one source library per data root.
   declared photo never deletes anything on the server. If a server-side
   Finalize (§8) already moved this date, the manifest, preview and file PUTs are
   all a 409 with `"finalized": true`: the session is gone on purpose and must
-  not be recreated.
+  not be recreated. A manifest PUT is written under the session-folder lock as
+  well, so a stem cannot be added between a server-side Finalize's in-lock check
+  and its first move (§8).
 - **GET S** — status of the stored manifest. Both routes return 200 with
   `{"date":"…","previews":["IMG1"],"files":[{"name":"IMG1.JPG","state":"partial","received":42}]}`.
   File states: `missing` (offset 0), `partial` (resume at `received`),
@@ -259,7 +261,13 @@ the manifest PUT) and continue from the reported offset.
 
 A date the server answers with `"finalized": true` is skipped for the rest of
 that pass and is not a sync error: every other date still syncs and the pass
-still succeeds. It has no photos left to send — §8 already moved them.
+still succeeds. §8 already moved the photos it knew about, and the skip also
+covers photos ingested into that date on the Mac afterwards — they are not
+uploaded either, so re-import them under a new date.
+
+`GET /api/sessions/{date}` for a finalized date is a plain 404 (§8), not one of
+these 409s, so a Finalize that lands in the middle of a pass can fail that one
+pass; the next pass skips the date.
 
 For each date the Mac sends all previews, then all JPGs, then RAWs (including
 unpaired RAW-only stems). For RAW-only photos, the Mac renders and uploads a
@@ -291,11 +299,15 @@ outside all session folders, and is not a substitute for checking the server's
 status.
 
 `<parent of inbox>/.photocull-finalized/<date>` is the durable record that a
-server-side Finalize moved that date (§8). It is one small JSON file, written
-after the move and before the staging cleanup, and it is what makes the 409
-above outlive both the session folder and a restart. Deleting it puts the date
-back on the uploader's list; recreate it only if you know the archived copy can
-take another pass.
+server-side Finalize moved that date (§8). It is one small JSON file, written as
+soon as the last photo has moved — before the session folder, its sidecar and
+the staging folder go — and it is what makes the 409 above outlive both the
+session folder and a restart. Its folder is flushed after the write, so the
+record survives a power cut with the move. Deleting it puts the date back on the
+uploader's list; recreate it only if you know the archived copy can take another
+pass. If `archive/<date>/` exists but `.photocull-finalized/<date>` does not (a
+crash between the last move and the marker), recreate the marker by hand before
+the Mac syncs again.
 
 ## 8. Server-side Finalize
 
@@ -312,8 +324,9 @@ Body optional: `{"confirm": true}`, or no body at all; anything else – any oth
 field, any other value, invalid JSON – is a 400. The field records the client's
 confirmation, it carries no data.
 
-Every refusal is checked under the session lock and before a destination exists,
-so a refused finalize moves nothing:
+Every refusal is checked under the session lock and before a destination exists
+— in the archive *and* in the host's trash — so a refused finalize moves
+nothing:
 
 - 404: not a session folder of this host (including one that vanished while the
   request was in flight).
@@ -327,13 +340,15 @@ so a refused finalize moves nothing:
   so a RAW-only stem counts like any other. This is stricter than the Mac, which
   treats undecided as keep: a phone-driven Finalize must not archive photos the
   owner never looked at.
-- 409 `collision`: a destination name is already taken in `archive/<date>/`.
-  The Mac suffixes `_2` while the owner watches; a host has nobody to ask, so it
-  refuses — silently renaming an archived photo would be worse.
+- 409 `collision`: a destination name is already taken in `archive/<date>/`, or
+  a name this run would put in `trash/<date>/` is already there. The Mac
+  suffixes `_2` while the owner watches; a host has nobody to ask, so it refuses
+  — silently renaming an archived photo would be worse.
 - 409 `locked`: another Finalize owns the session lock. Retry later.
-- 500: the move failed. The §3 error body carries the safety message; a failed
-  run leaves the recovery record and claims folder Finalize documents, and is
-  never retried automatically.
+- 500: the move failed, or `trash/` or `trash/<date>/` is not a real directory
+  (a symlink is never followed). The §3 error body carries the safety message; a
+  failed run leaves the recovery record and claims folder Finalize documents, and
+  is never retried automatically.
 
 The checks run under the lock, so the plan cannot change between them and the
 first move. A name that appears in a destination *after* that point (another
@@ -345,24 +360,31 @@ The response is the summary (`GET /api/sessions` shape) of what Finalize moved �
 the whole session, because a date with a manifest only finalizes once all of it
 has arrived: `keep` + `reject` = `total`, `undecided` 0, `status` `complete`.
 Then the date is recorded as finalized (§7's
-`.photocull-finalized/<date>` marker, written before the staging cleanup), so
-later uploads for it are a 409 with `"finalized": true` instead of recreating the
-session. The session folder is normally gone afterwards, so the date no longer
-appears in `GET /api/sessions`.
+`.photocull-finalized/<date>` marker, written as soon as the last photo has moved
+and before the session folder, its sidecar and the staging folder go; a crash in
+that window leaves `archive/<date>/` without a marker, and §7 says how to
+recreate it), so later uploads for it are a 409 with `"finalized": true` instead
+of recreating the session. The session folder is normally gone afterwards, so the
+date no longer appears in `GET /api/sessions`.
 
 A session folder kept for foreign files (step below) is the exception: it still
-exists, holds none of the finalized photos, and is therefore listed again as
-`empty` with `total` 0. That row is not a resumable session; the date stays
-finalized for uploads either way.
+exists, holds none of the finalized photos, and is therefore listed again — as
+`empty` with `total` 0 when nothing else is in it, or with a higher `total` when
+a foreign file or a same-stem duplicate photo stayed behind. That row is not a
+resumable session; the date stays finalized for uploads either way.
 
 What moves, where, and with what guarantees:
 
-- Keepers (whole JPG+RAW pairs, and orphan RAWs) → `<data root>/archive/<date>/`,
-  byte for byte. Rejects and their RAWs → `<data root>/trash/<date>/`; Linux has
-  no Trash, so the server owns one, and `--trash-retention-days` (§6) decides
-  how long it lives. `<data root>` is the inbox's parent, exactly like
-  `.photocull-incoming/` and `.photocull-previews/`, so DEV writes under the dev
-  root.
+- Keepers — whole JPG+RAW pairs, and kept orphan RAWs — →
+  `<data root>/archive/<date>/`, byte for byte. Rejects, their RAWs and rejected
+  orphan RAWs → `<data root>/trash/<date>/`; Linux has no Trash, so the server
+  owns one, and `--trash-retention-days` (§6) decides how long it lives. The two
+  policies differ on RAW-only stems: the Mac archives an orphan RAW whatever its
+  decision (`CORE-SPEC.md` §7), while the server sends a RAW-only stem decided
+  `reject` to its trash like any other reject. A rejects-only date therefore
+  leaves an empty `archive/<date>/` behind. `<data root>` is the inbox's parent,
+  exactly like `.photocull-incoming/` and `.photocull-previews/`, so DEV writes
+  under the dev root.
 - The moves are the Mac's: the same session lock (`flock`), claims directory,
   per-file identity checks, exclusive renames that never replace a destination,
   recovery record and progress journal, plus one destination inventory per run.

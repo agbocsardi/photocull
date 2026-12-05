@@ -341,6 +341,10 @@ package struct FinalizePreparation {
     /// host adds the upload manifest's stems to get the same photo set the
     /// other API routes serve.
     package let stems: [String]
+    /// Filenames this run will move to the host's trash: rejected JPGs, their
+    /// RAWs, and (with `rejectOrphanRAWs`) rejected orphan RAWs. Inert for the
+    /// Mac; a host checks them against its trash folder before anything moves.
+    package let rejectedNames: [String]
 }
 
 /// Only per-invocation seams. Production never reads a Trash override from config/environment.
@@ -354,11 +358,23 @@ package struct FinalizeHooks {
     /// suffixing it with `_2`. Off by default — the Mac suffixes while the
     /// owner watches; a headless host has nobody to ask.
     package var strictDestinations: Bool
+    /// Runs once every move succeeded and before the emptied session folder and
+    /// its sidecar are removed. A host writes its durable finalized marker here
+    /// (`docs/REMOTE-CULL.md` §7/§8), so the window between the last move and
+    /// the marker is as small as it can be.
+    package var allMoved: (() throws -> Void)?
+    /// Opt-in: a RAW-only stem decided `reject` goes through the `trash` seam
+    /// like any other reject. Off by default — the Mac archives orphan RAWs
+    /// whatever the decision (`docs/CORE-SPEC.md` §7).
+    package var rejectOrphanRAWs: Bool
     package init(boundary: ((String, URL) throws -> Void)? = nil,
                  trash: ((URL) throws -> URL?)? = nil,
                  prepare: ((FinalizePreparation) throws -> Void)? = nil,
-                 strictDestinations: Bool = false) {
+                 strictDestinations: Bool = false,
+                 allMoved: (() throws -> Void)? = nil,
+                 rejectOrphanRAWs: Bool = false) {
         self.boundary = boundary; self.trash = trash
         self.prepare = prepare; self.strictDestinations = strictDestinations
+        self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
     }
 }

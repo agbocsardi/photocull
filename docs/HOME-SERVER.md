@@ -137,15 +137,17 @@ curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
   "http://127.0.0.1:$PORT/api/sessions/2026-11-20/finalize"
 ```
 
-Keepers move byte for byte to `archive/<date>/`, rejects and their RAWs to
-`trash/<date>/`, the emptied session folder and its `.photocull.json` go away,
-and that date's `.photocull-incoming/` and `.photocull-previews/` folders are
-emptied. The route is a 409 while any photo is still undecided, while the date
-is still syncing (§7: every declared file must be `complete`), or when a
-destination name is taken; it never renders crops, tilt or rotation — that needs
-macOS, so edited keepers stay a Mac-side job. The date is then recorded in
-`.photocull-finalized/` beside the inbox, so the Mac's later upload passes skip
-it instead of recreating the session it just emptied. No Immich upload yet.
+Keepers move byte for byte to `archive/<date>/`, rejects and their RAWs (a
+rejected RAW-only stem included) to `trash/<date>/`, and the emptied session
+folder with its `.photocull.json` goes away along with that date's
+`.photocull-incoming/` and `.photocull-previews/` folders. The route is a 409
+while any photo is still undecided, while the date is still syncing (§7: every
+declared file must be `complete`), or when a destination name is taken, in
+`archive/<date>/` or in `trash/<date>/`; it never renders crops, tilt or
+rotation — that needs macOS, so edited keepers stay a Mac-side job. The date is
+then recorded in `.photocull-finalized/` beside the inbox as soon as the last
+photo has moved, so the Mac's later upload passes skip it instead of recreating
+the session it just emptied. No Immich upload yet.
 
 Rejects are kept, not deleted: `--trash-retention-days N` (default `30`, `0` =
 keep forever) removes whole `trash/<date>/` folders older than that. The sweep

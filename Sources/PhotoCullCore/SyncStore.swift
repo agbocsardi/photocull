@@ -484,6 +484,28 @@ public enum SyncStore {
         }
     }
 
+    /// Takes the cooperative session flock for a write, retrying briefly so a
+    /// phone's millisecond-long sidecar save does not reject a finished upload
+    /// with 409. A Finalize owns the lock far longer, hence the 409 at the
+    /// deadline.
+    ///
+    /// Lock order is staging → session wherever a write takes both (an upload's
+    /// `finish` and `saveManifest`), so neither can deadlock against
+    /// `removeIncoming`, which takes only the staging folder.
+    static func lockSession(_ dir: FinalizeDirectory, date: String) throws -> FinalizeDirectory {
+        let deadline = Date().addingTimeInterval(SessionStore.lockRetryWindow)
+        while true {
+            do {
+                return try FinalizeDirectory(dir.url, lock: true)
+            } catch let error as FinalizeSafetyError where error.lockContention {
+                guard Date() < deadline else { throw SyncError.conflict("session \(date) is locked; retry") }
+                Thread.sleep(forTimeInterval: SessionStore.lockRetryInterval)
+            } catch {
+                throw SyncError.conflict("session \(date) is unavailable; retry")
+            }
+        }
+    }
+
     /// `<parent of inbox>/.photocull-finalized`.
     static func finalizedRoot(cfg: PCConfig) throws -> URL {
         URL(fileURLWithPath: try incomingRoot(cfg: cfg).deletingLastPathComponent().path)
@@ -532,6 +554,12 @@ public enum SyncStore {
             try writeAtomicFile(data, name: date, in: root)
         } catch {
             throw SyncError.failure("cannot record \(date) as finalized: \(error)")
+        }
+        // The marker's bytes are flushed by `writeAtomicFile`; the folder has to
+        // be flushed too, or a power cut can lose the rename and let the Mac
+        // recreate the session this date was finalized to protect (§7).
+        guard fsync(root.fd) == 0 else {
+            throw SyncError.failure("cannot record \(date) as finalized: the record folder was not flushed")
         }
     }
 
@@ -686,6 +714,16 @@ public enum SyncStore {
         let merged: SyncManifest
         do {
             defer { _ = directoryFlock(incoming.fd, LOCK_UN) }
+            // Adding a stem is a session change, so it is written under the
+            // session lock too: a server-side Finalize reads this manifest under
+            // that lock before it moves anything (§8), and a stem landing after
+            // that read would be archived as a keep nobody decided. Staging
+            // first, then session — the same order as `SyncUpload.finish`.
+            let session = try lockSession(sessionDir, date: date)
+            defer { session.releaseLock() }
+            guard session.identity.sameObject(sessionDir.identity) else {
+                throw SyncError.conflict("session \(date) changed; retry")
+            }
             let previous = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest
             var photos = Dictionary(uniqueKeysWithValues: (previous?.photos ?? []).map { ($0.stem, $0) })
             for var photo in manifest.photos {
@@ -1183,17 +1221,7 @@ public final class SyncUpload {
     }
 
     private func lockSession() throws -> FinalizeDirectory {
-        let deadline = Date().addingTimeInterval(SessionStore.lockRetryWindow)
-        while true {
-            do {
-                return try FinalizeDirectory(session.url, lock: true)
-            } catch let error as FinalizeSafetyError where error.lockContention {
-                guard Date() < deadline else { throw SyncError.conflict("session \(date) is locked; retry") }
-                Thread.sleep(forTimeInterval: SessionStore.lockRetryInterval)
-            } catch {
-                throw SyncError.conflict("session \(date) is unavailable; retry")
-            }
-        }
+        try SyncStore.lockSession(session, date: date)
     }
 
     /// Same bytes already in the session = done; anything else is never overwritten.

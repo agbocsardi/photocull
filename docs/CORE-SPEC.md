@@ -130,8 +130,11 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    `cfg.paths.archive/{date}/`, and when `dump == true` write the JPG into the dump
    folder. With `.original` copy bytes; with `.applyCrop` and a non-full-frame crop,
    write a re-encoded cropped JPEG via `ImagePipeline.export` and count it in `cropped`.
-4. Orphan RAWs → archive.
-5. After successful processing and recovery/claims cleanup, enumerate the inbox date
+4. Orphan RAWs → archive, whatever their decision. (A host may opt in to sending a
+   RAW-only stem decided `reject` to its trash seam instead; the Mac never does.)
+5. `FinalizeHooks.allMoved` runs once every move succeeded, before the cleanup below;
+   a host writes its finalized marker there.
+6. After successful processing and recovery/claims cleanup, enumerate the inbox date
    folder through the directory descriptor pinned with `O_NOFOLLOW`. Remove an empty
    folder, or unlink `.photocull.json` first if it is the sole entry, matches the sidecar
    Finalize read, and is a regular file with `nlink == 1`. Remove the directory with
@@ -139,17 +142,19 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    failure leaves the folder in `retainedFolders` without failing Finalize. A late arrival
    can prevent directory removal even after the sidecar has been unlinked. Cleanup uses
    the cooperative session lock, not exclusion of external writers.
-6. Name collisions in archive/dump get a `_2`, `_3`… suffix.
+7. Name collisions in archive/dump get a `_2`, `_3`… suffix.
 
 `trash`: use `FileManager.trashItem(at:resultingItemURL:)`; fall back to moving into
 `~/.Trash` with a `_<timestamp>` suffix on collision.
 
 `FinalizeHooks` are the only per-invocation seams, and `photocull-serve` uses them to
 run a **different policy** on the same machinery (undecided and still-arriving photos
-refused, destination collisions refused instead of `_2`, rejects into a server trash
-folder; `ServerFinalize.swift`, `docs/REMOTE-CULL.md` §8). Do not "simplify" that
-wrapper back to the Mac's behaviour: the defaults above are what the Mac needs and
-the hook-free path must keep them exactly.
+refused under the lock, destination collisions refused instead of `_2` in the trash as
+well as in the archive, rejected orphan RAWs trashed, a durable finalized marker
+written between the last move and the cleanup; `ServerFinalize.swift`,
+`docs/REMOTE-CULL.md` §8). Do not "simplify" that wrapper back to the Mac's behaviour:
+the defaults above are what the Mac needs and the hook-free path must keep them
+exactly.
 
 `runMulti`: single dump folder named by `dumpFolderName(dates:)` =
 sorted first date for one date, else `"<first> to <last>"`.

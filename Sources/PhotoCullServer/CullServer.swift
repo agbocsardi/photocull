@@ -334,7 +334,7 @@ private func confirmFinalize(_ data: Data) throws {
     guard !data.isEmpty else { return }
     let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     guard object?.count == 1, object?["confirm"] as? Bool == true else {
-        throw HTTPError(.badRequest, message: "finalize body must be {\"confirm\": true} or empty")
+        throw HTTPError(.badRequest, message: "finalize body must be {\"confirm\": true} or no body at all")
     }
 }
 
