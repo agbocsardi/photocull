@@ -7,7 +7,7 @@ import Glibc
 
 // Darwin and Glibc both import `struct flock` and flock(2). Bind the libc
 // symbol explicitly.
-@_silgen_name("flock") private func directoryFlock(_ fd: Int32, _ operation: Int32) -> Int32
+@_silgen_name("flock") func directoryFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 #if !canImport(Darwin)
 // Glibc's renameat2 has no declaration in the module map; bind it and its
@@ -20,7 +20,7 @@ private let renameNoReplace: UInt32 = 1
 #endif
 
 /// Rename `from` inside `fromFD` to `to` inside `toFD`, failing when `to` exists.
-private func exclusiveRename(_ fromFD: Int32, _ from: String, _ toFD: Int32, _ to: String) -> Int32 {
+func exclusiveRename(_ fromFD: Int32, _ from: String, _ toFD: Int32, _ to: String) -> Int32 {
     #if canImport(Darwin)
     return renameatx_np(fromFD, from, toFD, to, UInt32(RENAME_EXCL))
     #else

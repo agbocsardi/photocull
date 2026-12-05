@@ -50,7 +50,8 @@ public actor CullServer {
                       port: Int,
                       token: String,
                       staticRoot: URL? = nil,
-                      backend: some CullBackend) async throws {
+                      backend: some CullBackend,
+                      sync: (any SyncReceiver)? = nil) async throws {
         guard self.running == nil, !self.starting else { throw CullServerError.alreadyRunning }
         guard !token.isEmpty else { throw CullServerError.emptyToken }
         self.starting = true
@@ -61,7 +62,7 @@ public actor CullServer {
         let backend: any CullBackend = backend
         let application = Self.makeApplication(host: host, port: port, token: token,
                                                staticRoot: staticRoot, backend: backend,
-                                               signal: signal, logger: logger)
+                                               sync: sync, signal: signal, logger: logger)
         let group = ServiceGroup(services: [application], logger: logger)
         let task = Task {
             do {
@@ -99,6 +100,7 @@ extension CullServer {
                                         token: String,
                                         staticRoot: URL?,
                                         backend: any CullBackend,
+                                        sync: (any SyncReceiver)?,
                                         signal: StartupSignal,
                                         logger: Logger) -> Application<RouterResponder<BasicRequestContext>> {
         let router = Router<BasicRequestContext>()
@@ -107,7 +109,10 @@ extension CullServer {
             router.add(middleware: StaticFilesMiddleware(root: staticRoot.path, logger: logger))
         }
         router.add(middleware: BearerTokenMiddleware(token: token))
-        addRoutes(to: router, backend: backend)
+        addRoutes(to: router, backend: backend, upload: sync != nil)
+        if let sync {
+            addSyncRoutes(to: router, sync: sync)
+        }
 
         return Application(
             router: router,
@@ -119,9 +124,11 @@ extension CullServer {
         )
     }
 
-    private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend) {
+    private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend,
+                                  upload: Bool) {
         router.get("api/health") { _, _ in
-            try jsonResponse(HealthResponse(name: backend.hostName))
+            try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
+                                            upload: upload))
         }
 
         router.get("api/sessions") { _, _ in
@@ -164,11 +171,60 @@ extension CullServer {
     }
 }
 
+// MARK: - Mac → server upload (docs/REMOTE-CULL.md §7)
+
+extension CullServer {
+    /// Registered only for hosts that accept uploads; elsewhere these paths 404.
+    private static func addSyncRoutes(to router: Router<BasicRequestContext>, sync: any SyncReceiver) {
+        router.get("api/sync/sessions/:date") { _, context in
+            let date = try requiredParameter("date", context)
+            return try jsonResponse(try await sync.status(date: date))
+        }
+
+        router.put("api/sync/sessions/:date/manifest") { request, context in
+            let date = try requiredParameter("date", context)
+            let body = try await collectBody(request, maxBytes: sync.maxManifestBytes, overflow: .contentTooLarge)
+            return try jsonResponse(try await sync.saveManifest(date: date, body: body))
+        }
+
+        router.put("api/sync/sessions/:date/previews/:stem") { request, context in
+            let date = try requiredParameter("date", context)
+            let stem = try requiredParameter("stem", context)
+            let body = try await collectBody(request, maxBytes: sync.maxPreviewBytes, overflow: .contentTooLarge)
+            try await sync.storePreview(date: date, stem: stem, jpeg: body)
+            return Response(status: .noContent)
+        }
+
+        // Streams straight to the staging file: a RAW never sits in memory.
+        router.put("api/sync/sessions/:date/files/:name") { request, context in
+            let date = try requiredParameter("date", context)
+            let name = try requiredParameter("name", context)
+            let rawOffset = request.uri.queryParameters["offset"].map(String.init) ?? "0"
+            guard let offset = Int64(rawOffset), offset >= 0 else {
+                throw HTTPError(.badRequest, message: "offset must be a non-negative integer")
+            }
+            if offset > sync.maxFileBytes ||
+                request.headers[.contentLength].flatMap({ Int64($0) }).map({ $0 > sync.maxFileBytes - offset }) == true {
+                throw SyncReceiverError.tooLarge("file body too large (max \(sync.maxFileBytes) bytes)")
+            }
+            let sink = try await sync.beginUpload(date: date, name: name, offset: offset)
+            for try await part in request.body {
+                try part.withUnsafeReadableBytes { try sink.write($0) }
+            }
+            // Hashing a large file blocks: keep it off the server's own threads.
+            let status = try await Task.detached(priority: .utility) { try sink.finish() }.value
+            return try jsonResponse(status)
+        }
+    }
+}
+
 // MARK: - Request handling helpers
 
 private func requiredParameter(_ name: String, _ context: BasicRequestContext) throws -> String {
-    guard let value = context.parameters.get(name), !value.isEmpty else {
-        throw HTTPError(.badRequest, message: "missing path parameter '\(name)'")
+    // Hummingbird matches the raw URI path. Decode exactly once, then let
+    // the backend check the decoded component before it can form a path.
+    guard let raw = context.parameters.get(name), let value = raw.removingPercentEncoding, !value.isEmpty else {
+        throw HTTPError(.badRequest, message: "invalid path parameter '\(name)'")
     }
     return value
 }
@@ -226,13 +282,14 @@ private struct ChangePayload: Decodable {
     var at: Int64
 }
 
-private func collectBody(_ request: Request, maxBytes: Int) async throws -> Data {
+private func collectBody(_ request: Request, maxBytes: Int,
+                         overflow: HTTPResponse.Status = .badRequest) async throws -> Data {
     var total = 0
     var buffer = ByteBufferAllocator().buffer(capacity: 4096)
     for try await part in request.body {
         total += part.readableBytes
         guard total <= maxBytes else {
-            throw HTTPError(.badRequest, message: "request body too large (max \(maxBytes) bytes)")
+            throw HTTPError(overflow, message: "request body too large (max \(maxBytes) bytes)")
         }
         buffer.writeImmutableBuffer(part)
     }
@@ -374,6 +431,11 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             case let .notFound(message): return (.notFound, message)
             case let .locked(message): return (.conflict, message)
             case let .failure(message): return (.internalServerError, message)
+            }
+        case let error as SyncReceiverError:
+            switch error {
+            case let .tooLarge(message): return (.contentTooLarge, message)
+            case let .hashMismatch(message): return (.unprocessableContent, message)
             }
         case let error as HTTPError:
             return (error.status, error.body ?? error.status.reasonPhrase)

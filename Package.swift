@@ -30,9 +30,16 @@ let package = Package(
         .package(url: "https://github.com/hummingbird-project/hummingbird", from: "2.0.0"),
         // Embedded lifecycle for the HTTP listener: start it, stop it programmatically.
         .package(url: "https://github.com/swift-server/swift-service-lifecycle.git", from: "2.0.0"),
+        // SHA-256 for sync uploads on Linux (macOS uses CryptoKit). Already in
+        // the graph through Hummingbird; the range matches its other users.
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"6.0.0"),
     ],
     targets: [
-        .target(name: "PhotoCullCore", swiftSettings: [.swiftLanguageMode(.v5)]),
+        .target(name: "PhotoCullCore",
+                dependencies: [
+                    .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
+                ],
+                swiftSettings: [.swiftLanguageMode(.v5)]),
         // Remote-culling HTTP API. Independent of PhotoCullCore and of ImageIO,
         // so it builds everywhere.
         .target(name: "PhotoCullServer",

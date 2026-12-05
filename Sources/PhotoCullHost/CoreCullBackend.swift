@@ -15,29 +15,55 @@ import PhotoCullServer
 public struct CoreCullBackend: CullBackend {
     public let cfg: PCConfig
     public let hostName: String
+    private let readsUploads: Bool
 
-    public init(cfg: PCConfig, hostName: String) {
+    public init(cfg: PCConfig, hostName: String, readsUploads: Bool = false) {
         self.cfg = cfg
         self.hostName = hostName
+        self.readsUploads = readsUploads
+    }
+
+    public var libraryMode: String { Self.modeName(LibraryMode.current) }
+
+    static func modeName(_ mode: LibraryMode) -> String {
+        switch mode {
+        case .real: return "real"
+        case .dev: return "dev"
+        case .fixture: return "fixture"
+        }
     }
 
     // MARK: - CullBackend
 
     public func listSessions() async throws -> [SessionSummary] {
-        Library.loadSessions(cfg: cfg).map(Self.summary)
+        Library.loadSessions(cfg: cfg).map { row in
+            // A synced session lists the photos the uploading Mac declared,
+            // including those whose originals are still on their way (§7).
+            guard readsUploads, let manifest = SyncStore.manifest(cfg: cfg, date: row.date),
+                  let present = try? Library.pairs(cfg: cfg, date: row.date) else { return Self.summary(row) }
+            let folder = Library.inboxFolder(cfg: cfg, date: row.date)
+            let pairs = SyncStore.sessionPairs(cfg: cfg, date: row.date, present: present, manifest: manifest).pairs
+            let session = (try? Session.load(folder: folder)) ?? Session.fresh()
+            let stems = FilePairs.stems(pairs)
+            let counts = session.statusCounts(stems: stems)
+            return Self.summary(SessionRow(date: row.date, total: pairs.count, keep: counts.keep,
+                                           reject: counts.reject, undecided: counts.undecided,
+                                           status: session.folderStatus(stems: stems),
+                                           cropped: session.crops.count))
+        }
     }
 
     public func sessionDetail(date: String) async throws -> SessionDetail {
         let folder = try sessionFolder(date: date)
-        let pairs = try pairs(in: folder, date: date)
+        let (pairs, declared) = try pairs(in: folder, date: date)
         let session = try loadSession(folder, date: date)
-        return detail(date: date, session: session, pairs: pairs, rev: Self.revision(folder))
+        return detail(date: date, session: session, pairs: pairs, declared: declared, rev: Self.revision(folder))
     }
 
     public func preview(date: String, stem: String) async throws -> PreviewAsset {
-        let pair = try validatedPair(date: date, stem: stem)
+        let (pair, declared) = try validatedPair(date: date, stem: stem)
         do {
-            let preview = try PreviewStore.preview(cfg: cfg, date: date, pair: pair)
+            let preview = try PreviewStore.preview(cfg: cfg, date: date, pair: pair, declared: declared)
             return PreviewAsset(fileURL: preview.url, etag: preview.etag)
         } catch let error as PreviewError {
             switch error {
@@ -54,7 +80,7 @@ public struct CoreCullBackend: CullBackend {
     public func applyChanges(date: String,
                              changes: [PhotoCullServer.SessionChange]) async throws -> SessionDetail {
         let folder = try sessionFolder(date: date)
-        let pairs = try pairs(in: folder, date: date)
+        let (pairs, declared) = try pairs(in: folder, date: date)
         let known = Set(pairs.map(\.stem))
 
         // Validate the whole batch before writing anything: a queue that names
@@ -79,7 +105,8 @@ public struct CoreCullBackend: CullBackend {
         // Nothing to do: do not rewrite the sidecar (and churn `rev`) for a no-op.
         if incoming.isEmpty {
             let session = try loadSession(folder, date: date)
-            return detail(date: date, session: session, pairs: pairs, rev: Self.revision(folder))
+            return detail(date: date, session: session, pairs: pairs, declared: declared,
+                          rev: Self.revision(folder))
         }
 
         let session: Session
@@ -97,7 +124,8 @@ public struct CoreCullBackend: CullBackend {
         // the open session is merged by its own ~1 s sidecar poll.
         NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
                                         userInfo: [RemoteSessionNotice.dateKey: date])
-        return detail(date: date, session: session, pairs: pairs, rev: Self.revision(folder))
+        return detail(date: date, session: session, pairs: pairs, declared: declared,
+                      rev: Self.revision(folder))
     }
 
     // MARK: - Validation
@@ -116,23 +144,28 @@ public struct CoreCullBackend: CullBackend {
         throw CullBackendError.notFound("unknown session \(date)")
     }
 
-    private func pairs(in folder: URL, date: String) throws -> [FilePair] {
+    /// The pairs on disk, plus — on a host receiving uploads — the photos the
+    /// manifest declares whose JPG has not arrived (with that declared JPG).
+    private func pairs(in folder: URL, date: String) throws -> (pairs: [FilePair], declared: [String: SyncFile]) {
+        let present: [FilePair]
         do {
-            return try FilePairs.pairs(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
+            present = try FilePairs.pairs(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
         } catch {
             throw CullBackendError.failure("cannot read session \(date): \(error.localizedDescription)")
         }
+        guard readsUploads, let manifest = SyncStore.manifest(cfg: cfg, date: date) else { return (present, [:]) }
+        return SyncStore.sessionPairs(cfg: cfg, date: date, present: present, manifest: manifest)
     }
 
     /// `stem` must be one of the session's actual (uppercased) stems.
-    private func validatedPair(date: String, stem: String) throws -> FilePair {
+    private func validatedPair(date: String, stem: String) throws -> (FilePair, SyncFile?) {
         let folder = try sessionFolder(date: date)
-        let all = try pairs(in: folder, date: date)
+        let (all, declared) = try pairs(in: folder, date: date)
         let wanted = stem.uppercased()
         guard let pair = all.first(where: { $0.stem == wanted }) else {
             throw CullBackendError.notFound("unknown photo \(stem) in session \(date)")
         }
-        return pair
+        return (pair, declared[wanted])
     }
 
     private func loadSession(_ folder: URL, date: String) throws -> Session {
@@ -150,7 +183,7 @@ public struct CoreCullBackend: CullBackend {
     // MARK: - Wire mapping
 
     private func detail(date: String, session: Session, pairs: [FilePair],
-                        rev: String) -> SessionDetail {
+                        declared: [String: SyncFile], rev: String) -> SessionDetail {
         let photos = pairs.map { pair -> SessionPhoto in
             let crop = session.crop(for: pair.stem).map {
                 PhotoCullServer.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
@@ -162,7 +195,7 @@ public struct CoreCullBackend: CullBackend {
                                 tilt: session.tilt(for: pair.stem),
                                 crop: crop,
                                 preview: previewPath(date: date, stem: pair.stem,
-                                                     etag: previewETag(pair)))
+                                                     etag: previewETag(pair, declared[pair.stem])))
         }
         return SessionDetail(date: date, rev: rev, lastIndex: session.lastIndex, photos: photos)
     }
@@ -176,8 +209,8 @@ public struct CoreCullBackend: CullBackend {
     /// Source-derived, so it matches what the preview route will serve.
     /// A source that cannot be stat'ed falls back to a format-only tag; the
     /// preview request then reports the real failure.
-    private func previewETag(_ pair: FilePair) -> String {
-        (try? PreviewStore.etag(for: pair)) ?? "v\(PreviewStore.formatVersion)"
+    private func previewETag(_ pair: FilePair, _ declared: SyncFile?) -> String {
+        (try? PreviewStore.etag(for: pair, declared: declared)) ?? "v\(PreviewStore.formatVersion)"
     }
 
     private static func pathComponent(_ value: String) -> String {

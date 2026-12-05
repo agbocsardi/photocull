@@ -70,13 +70,19 @@ public enum PreviewStore {
     /// URL and ETag of the preview for `pair.jpg` in session `date`, generating
     /// (or regenerating) it when missing or stale. Errors are thrown for bad
     /// `date`/`stem` and unreadable sources; the cache folder is created here.
-    public static func preview(cfg: PCConfig, date: String, pair: FilePair) throws -> Preview {
+    ///
+    /// `declared` is the uploading Mac's description of a JPG that has not
+    /// reached this host yet (docs/REMOTE-CULL.md §7): while `pair.jpg` is
+    /// absent its size and mtime stand in for the source stamp, so a preview
+    /// uploaded ahead of its original is served. Nothing is generated then.
+    public static func preview(cfg: PCConfig, date: String, pair: FilePair,
+                               declared: SyncFile? = nil) throws -> Preview {
         try validate(date, name: "date")
         try validate(pair.stem, name: "stem")
         let folder = try directory(cfg: cfg, date: date)
         let previewURL = folder.appendingPathComponent(pair.stem + ".jpg")
         let stampURL = folder.appendingPathComponent(pair.stem + ".jpg.src")
-        let stamp = try sourceStamp(pair.jpg)
+        let (stamp, sourcePresent) = try effectiveStamp(pair, declared: declared)
 
         // Serialize per preview path: concurrent callers for the same stem wait
         // instead of writing the same file twice, then see the fresh result
@@ -93,21 +99,87 @@ public enum PreviewStore {
         }
 
         #if canImport(ImageIO)
+        guard sourcePresent else { throw PreviewError.generationUnavailable(pair.stem) }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         try generate(source: pair.jpg, to: previewURL, stamp: stamp, stampURL: stampURL)
         return Preview(url: previewURL, etag: stamp.etag)
         #else
         // Previews are rendered on the Mac and cached here; without ImageIO only
         // an already cached preview (returned above) can be served.
+        _ = sourcePresent
         throw PreviewError.generationUnavailable(pair.stem)
         #endif
     }
 
     /// ETag the preview for `pair` carries right now, without generating it.
     /// Used to build the `?v=<etag>` preview URL in a session listing; matches
-    /// what `preview(cfg:date:pair:)` returns for the same source.
-    public static func etag(for pair: FilePair) throws -> String {
-        try sourceStamp(pair.jpg).etag
+    /// what `preview(cfg:date:pair:declared:)` returns for the same source.
+    public static func etag(for pair: FilePair, declared: SyncFile? = nil) throws -> String {
+        try effectiveStamp(pair, declared: declared).stamp.etag
+    }
+
+    /// The local JPG's stamp, or the declared one while the JPG is absent.
+    private static func effectiveStamp(_ pair: FilePair,
+                                       declared: SyncFile?) throws -> (stamp: SourceStamp, sourcePresent: Bool) {
+        if let declared {
+            var st = stat()
+            if lstat(pair.jpg.path, &st) != 0, errno == ENOENT {
+                return (SourceStamp(declared), false)
+            }
+        }
+        return (try sourceStamp(pair.jpg), true)
+    }
+
+    // MARK: - Uploaded previews (docs/REMOTE-CULL.md §7)
+
+    /// Whether the cached preview for `stem` was made from the source `file`
+    /// describes (same size, mtime and format version).
+    public static func isCurrent(cfg: PCConfig, date: String, stem: String, source file: SyncFile,
+                                 verifiedURL: URL?) -> Bool {
+        guard (try? validate(date, name: "date")) != nil, (try? validate(stem, name: "stem")) != nil,
+              let folder = try? directory(cfg: cfg, date: date) else { return false }
+        let previewURL = folder.appendingPathComponent(stem + ".jpg")
+        let stampURL = folder.appendingPathComponent(stem + ".jpg.src")
+        guard FileManager.default.fileExists(atPath: previewURL.path),
+              let stamp = try? String(contentsOf: stampURL, encoding: .utf8) else { return false }
+        if let verifiedURL { return stamp == (try? sourceStamp(verifiedURL))?.text }
+        return stamp == SourceStamp(file).text
+    }
+
+    /// Store a preview rendered elsewhere (the uploading Mac) for the source
+    /// `file` describes, the same way a generated one is stored.
+    public static func store(cfg: PCConfig, date: String, stem: String, jpeg: Data, source file: SyncFile) throws {
+        try validate(date, name: "date")
+        try validate(stem, name: "stem")
+        let folder = try directory(cfg: cfg, date: date)
+        let previewURL = folder.appendingPathComponent(stem + ".jpg")
+        let stampURL = folder.appendingPathComponent(stem + ".jpg.src")
+        let lock = lock(forPath: previewURL.path)
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Drop the old stamp first: a crash between the two writes then leaves
+        // a preview without a stamp (regenerated or re-uploaded), never a new
+        // stamp on old bytes.
+        try? fm.removeItem(at: stampURL)
+        try jpeg.write(to: previewURL, options: .atomic)
+        try Data(SourceStamp(file).text.utf8).write(to: stampURL, options: .atomic)
+    }
+
+    /// After an original arrives, point a preview recorded against its
+    /// declared stamp at the file actually on disk, in case this filesystem
+    /// stored the modification time at a coarser resolution.
+    static func adoptSource(cfg: PCConfig, date: String, stem: String, declared file: SyncFile, source: URL) {
+        guard let folder = try? directory(cfg: cfg, date: date),
+              let actual = try? sourceStamp(source) else { return }
+        let stampURL = folder.appendingPathComponent(stem + ".jpg.src")
+        let lock = lock(forPath: folder.appendingPathComponent(stem + ".jpg").path)
+        lock.lock()
+        defer { lock.unlock() }
+        guard (try? String(contentsOf: stampURL, encoding: .utf8)) == SourceStamp(file).text,
+              actual.text != SourceStamp(file).text else { return }
+        try? Data(actual.text.utf8).write(to: stampURL, options: .atomic)
     }
 
     /// Generate every missing/stale preview for `date` in the background: low
@@ -187,6 +259,14 @@ public enum PreviewStore {
 
         var etag: String {
             String(format: "v%d-%llx-%llx", PreviewStore.formatVersion, size, mtimeNs)
+        }
+
+        init(size: UInt64, mtimeNs: UInt64) {
+            self.size = size; self.mtimeNs = mtimeNs
+        }
+
+        init(_ file: SyncFile) {
+            self.init(size: UInt64(max(file.size, 0)), mtimeNs: UInt64(max(file.mtimeNs, 0)))
         }
     }
 

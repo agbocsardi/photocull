@@ -68,7 +68,7 @@ running: retry later), 500.
 is a 404; never build file paths from unvalidated input.
 
 ### GET /api/health
-`{"ok": true, "api": 1, "name": "<host display name>"}`. Used to check a token.
+`{"ok": true, "api": 1, "name": "<host display name>", "mode": "dev", "upload": false}`. Used to check a token. `mode` is `dev`, `real` or `fixture`; `upload` advertises §7.
 
 ### GET /api/sessions
 ```json
@@ -117,7 +117,7 @@ that session is finalized (the photos are gone). Previews are disposable.
 
 A host without ImageIO (the Linux server) cannot generate previews: it serves
 an already-cached one while that source stamp still matches, and the preview
-route answers 404 otherwise. The Mac will upload previews in a later phase.
+route answers 404 otherwise. The Mac can upload previews as described in §7.
 
 ## 5. Mac "Cull from phone"
 
@@ -178,3 +178,66 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
 - Exit codes: 2 for a usage error (unknown flag, missing value, bad `--port`,
   `--pwa` not a directory, `--data-root` without `--real`), 1 for a refused data
   root or unacceptable token file.
+
+## 7. Mac → server upload
+
+Opt in under Settings → Server sync with the HTTPS origin (no path) and the
+server token. The token is stored in the Mac Keychain separately for DEV and
+REAL; DEV also permits HTTP on loopback. The app checks `/api/health` before
+sending library data: `upload` must be `true` and `mode` must match (`dev` or
+`real`). Fixtures never upload. Automatic sync runs after ingest and retries
+while the app is open; “Sync now” requests an immediate pass.
+
+Only `photocull-serve` registers these routes. They use the same bearer token
+as the culling API. Below, `S` is `/api/sync/sessions/{date}`. A date is
+`YYYY-MM-DD` (folder-name shape) or `undated`. Stems and filenames are plain
+path components, and file extensions must match the host's JPG/RAW settings.
+The server is designed for one source library per data root.
+
+- **PUT S/manifest** — `application/json`, at most 8 MiB / 20,000 photos:
+  ```json
+  {"photos":[{"stem":"IMG1","jpg":{"name":"IMG1.JPG","size":4200,
+    "sha256":"<64 lowercase hex digits>","mtime_ns":1763650000000000000}}]}
+  ```
+  `raw` is optional and has the same fields as `jpg`. Files are immutable:
+  resubmitting a manifest is safe, and additional stems or a previously
+  undeclared RAW may be added. Changing a declared file is a 409. Omitting a
+  previously declared photo never deletes anything on the server.
+- **GET S** — status of the stored manifest. Both routes return 200 with
+  `{"date":"…","previews":["IMG1"],"files":[{"name":"IMG1.JPG","state":"partial","received":42}]}`.
+  File states: `missing` (offset 0), `partial` (resume at `received`),
+  `complete` (the declared SHA-256 was verified), and `present` (a same-name
+  file exists, but has not been verified against this manifest; offset 0).
+- **PUT S/previews/{stem}** — a Mac-rendered `image/jpeg` (at most 16 MiB),
+  2048 px or smaller, as in §4. Returns 204. A declared stem is listed before
+  its JPG exists. Once its preview arrives it is served with the declared
+  JPG's source stamp until the JPG arrives, and decisions already work via
+  the usual sidecar API. Listing and detail show the union of the manifest and
+  the files on disk; `hasRaw` also reflects a declared but unreceived RAW.
+- **PUT S/files/{name}?offset=N** — raw `application/octet-stream` bytes from
+  byte offset `N` (default 0); a request may send just a prefix of the remaining
+  bytes. A file is limited to 1 GiB and cannot exceed its declared size. The
+  response is one file status (200). When all bytes are staged, the server
+  verifies SHA-256, applies the original mtime and atomically moves the file
+  into the inbox without replacing another file. For `present`, send an empty
+  body to verify the existing file; matching content is already done.
+
+Errors use the §3 JSON format: 400 invalid input, 401 bad token, 404 unknown
+session/photo/file (or unsupported route), 409 stale offset or collision
+(re-read status before retrying), 413 size limit, 422 SHA-256 mismatch (partial
+is discarded; retry from zero), and 500 storage failure. After interruption,
+GET status (or repeat the manifest PUT) and continue from the reported offset.
+
+For each date the Mac sends all previews, then all JPGs, then RAWs. Before RAWs
+it reads server decisions; it skips RAWs rejected on either device and checks
+again on subsequent passes. It neither writes decisions to the server nor
+applies server decisions locally. Unrejecting a photo makes its RAW eligible
+again; rejecting one never deletes an already-uploaded RAW. There is no Mac
+cache eviction or “safe to wipe” guarantee.
+
+The server stores manifests, partials and verification records under
+`<parent of inbox>/.photocull-incoming/<date>/` on the same filesystem as the
+inbox. Only verified originals reach `inbox/<date>/`, alongside the regular
+sidecar. Previews use `.photocull-previews/` as before. Mac checksum and upload
+bookkeeping lives in `<parent of inbox>/.photocull-sync/`, outside all session
+folders, and is not a substitute for checking the server's status.
