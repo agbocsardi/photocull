@@ -127,7 +127,10 @@ public enum Ingest {
             // Collision map per date folder: date → uppercased stem → count.
             var collisions: [String: [String: Int]] = [:]
             var inboxDir: FinalizeDirectory?
-            var destDirs: [String: FinalizeDirectory] = [:]
+            // Keep at most one open date descriptor in phase 1 so imports
+            // spanning hundreds of dates never hit macOS's 256-FD soft limit.
+            var lastDest: (date: String, dir: FinalizeDirectory)?
+            var destIdentities: [String: FinalizeIdentity] = [:]
 
             func pinnedInbox() throws -> FinalizeDirectory {
                 if let existing = inboxDir { return existing }
@@ -140,17 +143,25 @@ public enum Ingest {
                 return pinned
             }
 
-            func pinnedDest(_ date: String) throws -> FinalizeDirectory {
-                if let existing = destDirs[date] { return existing }
+            func openDest(_ date: String) throws -> FinalizeDirectory {
+                if let cached = lastDest, cached.date == date { return cached.dir }
+                lastDest = nil
                 let dir = try pinnedInbox().ensureChildDirectory(date)
-                destDirs[date] = dir
+                if let planned = destIdentities[date] {
+                    guard dir.identity.sameObject(planned) else {
+                        throw FinalizeSafetyError("Destination folder replaced: \(date)")
+                    }
+                } else {
+                    destIdentities[date] = dir.identity
+                }
+                lastDest = (date, dir)
                 return dir
             }
 
             for (file, fileSize) in files {
                 _ = progressBox.update { $0.current = file.lastPathComponent }
                 let date = ExifReader.captureDate(url: file)
-                let destDir = try pinnedDest(date)
+                let destDir = try openDest(date)
 
                 var seen = collisions[date] ?? [:]
                 let destName = safeDestName(file, seen: &seen)
@@ -160,13 +171,15 @@ public enum Ingest {
                     result.skipped += 1
                     _ = progressBox.update { $0.skipped = result.skipped }
                 } else {
-                    jobs.append(CopyJob(src: file, destFD: destDir.fd, destName: destName))
+                    jobs.append(CopyJob(src: file, date: date,
+                                        destIdentity: destDir.identity, destName: destName))
                 }
                 if !result.folders.contains(date) {
                     result.folders.append(date)
                 }
                 report()
             }
+            lastDest = nil
 
             // ── Phase 2 (parallel copies). Cross-volume copies cannot be
             // APFS-cloned (EXDEV — clonefile is same-volume only), so this
@@ -178,18 +191,22 @@ public enum Ingest {
             // on the card controller.
             if !jobs.isEmpty {
                 let pinned = try pinnedInbox()
+                // Keep the reserved `.photocull-ingest-tmp` parent so concurrent
+                // runs never remove it out from under one another; only each
+                // run's own private child directory is removed.
                 let stagingRoot = try pinned.ensureChildDirectory(".photocull-ingest-tmp")
                 let stagingRun = try stagingRoot.privateDirectory("run-")
                 defer {
                     Self.removeAllFiles(in: stagingRun)
                     try? stagingRoot.removeEmptyChild(stagingRun, requireVisible: false)
-                    _ = unlinkat(pinned.fd, ".photocull-ingest-tmp", AT_REMOVEDIR)
                 }
-                try copyAllParallel(jobs: jobs, stagingFD: stagingRun.fd,
+                try copyAllParallel(jobs: jobs, inbox: PinnedInbox(dir: pinned),
+                                    stagingFD: stagingRun.fd,
                                     progressBox: progressBox, onProgress: onProgress)
                 // Keep pinned directories open until every worker finishes.
-                _ = destDirs
                 _ = stagingRun
+                _ = stagingRoot
+                _ = pinned
             }
             result.copied = progressBox.snapshot().copied
 
@@ -282,11 +299,19 @@ public enum Ingest {
     }
 }
 
-/// One planned byte copy (phase-2 work item).
+/// One planned byte copy (phase-2 work item). Carries no open FD so large
+/// multi-date imports stay well below the per-process file descriptor limit.
 private struct CopyJob: Sendable {
     let src: URL
-    let destFD: Int32
+    let date: String
+    let destIdentity: FinalizeIdentity
     let destName: String
+}
+
+/// Read-only view of the pinned inbox directory held alive by `Ingest.run` for
+/// the entire duration of `copyAllParallel`.
+private struct PinnedInbox: @unchecked Sendable {
+    let dir: FinalizeDirectory
 }
 
 /// Lock-protected IngestProgress shared between the serial planner and the
@@ -316,6 +341,7 @@ extension Ingest {
     /// a detached task and the synchronous caller waits on a semaphore —
     /// `run` stays a synchronous API (AppState and the CLI call it directly).
     fileprivate static func copyAllParallel(jobs: [CopyJob],
+                                inbox: PinnedInbox,
                                 stagingFD: Int32,
                                 progressBox: ProgressBox,
                                 onProgress: (@Sendable (IngestProgress) -> Void)?) throws {
@@ -333,7 +359,7 @@ extension Ingest {
                     func add(_ i: Int) {
                         let job = jobs[i]
                         group.addTask {
-                            try Self.copyAndPublish(job: job, stagingFD: stagingFD)
+                            try Self.copyAndPublish(job: job, inbox: inbox, stagingFD: stagingFD)
                             let snap = progressBox.update {
                                 $0.copied += 1
                                 $0.current = job.destName
@@ -363,11 +389,12 @@ extension Ingest {
         if let error = errors.error { throw error }
     }
 
-    /// Streams `job.src` into a fresh `O_EXCL | O_NOFOLLOW` temp file inside
-    /// `stagingFD`, preserves modification time via `futimens`, and publishes
-    /// it into `job.destFD` via `exclusiveRename` (atomic, no cross-volume copy,
-    /// never overwrites an existing file).
-    private static func copyAndPublish(job: CopyJob, stagingFD: Int32) throws {
+    /// Copies `job.src` into a fresh `0o600` `O_EXCL | O_NOFOLLOW` temp file
+    /// inside `stagingFD` (preserving macOS metadata/xattrs/mode via `fcopyfile`
+    /// or Linux mode via `fchmod`, plus nanosecond mtime via `futimens`), then
+    /// reopens the planned date folder relative to `inbox.dir`, verifies its
+    /// identity, and publishes via `exclusiveRename`.
+    private static func copyAndPublish(job: CopyJob, inbox: PinnedInbox, stagingFD: Int32) throws {
         try FinalizeDirectory.basename(job.destName)
         let srcFD = open(job.src.path, O_RDONLY | O_CLOEXEC)
         guard srcFD >= 0 else { throw finalizePOSIX("open \(job.src.path)") }
@@ -378,7 +405,7 @@ extension Ingest {
         }
 
         let tmpName = ".tmp.\(UUID().uuidString)"
-        let dstFD = openat(stagingFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        let dstFD = openat(stagingFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard dstFD >= 0 else { throw finalizePOSIX("create ingest staging file") }
         var published = false
         var dstOpen = true
@@ -387,6 +414,11 @@ extension Ingest {
             if !published { _ = unlinkat(stagingFD, tmpName, 0) }
         }
 
+        #if canImport(Darwin)
+        guard fcopyfile(srcFD, dstFD, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 else {
+            throw finalizePOSIX("copy \(job.destName)")
+        }
+        #else
         var buffer = [UInt8](repeating: 0, count: 131072)
         while true {
             let n = read(srcFD, &buffer, buffer.count)
@@ -408,20 +440,32 @@ extension Ingest {
                 }
             }
         }
+        guard fchmod(dstFD, srcStat.st_mode & 0o7777) == 0 else {
+            throw finalizePOSIX("chmod \(job.destName)")
+        }
+        #endif
 
         let mtime = PreviewStore.modificationTime(srcStat)
         var times = [
             timespec(tv_sec: time_t(mtime.seconds), tv_nsec: Int(mtime.nanos)),
             timespec(tv_sec: time_t(mtime.seconds), tv_nsec: Int(mtime.nanos)),
         ]
-        _ = futimens(dstFD, &times)
+        guard futimens(dstFD, &times) == 0 else {
+            throw finalizePOSIX("set mtime \(job.destName)")
+        }
         guard close(dstFD) == 0 else {
             dstOpen = false
             throw finalizePOSIX("close \(job.destName)")
         }
         dstOpen = false
 
-        guard exclusiveRename(stagingFD, tmpName, job.destFD, job.destName) == 0 else {
+        guard let destDir = try inbox.dir.openExistingChildDirectory(job.date) else {
+            throw FinalizeSafetyError("Destination folder disappeared: \(job.date)")
+        }
+        guard destDir.identity.sameObject(job.destIdentity) else {
+            throw FinalizeSafetyError("Destination folder replaced: \(job.date)")
+        }
+        guard exclusiveRename(stagingFD, tmpName, destDir.fd, job.destName) == 0 else {
             throw finalizePOSIX("publish \(job.destName)")
         }
         published = true
