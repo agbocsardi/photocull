@@ -30,7 +30,7 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - [ ] Immich upload API for keepers (checksum dedupe; RAW+JPG grouping via the stacks API — Immich has no auto-stacker), delete own copy after confirm
   - [x] W4b: `PhotoCullImmich` client library (ping + streamed upload, SHA-1 pre-dedupe, cancellable, 2 per client); not wired yet
 - [ ] Cropped keepers: rendered on Mac before Finalize, uploaded as separate asset
-- [x] Optional Immich target for single-machine users: Settings ▸ Finalize ▸ Immich (URL in mode-scoped defaults, key in mode-scoped Keychain), background hand-off of a finalized session's archive originals through one shared client, session-date retry list (no ledger), DEV/fixture loopback-only safety gate, disabled when Server sync owns the hand-off (docs/REMOTE-CULL.md §9)
+- [x] Optional Immich target for single-machine users: Settings ▸ Finalize ▸ Immich (URL in mode-scoped defaults, key in mode-scoped Keychain), background hand-off of a finalized session's archive originals through one shared client, session-date retry list (no ledger), DEV/fixture loopback-only safety gate, disabled when Server sync owns the hand-off (docs/REMOTE-CULL.md §10)
 
 ## Homelab facts (2026-11-20, read-only survey)
 - Ubuntu x86_64 home server, 8 cores, 7.5 GB RAM, Tailscale on, Docker
@@ -89,3 +89,4 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 
 ### 2026-12-06
 - W4a merged (`8aab6bb`) after three DeepSeek rounds. Round 2 closed RAW-only/arriving/finalized-date gaps; the verification round found two more (rejected RAW-only stems archived instead of trashed; trash names and a symlinked trash root not pre-checked, which stranded a photo in the claims folder on a 500). Fixed with opt-in hooks (`rejectOrphanRAWs`, reject names in `FinalizePreparation`); coordinator re-read every `Finalize.swift` hunk: hook-free Mac path unchanged. Marker now written from an `allMoved` hook before cleanup, directory fsynced; manifest PUT takes the session flock. Waived: symlinked session folder answers 500 not 404 (pre-existing pattern); one skip log line per finalized date per pass. Merge reused the recorded conflict resolutions (REMOTE-CULL: Finalize §8, Immich §9; HOME-SERVER: Immich §10). Re-verified on merged main: `scripts/test.sh` 21/0, full Linux build, Package files unchanged, live-data find empty.
+- M-Immich merged (`8e2865e`): Mac Immich section is REMOTE-CULL §10 (§8 server Finalize, §9 Immich library); source comments renumbered. Re-verified on merged main: `scripts/test.sh` 21/0, `PhotoCull` app build, full Linux build, Package.resolved unchanged, live-data find empty.
