@@ -24,6 +24,7 @@ final class ServerSync: ObservableObject {
     private var run: Pass?
     private var timer: Task<Void, Never>?
     private var task: Task<Void, Never>?
+    private var invalidateTask: Task<Void, Never>?
     private var queued = false
     private var ingesting = false
     private var generation: UInt64 = 0
@@ -103,6 +104,24 @@ final class ServerSync: ObservableObject {
             ? "Not configured" : "Disconnected; could not remove the token from your Keychain."
     }
 
+    /// The last pass described the decisions and the folder as they were then.
+    /// A local decision or edit, a phone write this app merged, or a
+    /// folder-level operation (ingest, pair repair, finalize) can change what a
+    /// wipe would lose, so the badge is withheld until a fresh pass reports
+    /// again. Bursts — a run of keystrokes, undo — debounce into one pass.
+    /// The server is the only source of truth, and only for the moment it
+    /// answered, which is why nothing here keeps the old answer "just in case".
+    func invalidateStatuses() {
+        statuses = []
+        guard configured else { return }
+        invalidateTask?.cancel()
+        invalidateTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.request()
+        }
+    }
+
     func setIngesting(_ active: Bool) {
         ingesting = active
         // Ingest is adding photos to session folders, so the last server
@@ -162,6 +181,7 @@ final class ServerSync: ObservableObject {
         generation &+= 1
         queued = false
         timer?.cancel()
+        invalidateTask?.cancel()
         task?.cancel()
     }
 }
@@ -214,7 +234,8 @@ struct ServerSyncPanel: View {
     }
 
     /// Per-session progress from the server's own status report. Nothing is
-    /// listed until a pass succeeds, so a stale "safe to wipe" can never show.
+    /// listed until a pass succeeds, and the SAFE badge applies the freshness
+    /// bound, so a stale "safe to wipe" can never show.
     @ViewBuilder private var sessions: some View {
         if !sync.statuses.isEmpty {
             Divider()
@@ -224,28 +245,48 @@ struct ServerSyncPanel: View {
                 Text("\(sync.statuses.filter { $0.safeToWipe }.count) of \(sync.statuses.count) safe to wipe")
                     .font(Typo.caption).foregroundStyle(Palette.secondary)
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 5) {
                 ForEach(sync.statuses, id: \.date) { item in
-                    HStack(spacing: 6) {
-                        Image(systemName: item.safeToWipe ? "checkmark.shield.fill" : "shield")
-                            .font(.system(size: 10))
-                            .foregroundStyle(item.safeToWipe ? Palette.keep : Palette.quaternary)
-                        Text(item.date).font(Typo.mono).foregroundStyle(Palette.label)
-                        Spacer(minLength: 8)
-                        Text("\(item.verified)/\(item.required) verified")
-                            .font(Typo.caption)
-                            .foregroundStyle(item.safeToWipe ? Palette.keep : Palette.secondary)
-                            .help("Server-verified files / files to upload")
-                        if item.safeToWipe {
-                            DecisionBadge(text: "SAFE", color: Palette.keep, compact: true)
-                                .help("Verified on the server; the Mac original is the second copy")
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Image(systemName: item.safeToWipe ? "checkmark.shield.fill" : "shield")
+                                .font(.system(size: 10))
+                                .foregroundStyle(item.safeToWipe ? Palette.keep : Palette.quaternary)
+                            Text(item.date).font(Typo.mono).foregroundStyle(Palette.label)
+                            Spacer(minLength: 8)
+                            Text("\(item.verified)/\(item.required) verified")
+                                .font(Typo.caption)
+                                .foregroundStyle(item.safeToWipe ? Palette.keep : Palette.secondary)
+                                .help("Server-verified files / files to upload")
+                            if item.safeToWipe {
+                                DecisionBadge(text: "SAFE", color: Palette.keep, compact: true)
+                                    .help("Verified on the server; the Mac original is the second copy")
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            Text(checkedText(item.checked))
+                                .font(Typo.caption).foregroundStyle(Palette.tertiary)
+                            if let blocked = item.blocked {
+                                Text("· \(blocked)").font(Typo.caption)
+                                    .foregroundStyle(Palette.warning)
+                                    .help("A wipe would lose these; the sync cannot upload them")
+                            }
                         }
                     }
                 }
             }
-            Text("A session is safe to wipe when every JPG and every non-rejected RAW is verified on the server. Rejected RAWs stay on the Mac, and the Mac keeps every original.")
+            Text("A session is safe to wipe when every JPG and every non-rejected RAW is verified on the server and the folder holds nothing the sync can't upload. Rejected RAWs stay on the Mac, the Mac keeps every original, and an answer older than \(Int(SyncSessionStatus.freshness / 60)) min counts as unknown.")
                 .font(Typo.caption).foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// "checked 12 s ago" — the freshness bound made visible, so an answer
+    /// that expired instead of showing SAFE says why.
+    private func checkedText(_ date: Date) -> String {
+        let seconds = max(0, Int(Date().timeIntervalSince(date)))
+        if seconds < 60 { return "checked \(seconds) s ago" }
+        let minutes = seconds / 60
+        return minutes < 60 ? "checked \(minutes) min ago" : "checked \(minutes / 60) h ago"
     }
 }

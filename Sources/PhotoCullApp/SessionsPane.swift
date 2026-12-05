@@ -16,6 +16,8 @@ struct SessionsPane: View {
     }
 
     var body: some View {
+        // One dictionary per render, not one scan of `statuses` per row.
+        let statuses = self.statuses
         VStack(spacing: 0) {
             SectionHeader(text: "Sessions", number: 1,
                           focused: app.focusedPane == .sessions,
@@ -32,7 +34,7 @@ struct SessionsPane: View {
                     ScrollView {
                         LazyVStack(spacing: 1) {
                             ForEach(app.visibleSessions) { row in
-                                SessionRowView(row: row, sync: status(for: row.date))
+                                SessionRowView(row: row, sync: statuses[row.date])
                             }
                         }
                         .padding(.horizontal, 4)
@@ -48,8 +50,10 @@ struct SessionsPane: View {
         .background(Surface.chrome)
     }
 
-    private func status(for date: String) -> SyncSessionStatus? {
-        sync.statuses.first { $0.date == date }
+    /// One dictionary lookup per row instead of a scan of every status per row.
+    /// Statuses are per date and the pass never reports a date twice.
+    private var statuses: [String: SyncSessionStatus] {
+        Dictionary(sync.statuses.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     private var trailing: some View {
