@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import PhotoCullCore
 import PhotoCullHost
+import PhotoCullImmich
 
 @main
 enum PhotoCullMain {
@@ -187,6 +188,21 @@ enum RemoteCullWiring {
         ServerSync.shared.install(cfg: app.cfg) { cfg, server, token, mode, progress in
             try await SyncClient(server: server, token: token, mode: mode).run(cfg: cfg, progress: progress)
         }
+        // After ServerSync, so a configured home server is known before any
+        // queued Immich retry can run at launch. The entry point owns the
+        // client, like the phone server itself, so the app shell stays free of
+        // the Immich module.
+        ImmichUploads.shared.install(cfg: app.cfg) { origin, key in
+            let client = ImmichClient(baseURL: origin, apiKey: key)
+            return ImmichSender(
+                ping: { try await client.ping() },
+                upload: { item in
+                    try await client.upload(fileAt: item.file,
+                                            deviceAssetId: item.deviceAssetId,
+                                            fileCreatedAt: item.createdAt,
+                                            fileModifiedAt: item.modifiedAt)
+                })
+        }
         RemoteCull.shared.hooks = .init(
             start: { port, token in
                 guard let cfg = config else { throw CullServerHost.HostError.notConfigured }
@@ -198,6 +214,7 @@ enum RemoteCullWiring {
         app.configDidApply = { [weak app] applied in
             config = applied
             ServerSync.shared.updateConfig(applied)
+            ImmichUploads.shared.updateConfig(applied)
             Task { @MainActor in
                 do { try await server.reconfigure(cfg: applied) }
                 catch {
@@ -211,6 +228,7 @@ enum RemoteCullWiring {
     }
 
     static func shutdown() async {
+        ImmichUploads.shared.stop()
         ServerSync.shared.stop()
         await server.stop()
     }

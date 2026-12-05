@@ -6,7 +6,8 @@ import PackageDescription
 #if os(macOS)
 let appProducts: [Product] = [.executable(name: "PhotoCull", targets: ["PhotoCullApp"])]
 let appTargets: [Target] = [
-    .executableTarget(name: "PhotoCullApp", dependencies: ["PhotoCullCore", "PhotoCullHost"],
+    .executableTarget(name: "PhotoCullApp",
+                      dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullImmich"],
                       swiftSettings: [.swiftLanguageMode(.v5)]),
 ]
 #else

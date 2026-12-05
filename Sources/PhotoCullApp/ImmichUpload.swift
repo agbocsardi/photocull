@@ -1,0 +1,322 @@
+import Foundation
+import PhotoCullCore
+
+// ImmichUpload.swift — Settings state, Keychain scoping and the post-Finalize
+// hand-off for owners who finalize on the Mac (docs/REMOTE-CULL.md §9).
+//
+// The pass itself lives in ImmichArchive.swift; this file only supplies the
+// mode-scoped Keychain and preferences, the one shared `ImmichClient` (injected
+// by the entry point, like ServerSync's pass), the status line and the retry
+// list. Everything is scoped by `LibraryMode`: dev runs use the dev Keychain
+// service and the dev preferences suite, fixture runs persist nothing and never
+// upload, and only the installed app may reach a non-loopback Immich.
+//
+// A home-server owner has the server's Finalize as the single owner of the
+// Immich hand-off, so the Mac's section is disabled and the upload path refuses
+// while Server sync is configured.
+
+/// What the app entry point supplies: one client per saved server, created
+/// outside this file so the check builds and the app shell need not link the
+/// Immich module.
+struct ImmichSender: Sendable {
+    let ping: @Sendable () async throws -> Bool
+    let upload: @Sendable (ImmichArchive.Item) async throws -> Void
+
+    typealias Factory = (URL, String) -> ImmichSender?
+}
+
+@MainActor
+final class ImmichUploads: ObservableObject {
+    static let shared = ImmichUploads()
+    private static let urlKey = "PhotoCull.immich.serverURL"
+
+    /// Keychain service for this library mode. Fixture runs never persist, so
+    /// their service is nil and nothing can be saved or read back.
+    private static var service: String? {
+        switch LibraryMode.current {
+        case .real: return "local.photocull.immich.real"
+        case .dev: return "local.photocull.immich.dev"
+        case .fixture: return nil
+        }
+    }
+
+    @Published private(set) var server = ""
+    @Published private(set) var configured = false
+    /// What the upload is doing: "Not configured", progress, the last result or
+    /// the error that left a session queued for retry.
+    @Published private(set) var status = "Not configured"
+    @Published private(set) var busy = false
+    /// Session dates whose upload did not finish, retried whole.
+    @Published private(set) var pending: [String] = []
+    /// Result of "Test connection", kept apart from the upload status.
+    @Published private(set) var testNote: String?
+
+    private var cfg: PCConfig?
+    private var makeSender: ImmichSender.Factory?
+    private var sender: ImmichSender?
+    private var origin: URL?
+    private var task: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private let retries = ImmichRetryList(defaults: AppDefaults.store)
+
+    private init() {}
+
+    // MARK: - Wiring
+
+    /// The app's current config and the first read of the persisted settings.
+    /// Called once at launch, after ServerSync has read its own configuration,
+    /// so an already-configured home server is known before any retry runs.
+    func install(cfg: PCConfig, makeSender: @escaping ImmichSender.Factory) {
+        self.cfg = cfg
+        self.makeSender = makeSender
+        server = AppDefaults.store.string(forKey: Self.urlKey) ?? ""
+        let key = Self.service.flatMap { RemoteTokenStore.readKeychain(service: $0) } ?? ""
+        sender = nil
+        origin = nil
+        if Self.service != nil, !key.isEmpty, let saved = ImmichArchive.origin(server),
+           ImmichArchive.refusal(origin: saved, mode: mode) == nil,
+           let built = makeSender(saved, key) {
+            sender = built
+            origin = saved
+        }
+        configured = sender != nil
+        if !configured, !server.isEmpty {
+            status = key.isEmpty ? "Enter the Immich API key again." : "Enter the Immich server address again."
+        }
+        pending = retries.dates
+        retryPending()
+    }
+
+    func updateConfig(_ cfg: PCConfig) {
+        self.cfg = cfg
+    }
+
+    func stop() {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+        busy = false
+    }
+
+    /// The server's Finalize owns the Immich hand-off once Server sync is on.
+    var ownedByServer: Bool { ServerSync.shared.configured }
+
+    private var mode: ImmichArchive.Mode {
+        switch LibraryMode.current {
+        case .real: return .real
+        case .dev: return .dev
+        case .fixture: return .fixture
+        }
+    }
+
+    // MARK: - Settings
+
+    /// Validates, gate-checks and stores the address and API key. The key goes
+    /// to the mode-scoped Keychain, never to config.toml or the preferences.
+    @discardableResult
+    func save(server rawServer: String, apiKey rawKey: String) -> Bool {
+        guard let service = Self.service else { return false }
+        guard !ownedByServer else {
+            status = "Your home server handles Immich after its own Finalize."
+            return false
+        }
+        guard !busy else { return false }
+        guard let origin = ImmichArchive.origin(rawServer) else {
+            status = "Enter the Immich server address, e.g. http://127.0.0.1:2283."
+            return false
+        }
+        if let refusal = ImmichArchive.refusal(origin: origin, mode: mode) {
+            status = refusal.description
+            return false
+        }
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            status = "Enter an Immich API key."
+            return false
+        }
+        guard let newSender = makeSender?(origin, key) else {
+            status = "That Immich address cannot be used."
+            return false
+        }
+        guard RemoteTokenStore.writeKeychain(key, service: service) else {
+            status = "Could not save the Immich API key to your Keychain."
+            return false
+        }
+        AppDefaults.store.set(origin.absoluteString, forKey: Self.urlKey)
+        server = origin.absoluteString
+        sender = newSender
+        self.origin = origin
+        configured = true
+        testNote = nil
+        status = "Ready"
+        pending = retries.dates
+        retryPending()
+        return true
+    }
+
+    func disconnect() {
+        guard let service = Self.service else { return }
+        generation &+= 1
+        task?.cancel()
+        task = nil
+        busy = false
+        AppDefaults.store.removeObject(forKey: Self.urlKey)
+        _ = RemoteTokenStore.deleteKeychain(service: service)
+        retries.clear()
+        server = ""
+        sender = nil
+        origin = nil
+        configured = false
+        pending = []
+        testNote = nil
+        status = "Not configured"
+    }
+
+    /// `GET /api/server/ping` against the address in the field (or the saved
+    /// one). Ping needs no credentials in Immich, so it proves the server is
+    /// reachable, not that the key is valid; a wrong key surfaces on upload.
+    func testConnection(_ rawServer: String) async {
+        guard Self.service != nil else {
+            testNote = ImmichArchive.Refusal.fixture.description
+            return
+        }
+        let text = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = text.isEmpty ? server : text
+        guard let origin = ImmichArchive.origin(address) else {
+            testNote = "Enter the Immich server address, e.g. http://127.0.0.1:2283."
+            return
+        }
+        if let refusal = ImmichArchive.refusal(origin: origin, mode: mode) {
+            testNote = refusal.description
+            return
+        }
+        guard let probe = makeSender?(origin, "") else {
+            testNote = "That Immich address cannot be used."
+            return
+        }
+        testNote = "Checking \(origin.absoluteString)…"
+        do {
+            let alive = try await probe.ping()
+            testNote = alive
+                ? "Immich answered at \(origin.absoluteString). Uploading still needs a valid API key."
+                : "That address answered, but not like an Immich server."
+        } catch {
+            testNote = error.localizedDescription
+        }
+    }
+
+    // MARK: - Upload
+
+    /// Called after a successful Mac Finalize. Queues the dates and starts the
+    /// pass unless this mode, the configuration or the home server says no.
+    func enqueue(dates: [String], cfg: PCConfig) {
+        self.cfg = cfg
+        guard mode != .fixture, configured, sender != nil, !ownedByServer else { return }
+        for date in dates where ImmichRetryList.plausible(date) { retries.add(date) }
+        pending = retries.dates
+        retryPending()
+    }
+
+    /// Uploads every queued session that has not been tried in this pass. Safe
+    /// to call from the Retry button, at launch and after Finalize; a running
+    /// pass re-reads the list when it moves to the next session.
+    func retryPending() {
+        guard mode != .fixture, let cfg, let sender, let origin else { return }
+        // Checked on every pass, not only when saving: a stored address from an
+        // earlier build or a changed mode must still pass the gate.
+        if let refusal = ImmichArchive.refusal(origin: origin, mode: mode) {
+            status = refusal.description
+            return
+        }
+        guard !ownedByServer else {
+            status = "Your home server handles Immich after its own Finalize."
+            return
+        }
+        guard task == nil else { return }
+        guard !retries.dates.isEmpty else {
+            pending = []
+            return
+        }
+        let gen = generation
+        busy = true
+        task = Task { [weak self] in
+            await self?.run(cfg: cfg, sender: sender, generation: gen)
+        }
+    }
+
+    /// One pass over the queued dates. Each date is a whole session: on the
+    /// first failed file the date stays queued and the pass stops instead of
+    /// hammering a server that is down or a key that was rejected.
+    private func run(cfg: PCConfig, sender: ImmichSender, generation gen: UInt64) async {
+        defer {
+            task = nil
+            busy = false
+            pending = retries.dates
+        }
+        let archive = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
+        var sent = 0
+        var attempted: Set<String> = []
+        while true {
+            guard gen == generation, !Task.isCancelled else { return }
+            guard let date = retries.dates.first(where: { !attempted.contains($0) }) else { break }
+            attempted.insert(date)
+            let folder = archive.appendingPathComponent(date)
+            do {
+                // Directory reads and EXIF metadata are blocking: prepare the
+                // session on the generic executor, never on the main actor.
+                let items = try await Self.prepare(folder: folder, jpgExts: cfg.jpgExtSet,
+                                                   rawExts: cfg.rawExtSet)
+                // A session whose keepers were all rejected (or archived by an
+                // older run) has nothing to send; it is done, not failed.
+                guard !items.isEmpty else {
+                    retries.remove(date)
+                    continue
+                }
+                status = "Uploading \(date) · 0/\(items.count)"
+                try await ImmichArchive.upload(items, send: { item in
+                    try await sender.upload(item)
+                }, progress: { done, total in
+                    await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
+                })
+                retries.remove(date)
+                sent += items.count
+            } catch is CancellationError {
+                return
+            } catch {
+                retries.add(date)
+                status = "Immich upload failed: \(error.localizedDescription)"
+                break
+            }
+        }
+        guard gen == generation else { return }
+        pending = retries.dates
+        if sent > 0, retries.isEmpty {
+            status = "Sent \(sent) to Immich"
+        }
+    }
+
+    private func show(_ text: String, generation gen: UInt64) {
+        guard busy, gen == generation else { return }
+        status = text
+    }
+
+    /// One session's assets. `nonisolated async`, so the scan and the EXIF reads
+    /// run off the main actor (SE-0338) whatever actor called it.
+    private nonisolated static func prepare(folder: URL, jpgExts: Set<String>,
+                                            rawExts: Set<String>) async throws -> [ImmichArchive.Item] {
+        let files = try ImmichArchive.files(in: folder, jpgExts: jpgExts, rawExts: rawExts)
+        return ImmichArchive.items(files: files, captureDate: Self.captureDate)
+    }
+
+    /// EXIF DateTimeOriginal as local wall-clock time when the file has it,
+    /// else nil so the modification date is used. Same metadata read the Info
+    /// pane already does; nothing is decoded.
+    private nonisolated static func captureDate(_ file: URL) -> Date? {
+        guard let text = ExifReader.read(url: file).dateTimeOriginal else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: text)
+    }
+}

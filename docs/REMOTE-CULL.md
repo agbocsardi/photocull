@@ -381,6 +381,56 @@ accepted for the agreed signature and not sent — Immich v3 has no such field
 (v3.0 removed `deviceId`/`deviceAssetId`; dedupe is by checksum) — so the
 parameter stays for the Finalize pass's retry bookkeeping.
 
-Still missing, by design: reading keepers from a finalized session, deleting
-PhotoCull's copy only after Immich confirmed the asset, and wiring the client
-into `photocull-serve`. Neither the app nor the server links it yet.
+Still missing, by design: deleting PhotoCull's copy only after Immich
+confirmed the asset, and wiring the client into `photocull-serve`. The Mac app
+links it for the single-machine hand-off (§9); the server does not yet.
+
+## 9. Immich from the Mac app (single-machine)
+
+Owners without a home server finalize on the Mac. When they configure an
+Immich server, each successful Mac Finalize sends that session's keepers to it.
+Everything else stays as before: the Mac keeps its accepted copy, nothing is
+deleted or moved, and no route or phone flow exposes an upload.
+
+**Settings.** Settings ▸ Finalize ▸ Immich holds the server address and API
+key. The address is stored in the mode-scoped preferences (`AppDefaults`), the
+key in the mode-scoped login Keychain — never in `config.toml`, never logged.
+The section is off until both are saved. "Test Connection" runs `ping()`
+against the address in the field: it proves the server answers, not that the
+key is valid (a wrong key surfaces as a 401 on upload). Fixture runs show the
+section as unavailable and persist nothing.
+
+**What is sent.** Only the finalized session's originals in
+`<archive>/<date>/` — each JPG and each RAW as a separate asset (JPG before RAW
+per stem, sorted). Rendered crops and export copies live in the exports folder
+and are not read. `fileCreatedAt` is EXIF `DateTimeOriginal` when the file has
+one, otherwise the file's modification date; `fileModifiedAt` is always the
+modification date. The upload runs in the background, off the main actor,
+through one shared `ImmichClient`, whose own cap keeps at most two transfers in
+flight. Sessions are uploaded one at a time.
+
+**Safety gate (DEV and fixture builds).** A development build may only upload
+to an Immich whose URL host is loopback — `127.0.0.1`, `::1` or `localhost` —
+i.e. a fake/dev server on the same Mac; any other address is refused with a
+message, at save time and again before the first file. Fixture runs never
+upload at all. The installed app (REAL mode) has no host restriction, so the
+owner's Immich may live anywhere on the network. The rule exists so a dev run
+can never push the owner's test photos into a real Immich.
+
+**Retry, no ledger.** Immich's checksum dedupe makes re-sending a finished file
+a cheap `duplicate`, so the app keeps only a mode-scoped list of session dates
+whose upload did not finish. Those dates are retried on the next launch, after
+the next Finalize, and from the section's "Retry" button; a completed session
+leaves the list. There is no per-file ledger and no resume at a byte offset.
+A failed pass stops at the first failed file and leaves the session queued
+rather than hammering a server that is down or a key that was rejected.
+
+**Home-server owners.** Once Server sync is configured, the server's Finalize
+owns the Finalize → Immich hand-off. The Mac section is disabled with a
+one-line explanation and the upload path refuses, so the two hosts cannot both
+claim the same session.
+
+**Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
+client does not return asset ids, so the Mac hand-off uploads the pair as two
+assets. Creating one stack per capture through `/api/stacks` is a deliberate
+follow-up, not part of this pass.
