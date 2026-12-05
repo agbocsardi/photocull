@@ -12,7 +12,7 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 
 ## Wave 2 — wiring
 - [x] W2-wire: core-backed `CullBackend` (Library + SessionStore + PreviewStore), start/stop from the panel, bundle `pwa/` into app, warm-up after ingest
-- [ ] W2-e2e: run dev build headless server against seeded dev library, drive API + PWA, verify no real-data writes
+- [x] W2-e2e: run dev build headless server against seeded dev library, drive API + PWA, verify no real-data writes
 
 ## Wave 3 — home server
 - [x] L1-core: Core + Server + Host + tests build on Linux (swift:6.1-noble Docker); Darwin/ImageIO behind `#if canImport`; macOS-only app target; Linux PreviewStore serves cached previews only
@@ -68,4 +68,5 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - GPT-6.2-sol verification of `14671aa`: the 6 prior items all resolved; `merge after fixes` with 2 Medium + 1 Low, all in Ingest (one open FD per date hit EMFILE at 256 FDs; the pinned copy lost mode/xattrs and ignored failed mtime writes; a run could remove another run's staging parent). The quota died mid-fix; picked up on Pi: fixes committed (`1d0ae4f`) after macOS checks + pinned Linux build + real-data isolation re-check.
 - Merged S1-sync into main (`f481ca2`, no-ff). `scripts/test.sh` on merged main: CHECKS 21, FAILURES 0. Not pushed. Owner next: deploy per docs/HOME-SERVER.md, then Settings → Server sync on the Mac.
 - Owner decisions: this slice builds the safe-to-wipe indicator only — Mac original eviction waits for server-side Finalize (Wave 4) and will move files to the macOS Trash. All implementer and reviewer agents are now Pi DeepSeek V4.1 Flash (thinking max); the coordinator writes briefs, verifies live-data isolation and merges. Live data stays untouched: fixtures/dev libraries/temp dirs only.
+- W2-e2e done on merged main (DeepSeek, fixtures only): API + PWA + mode-gate refusals all green, token never logged, live-data find empty (re-verified by coordinator). Two doc nits found, deferred to the decision-sync slice: §2 says a cleared decision "removes it from its map" but the app intentionally writes an `.undecided` value back (crop/tilt/rotation clears do remove); §3 "replaying a queue is idempotent" is only approximate for a future-dated `at` (per-request clamp can bump the stamp).
 - Parallel wave of 4 small tasks launched (S2-state was already running): W2-e2e (headless DEV validation of main, no code changes), W4a server-side Finalize (archive + trash-with-retention + staging cleanup; closes the abandoned-partials waiver), W4b Immich upload client module (library only, no wiring). Deferred until these land: two-way decision sync and Mac-side crop rendering (both touch the same files as running tasks).
