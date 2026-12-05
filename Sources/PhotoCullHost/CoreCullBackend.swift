@@ -79,7 +79,7 @@ public struct CoreCullBackend: CullBackend {
     }
 
     public func sessionDetail(date: String) async throws -> SessionDetail {
-        let folder = try sessionFolder(date: date)
+        let folder = try knownSessionFolder(cfg: cfg, date: date)
         let (items, manifestBytes) = try sessionPhotos(in: folder, date: date)
         let (session, sidecarBytes) = try loadSessionWithBytes(folder, date: date)
         return try detail(date: date, session: session, sidecarBytes: sidecarBytes,
@@ -111,7 +111,7 @@ public struct CoreCullBackend: CullBackend {
 
     public func applyChanges(date: String,
                              changes: [PhotoCullServer.SessionChange]) async throws -> SessionDetail {
-        let folder = try sessionFolder(date: date)
+        let folder = try knownSessionFolder(cfg: cfg, date: date)
         let (items, manifestBytes) = try sessionPhotos(in: folder, date: date)
         let known = Set(items.map(\.stem))
 
@@ -162,23 +162,6 @@ public struct CoreCullBackend: CullBackend {
 
     // MARK: - Validation
 
-    /// The inbox's own child folder named `date`, or 404. This is the same set
-    /// `GET /api/sessions` lists (it skips only folders it cannot read), and
-    /// the URL comes from the directory entry, never from the request string.
-    private func sessionFolder(date: String) throws -> URL {
-        guard date.utf8.first != UInt8(ascii: ".") else {
-            throw CullBackendError.notFound("unknown session \(date)")
-        }
-        let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
-        let children = (try? FileManager.default.contentsOfDirectory(
-            at: inbox, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        for child in children where child.lastPathComponent == date {
-            let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            if isDirectory { return child }
-        }
-        throw CullBackendError.notFound("unknown session \(date)")
-    }
-
     /// The photos on disk, plus — on a host receiving uploads — orphan RAWs
     /// and the photos declared in the manifest.
     private func sessionPhotos(in folder: URL, date: String) throws
@@ -207,7 +190,7 @@ public struct CoreCullBackend: CullBackend {
 
     /// `stem` must be one of the session's actual (uppercased) stems.
     private func validatedPhoto(date: String, stem: String) throws -> SyncSessionPhoto {
-        let folder = try sessionFolder(date: date)
+        let folder = try knownSessionFolder(cfg: cfg, date: date)
         let (all, _) = try sessionPhotos(in: folder, date: date)
         let wanted = stem.uppercased()
         guard let item = all.first(where: { $0.stem == wanted }) else {
@@ -357,4 +340,22 @@ public struct CoreCullBackend: CullBackend {
     private static func mixByte(_ hash: inout UInt64, _ byte: UInt8) {
         hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
     }
+}
+
+/// The inbox's own child folder named `date`, or 404. This is the same set
+/// `GET /api/sessions` lists (it skips only folders it cannot read), and the URL
+/// comes from the directory entry, never from the request string. Shared with
+/// `CoreFinalizer` so every route agrees on what a session is.
+func knownSessionFolder(cfg: PCConfig, date: String) throws -> URL {
+    guard date.utf8.first != UInt8(ascii: ".") else {
+        throw CullBackendError.notFound("unknown session \(date)")
+    }
+    let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
+    let children = (try? FileManager.default.contentsOfDirectory(
+        at: inbox, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+    for child in children where child.lastPathComponent == date {
+        let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+        if isDirectory { return child }
+    }
+    throw CullBackendError.notFound("unknown session \(date)")
 }

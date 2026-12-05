@@ -298,6 +298,7 @@ private struct FinalizeTab: View {
                         .foregroundStyle(Palette.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                ImmichSettingsSection(readOnly: readOnly)
             }
             .padding(Metric.sheetPadding)
             .frame(maxWidth: .infinity, alignment: .leading)

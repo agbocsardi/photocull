@@ -30,7 +30,7 @@ export PHOTOCULL_UID=$(id -u) PHOTOCULL_GID=$(id -g)   # defaults: 1000:1000
 export PORT=8723                                       # default
 ```
 
-The later Immich upload phase adds `IMMICH_URL` and `IMMICH_API_KEY` (§9); no
+The later Immich upload phase adds `IMMICH_URL` and `IMMICH_API_KEY` (§10); no
 code reads them yet.
 
 ## 3. Data root
@@ -48,8 +48,8 @@ The server never creates the root, the marker or the inbox. Session folders are
 `inbox/<YYYY-MM-DD>/`, holding photos plus the `.photocull.json` sidecar;
 `.photocull-previews/` (uploaded previews) and `.photocull-incoming/` (upload
 manifests and staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no
-extra volume mounts are needed. `archive/` and `dump/` appear under the root
-when Finalize runs (a later phase).
+extra volume mounts are needed. `archive/` and `trash/` appear beside them once
+a session is finalized on the server (§8); `dump/` is Mac-only and stays empty.
 
 ## 4. Token file
 
@@ -129,7 +129,43 @@ Sessions appear in the phone PWA as soon as previews arrive, and culling
 on its own. Abandoned `.part` files under `.photocull-incoming/` are safe to
 delete when no upload is running.
 
-## 8. Stop, update, and what does not work yet
+## 8. Finalize on the server
+
+A decided session can be finalized where its photos live
+([REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)):
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
+  -H 'Content-Type: application/json' -d '{"confirm": true}' \
+  "http://127.0.0.1:$PORT/api/sessions/2026-11-20/finalize"
+```
+
+Keepers move byte for byte to `archive/<date>/`, rejects and their RAWs (a
+rejected RAW-only stem included) to `trash/<date>/`, and the emptied session
+folder with its `.photocull.json` goes away along with that date's
+`.photocull-incoming/` and `.photocull-previews/` folders. The route is a 409
+while any photo is still undecided, while the date is still syncing (§7: every
+declared file must be `complete`), or when a destination name is taken, in
+`archive/<date>/` or in `trash/<date>/`; it never renders crops, tilt or
+rotation — that needs macOS, so edited keepers stay a Mac-side job. The date is
+then recorded in `.photocull-finalized/` beside the inbox as soon as the last
+photo has moved, so the Mac's later upload passes skip it instead of recreating
+the session it just emptied. No Immich upload yet.
+
+Rejects are kept, not deleted: `--trash-retention-days N` (default `30`, `0` =
+keep forever) removes whole `trash/<date>/` folders older than that. The sweep
+runs once at startup, before the API starts listening, so a long upload or a
+request never races it; it only removes entries named `YYYY-MM-DD` that are real
+directories (a symlinked trash root or a symlinked entry is refused, and
+`undated` is never swept). To change it, add the flag to the `command:` list in
+`deploy/compose.yaml`:
+
+```yaml
+      - --trash-retention-days
+      - "90"
+```
+
+## 9. Stop, update, and what does not work yet
 
 ```bash
 docker compose -f deploy/compose.yaml down        # stop and remove the container
@@ -142,13 +178,13 @@ A startup refusal (missing marker, bad token file) is permanent, so with
 
 Still pending (later phases): two-way decision sync back to the Mac, Mac cache
 eviction (sessions the server has verified are marked “safe to wipe”; the Mac
-keeps every original until eviction ships), Finalize on the server, and the
-Immich upload flow (the client library exists — §9).
+keeps every original until eviction ships), cropped keepers rendered on the Mac
+before upload, and the Immich upload flow (the client library exists — §10).
 
-## 9. Immich upload (later phase)
+## 10. Immich upload (later phase)
 
 Server-side Finalize will upload keepers to Immich through `PhotoCullImmich`
-([REMOTE-CULL.md §8](REMOTE-CULL.md#8-immich-upload-library-only)). Nothing
+([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-only)). Nothing
 reads these settings yet; when the upload phase lands they join the
 container's environment and come from the git-ignored `.env` or the shell,
 never from the committed `deploy/compose.yaml`:

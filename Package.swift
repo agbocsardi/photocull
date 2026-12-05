@@ -6,7 +6,8 @@ import PackageDescription
 #if os(macOS)
 let appProducts: [Product] = [.executable(name: "PhotoCull", targets: ["PhotoCullApp"])]
 let appTargets: [Target] = [
-    .executableTarget(name: "PhotoCullApp", dependencies: ["PhotoCullCore", "PhotoCullHost"],
+    .executableTarget(name: "PhotoCullApp",
+                      dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullImmich"],
                       swiftSettings: [.swiftLanguageMode(.v5)]),
 ]
 #else
@@ -22,7 +23,9 @@ let package = Package(
         .library(name: "PhotoCullServer", targets: ["PhotoCullServer"]),
         // The host behind the HTTP API: PhotoCullCore answers CullServer's questions.
         .library(name: "PhotoCullHost", targets: ["PhotoCullHost"]),
-        // Immich upload client (docs/REMOTE-CULL.md §8). No flow calls it yet.
+        // Immich upload client (docs/REMOTE-CULL.md §9). The Mac app sends a
+        // finalized session's keepers through it (§10); the home server does not
+        // upload yet.
         .library(name: "PhotoCullImmich", targets: ["PhotoCullImmich"]),
         // Headless host for a home server: the same API and PWA, own data root.
         .executable(name: "photocull-serve", targets: ["PhotoCullServe"]),

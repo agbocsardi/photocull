@@ -1,0 +1,248 @@
+import Foundation
+
+// ImmichArchive.swift — the Mac-side "send this finalized session's keepers to
+// Immich" pass (docs/REMOTE-CULL.md §10).
+//
+// Foundation only on purpose: no UI, no Keychain, no LibraryMode global and no
+// reference to ImmichClient. The app supplies the mode, the archive folder and
+// the upload call; a throwaway harness can compile this file with
+// PhotoCullImmich's sources and drive the same scan, safety gate, upload loop
+// and retry list.
+//
+// Nothing here deletes or moves a file: Finalize owns the archive, this reads it.
+
+/// The parts of the post-Finalize Immich hand-off that decide *what* may be
+/// sent and *how* the session is tracked, independent of the app shell.
+enum ImmichArchive {
+    /// Mirrors `LibraryMode.current`, kept separate so this file needs no Core
+    /// import. `real` is the installed app; `dev` and `fixture` are throwaway.
+    enum Mode: Sendable, Equatable {
+        case real, dev, fixture
+    }
+
+    /// Why a mode may not upload to an origin. Fixture never uploads; any other
+    /// non-REAL build may only reach a loopback server, so development runs
+    /// cannot push the owner's test photos into a real Immich.
+    enum Refusal: Error, Equatable, CustomStringConvertible, Sendable {
+        case fixture
+        case notLoopback(host: String)
+
+        var description: String {
+            switch self {
+            case .fixture:
+                return "Immich uploads are unavailable in disposable fixture mode."
+            case .notLoopback(let host):
+                return "In a development build, Immich must run on this Mac: "
+                    + "\(host) is not a loopback address. Use 127.0.0.1, ::1 or localhost."
+            }
+        }
+    }
+
+    /// One original and the timestamps Immich stores for it.
+    struct Item: Sendable, Equatable {
+        /// JPG or RAW, still in the archive folder.
+        var file: URL
+        var deviceAssetId: String
+        var createdAt: Date
+        var modifiedAt: Date
+    }
+
+    // MARK: - Addressing
+
+    /// The server address typed in Settings: an http(s) origin without
+    /// credentials, query, fragment or path. A trailing `/api` is accepted and
+    /// dropped, the same normalization `ImmichClient` applies.
+    static func origin(_ raw: String) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, var components = URLComponents(string: text),
+              let host = components.host, !host.isEmpty,
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.port.map({ (1...65535).contains($0) }) ?? true,
+              ["", "/", "/api", "/api/"].contains(components.path) else { return nil }
+        components.scheme = scheme
+        components.path = ""
+        return components.url
+    }
+
+    /// Whether `host` is this Mac. `::1` arrives without brackets from
+    /// URLComponents, but the bracketed spelling is accepted too.
+    static func isLoopback(_ host: String?) -> Bool {
+        guard let host else { return false }
+        return ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host.lowercased())
+    }
+
+    /// The upload gate for one mode. REAL has no host restriction (the owner's
+    /// server may be anywhere); DEV allows loopback only; fixture never uploads.
+    static func refusal(origin: URL, mode: Mode) -> Refusal? {
+        switch mode {
+        case .fixture: return .fixture
+        case .real: return nil
+        case .dev:
+            return isLoopback(origin.host)
+                ? nil
+                : .notLoopback(host: origin.host ?? "that address")
+        }
+    }
+
+    // MARK: - What to send
+
+    /// The originals in one finalized `<archive>/<date>` folder: every JPG and
+    /// RAW, each an asset of its own. Only the archived originals are read —
+    /// Finalize's rendered copies live in the exports folder, never here.
+    /// Dotfiles and subdirectories are skipped like every other scan.
+    static func files(in folder: URL, jpgExts: Set<String>, rawExts: Set<String>) throws -> [URL] {
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey])
+        let originals = entries.filter { url in
+            let name = url.lastPathComponent
+            guard name.utf8.first != UInt8(ascii: ".") else { return false }
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            guard !isDirectory else { return false }
+            let ext = url.pathExtension.uppercased()
+            return jpgExts.contains(ext) || rawExts.contains(ext)
+        }
+        // By stem, then a capture's JPG before its RAW, then the name: the order
+        // docs/REMOTE-CULL.md §10 promises and what a per-capture stack will want
+        // once the hand-off creates one.
+        return originals.sorted { left, right in
+            let leftStem = Array(left.deletingPathExtension().lastPathComponent.utf8)
+            let rightStem = Array(right.deletingPathExtension().lastPathComponent.utf8)
+            guard leftStem == rightStem else { return leftStem.lexicographicallyPrecedes(rightStem) }
+            let leftIsJPG = jpgExts.contains(left.pathExtension.uppercased())
+            let rightIsJPG = jpgExts.contains(right.pathExtension.uppercased())
+            guard leftIsJPG == rightIsJPG else { return leftIsJPG }
+            return Array(left.lastPathComponent.utf8)
+                .lexicographicallyPrecedes(Array(right.lastPathComponent.utf8))
+        }
+    }
+
+    /// Attach Immich's timestamps to each file. `captureDate` supplies EXIF when
+    /// the app has it; the modification date is the fallback for both.
+    /// `deviceAssetId` is PhotoCull's stable id (the stem); Immich v3 dedupes by
+    /// checksum and ignores it, so it only makes retries legible.
+    static func items(files: [URL], captureDate: (URL) -> Date?) -> [Item] {
+        files.map { file in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
+            let modified = (attributes?[.modificationDate] as? Date) ?? Date()
+            return Item(file: file,
+                        deviceAssetId: file.deletingPathExtension().lastPathComponent.uppercased(),
+                        createdAt: captureDate(file) ?? modified,
+                        modifiedAt: modified)
+        }
+    }
+
+    // MARK: - Failures
+
+    /// Why a session's upload failed, reduced to what decides its fate.
+    enum FailureKind: Sendable, Equatable {
+        /// The archive folder or one of its files could not be read or scanned.
+        case localFile
+        /// Immich answered with this status.
+        case http(Int)
+        /// No answer at all: DNS, connection or timeout.
+        case transport
+        /// An answer that was not the JSON the contract expects.
+        case unexpected
+    }
+
+    /// Whether a failed session can never succeed by being retried.
+    ///
+    /// A missing or unreadable archive copy, and a rejection that will not change
+    /// (4xx other than 401, 403, 408 and 429 — those mean the key is wrong, the
+    /// key is forbidden, or the server is busy, which the owner can fix), are
+    /// terminal: the date leaves the retry list with a note instead of blocking
+    /// every later session forever. Transport errors, 5xx and those four codes
+    /// keep today's behaviour — stop the pass, keep the date queued.
+    static func isTerminal(_ kind: FailureKind) -> Bool {
+        switch kind {
+        case .localFile:
+            return true
+        case .transport, .unexpected:
+            return false
+        case .http(let status):
+            guard (400..<500).contains(status) else { return false }
+            return ![401, 403, 408, 429].contains(status)
+        }
+    }
+
+    // MARK: - Upload
+
+    /// Sends the items one at a time through `send`, reporting how many of how
+    /// many are done. Sequential per session keeps the retry unit a session; the
+    /// shared client's own cap still bounds anything running alongside.
+    ///
+    /// Stops at the first failure: the session stays queued and Immich's
+    /// checksum dedupe makes re-sending the finished files cheap. Cancelling the
+    /// calling task aborts at the next file and never reports success.
+    static func upload(_ items: [Item],
+                       send: (Item) async throws -> Void,
+                       progress: @Sendable (Int, Int) async -> Void) async throws {
+        for (index, item) in items.enumerated() {
+            try Task.checkCancellation()
+            try await send(item)
+            await progress(index + 1, items.count)
+        }
+    }
+}
+
+/// Session dates whose Immich upload did not finish. There is deliberately no
+/// per-file ledger: Immich's checksum dedupe makes re-sending a finished file a
+/// cheap `duplicate`, so a session is retried as a whole until it completes.
+///
+/// The store is passed in (the app gives its mode-scoped `AppDefaults.store`),
+/// so a harness never reaches the owner's preferences.
+struct ImmichRetryList {
+    static let key = "PhotoCull.immich.pendingDates"
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults) { self.defaults = defaults }
+
+    /// Queued session dates, oldest first, de-duplicated.
+    var dates: [String] {
+        // Filtered on read, not only on write: a preference damaged by hand or by
+        // an older build must never become a path component either.
+        let stored = defaults.stringArray(forKey: Self.key) ?? []
+        return Array(Set(stored.filter(Self.plausible))).sorted()
+    }
+
+    var isEmpty: Bool { dates.isEmpty }
+
+    func add(_ date: String) {
+        guard Self.plausible(date) else { return }
+        save(dates + [date])
+    }
+
+    func remove(_ date: String) {
+        save(dates.filter { $0 != date })
+    }
+
+    func clear() {
+        defaults.removeObject(forKey: Self.key)
+    }
+
+    private func save(_ dates: [String]) {
+        let unique = Array(Set(dates)).sorted()
+        if unique.isEmpty { defaults.removeObject(forKey: Self.key) }
+        else { defaults.set(unique, forKey: Self.key) }
+    }
+
+    /// A session folder name as Ingest writes it: `YYYY-MM-DD` or `undated`.
+    /// Keeps a damaged preference from ever becoming a path component.
+    static func plausible(_ date: String) -> Bool {
+        if date == "undated" { return true }
+        let bytes = Array(date.utf8)
+        guard bytes.count == 10 else { return false }
+        for (index, byte) in bytes.enumerated() {
+            if index == 4 || index == 7 {
+                guard byte == UInt8(ascii: "-") else { return false }
+            } else {
+                guard (48...57).contains(byte) else { return false }
+            }
+        }
+        return true
+    }
+}

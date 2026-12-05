@@ -1009,6 +1009,10 @@ final class AppState: ObservableObject {
                 finalizeStats = []
                 let retained = result.retainedFolders.isEmpty ? "" : " — retained: \(result.retainedFolders.joined(separator: ", "))"
                 toastMessage("Finalized \(result.sessions) session(s) — \(result.archived) archived, \(result.trashed) trashed\(retained)")
+                // The archive now holds this run's keepers; Immich reads them in
+                // the background when the owner configured a target. Nothing
+                // is deleted or moved, and fixture/server-owned setups refuse.
+                ImmichUploads.shared.enqueue(dates: dates, cfg: cfg)
             } catch {
                 guard bulkOperation == .finalize(token) else { return }
                 finishFileOperation(affected: Set(dates))
