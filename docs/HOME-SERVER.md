@@ -141,8 +141,9 @@ A startup refusal (missing marker, bad token file) is permanent, so with
 `restart: unless-stopped` the container restarts in a loop; `logs` shows why.
 
 Still pending (later phases): two-way decision sync back to the Mac, Mac cache
-eviction / "safe to wipe", Finalize on the server, and the Immich upload flow
-(the client library exists — §9).
+eviction (sessions the server has verified are marked “safe to wipe”; the Mac
+keeps every original until eviction ships), Finalize on the server, and the
+Immich upload flow (the client library exists — §9).
 
 ## 9. Immich upload (later phase)
 

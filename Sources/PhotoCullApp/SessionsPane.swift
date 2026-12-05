@@ -6,8 +6,18 @@ import PhotoCullCore
 /// subtle hover, quiet selection, no heavy borders.
 struct SessionsPane: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject private var sync: ServerSync
+
+    /// Observes the uploader so a session's "safe to wipe" badge appears as
+    /// soon as the server verifies its files.
+    @MainActor
+    init() {
+        _sync = ObservedObject(wrappedValue: ServerSync.shared)
+    }
 
     var body: some View {
+        // One dictionary per render, not one scan of `statuses` per row.
+        let statuses = self.statuses
         VStack(spacing: 0) {
             SectionHeader(text: "Sessions", number: 1,
                           focused: app.focusedPane == .sessions,
@@ -24,7 +34,7 @@ struct SessionsPane: View {
                     ScrollView {
                         LazyVStack(spacing: 1) {
                             ForEach(app.visibleSessions) { row in
-                                SessionRowView(row: row)
+                                SessionRowView(row: row, sync: statuses[row.date])
                             }
                         }
                         .padding(.horizontal, 4)
@@ -38,6 +48,12 @@ struct SessionsPane: View {
             }
         }
         .background(Surface.chrome)
+    }
+
+    /// One dictionary lookup per row instead of a scan of every status per row.
+    /// Statuses are per date and the pass never reports a date twice.
+    private var statuses: [String: SyncSessionStatus] {
+        Dictionary(sync.statuses.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     private var trailing: some View {
@@ -148,6 +164,8 @@ private struct FilteredSessionsState: View {
 private struct SessionRowView: View {
     @EnvironmentObject var app: AppState
     let row: SessionRow
+    /// Present once the sync pass knows this session's server state.
+    var sync: SyncSessionStatus?
 
     @StateObject private var hover = ViewState(false)
 
@@ -173,6 +191,12 @@ private struct SessionRowView: View {
                         .font(isActive ? Typo.headline : Typo.body)
                         .foregroundStyle(isActive ? Palette.label : Palette.secondary)
                     Spacer(minLength: 0)
+                    if let sync, sync.safeToWipe {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.keep)
+                            .help("Safe to wipe — \(sync.verified)/\(sync.required) files verified on the server")
+                    }
                     DecisionBadge(text: row.status.rawValue, color: row.status.color, compact: true)
                 }
 

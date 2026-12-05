@@ -522,6 +522,9 @@ final class AppState: ObservableObject {
         redoStack.removeAll()
         if target === session { revision += 1 }
         persist(target, date)
+        // A decision or edit can change what a wipe would lose (an un-rejected
+        // RAW becomes required again), so the last server report stops applying.
+        ServerSync.shared.invalidateStatuses()
     }
 
     func undo() {
@@ -531,6 +534,7 @@ final class AppState: ObservableObject {
         redoStack.append(edit)
         if edit.target === session { revision += 1 }
         persist(edit.target, edit.date)
+        ServerSync.shared.invalidateStatuses()
         if edit.target !== session, edit.date == activeDate { reloadSidecar() }
         refreshRows()
         toastMessage("Undid \(edit.what)")
@@ -543,6 +547,7 @@ final class AppState: ObservableObject {
         undoStack.append(edit)
         if edit.target === session { revision += 1 }
         persist(edit.target, edit.date)
+        ServerSync.shared.invalidateStatuses()
         if edit.target !== session, edit.date == activeDate { reloadSidecar() }
         refreshRows()
         toastMessage("Redid \(edit.what)")
@@ -602,6 +607,9 @@ final class AppState: ObservableObject {
         guard !session.hasSameContent(as: merged) else { return }
         session.adopt(merged)
         revision += 1
+        // Another writer (the embedded phone API) changed this session: its
+        // decisions may differ from the ones the last server report assumed.
+        ServerSync.shared.invalidateStatuses()
         refreshRows()
         guard !cropMode, let pair = currentPair else { return }
         canvas.cropRect = session.crop(for: pair.stem) ?? .full
@@ -1023,6 +1031,10 @@ final class AppState: ObservableObject {
         if let date = activeDate, affected.contains(date) { clearActiveSession() }
         selectedDates.subtract(affected)
         bulkOperation = nil
+        // Ingest, pair repair, finalize and empty-cleanup all change what the
+        // session folders hold, so the last server report no longer describes
+        // them; the pass that runs next reports again.
+        ServerSync.shared.invalidateStatuses()
         reloadLibrary()
         if let reopen, sessions.contains(where: { $0.date == reopen }) { open(date: reopen) }
         else if activeDate == nil, let first = sessions.first { open(date: first.date) }

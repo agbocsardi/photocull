@@ -256,9 +256,70 @@ either device (including rejected RAW-only stems) and checks again on
 subsequent passes. It neither writes decisions to the server nor applies server
 decisions locally. Unrejecting a photo makes its RAW eligible again; rejecting
 one never deletes an already-uploaded RAW. Sessions with same-stem same-kind
-duplicates or non-syncable non-empty folders fail the pass rather than
-reporting "Up to date". There is no Mac cache eviction or “safe to wipe”
-guarantee.
+duplicates fail the pass rather than reporting "Up to date"; entries that are
+not syncable photos never fail it, they block that session's wipe claim (below)
+and are counted in the status line.
+
+### Per-file state and “safe to wipe”
+
+A pass is the only source of truth about the server, and only for the moment
+the server answered. For each date the Mac uses a fresh server answer from that
+same pass: the manifest `PUT` response, or — when anything was uploaded — a
+`GET S` after the uploads, since the Mac's own bookkeeping proves nothing about
+the server's disk. Nothing about that answer is persisted; the neighbouring
+`<date>.json` holds only the source stamps and SHA-256 values used to resume
+uploads and to skip re-hashing.
+
+A session is **safe to wipe** — the card may be reused — when every file the
+sync would upload for it is server-verified, i.e. two copies exist: the Mac
+original (immutable after ingest) and the server's verified copy, **and** the
+session folder holds nothing the sync cannot upload. In detail:
+
+- Required: every JPG, plus every RAW except the RAW of a photo decided reject.
+  The reject set is read fresh in the same pass from both sides — the Mac
+  sidecar and `GET /api/sessions/{date}` — so un-rejecting on either device
+  makes the RAW required again immediately, even if this pass already decided
+  to skip it. Undecided photos count in full; a file the Mac has not declared
+  yet is unverified; a session with nothing to upload never claims it.
+- Blocking: anything `missing`, `partial`, `present` or absent from the
+  server's answer, and any entry the uploader would not send at all — a
+  non-dot file that is not one of the session's JPG/RAW photos (e.g. a copied-in
+  `CLIP.MOV` or `.XMP`), or a non-dot subfolder. Dot-prefixed entries (the
+  sidecar, `.DS_Store`) never count. The Settings list names the reason
+  (“1 file sync can’t upload”). The uploader's own scope is unchanged: it still
+  sends only the configured JPG/RAW extensions.
+
+The badge is shown only while that answer is **fresh** (2 minutes): a pass
+older than that is treated as unknown, never as safe. The uploader passes
+every 30 s, so a running uploader is always well inside the bound; the bound is
+the backstop for a pass that stalled, a machine that slept, or a change nobody
+could observe yet. Statuses are withheld — the shield disappears — whenever the
+premise of the last pass changes:
+
+- any decision or edit write in the Mac app (mark, clear, crop, tilt, rotation,
+  undo, redo);
+- a phone-side write the app merges into the open session;
+- ingest, RAW pair repair, Finalize and empty-session cleanup (they change what
+  the session folders hold);
+- a failed or cancelled pass, a new or removed connection, and Disconnect.
+
+A file copied into a session folder outside Ingest is not seen until a pass
+runs — and a pass reads the folder again as it finishes, so a copy that lands
+while it runs is counted and blocks instead of being invisible to the claim.
+A decision changed on the server (a phone talking to a home-server host) is
+picked up the same way: the pass re-reads server decisions every pass even when
+no RAW is pending. What lands after the badge is shown waits for the next pass,
+and the freshness bound limits how long that answer can stand.
+
+The session list marks safe-to-wipe sessions with a shield, and Settings →
+Server sync lists each session's verified / required file count plus when it
+was checked (“checked 12 s ago”). Both come from the most recent successful
+pass and clear when a pass fails, because the server's state is then unknown.
+
+**No eviction.** Nothing on the Mac deletes or moves an original. Freeing space
+by removing server-verified originals is deferred to server-side Finalize
+(Wave 4), which will move them to the macOS Trash once the server holds its own
+verified copy.
 
 The server stores manifests, per-file lock files, partials and verification
 records under `<parent of inbox>/.photocull-incoming/<date>/` on the same
@@ -268,9 +329,9 @@ Both reads and writes refuse symlinked `.photocull-incoming/` or
 `.photocull-previews/` directories (and their date subfolders or files).
 Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` may
 persist until a later server Finalize phase cleans them up; they are safe to
-delete manually when no upload is running. Mac checksum and upload bookkeeping
-lives in `<parent of inbox>/.photocull-sync/`, outside all session folders, and
-is not a substitute for checking the server's status.
+delete manually when no upload is running. Mac checksum bookkeeping lives in
+`<parent of inbox>/.photocull-sync/`, outside all session folders, and is not a
+substitute for checking the server's status.
 
 ## 8. Immich upload (library only)
 
