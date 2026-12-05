@@ -257,8 +257,36 @@ subsequent passes. It neither writes decisions to the server nor applies server
 decisions locally. Unrejecting a photo makes its RAW eligible again; rejecting
 one never deletes an already-uploaded RAW. Sessions with same-stem same-kind
 duplicates or non-syncable non-empty folders fail the pass rather than
-reporting "Up to date". There is no Mac cache eviction or “safe to wipe”
-guarantee.
+reporting "Up to date".
+
+### Per-file state and “safe to wipe”
+
+After each pass for a date the Mac reads `GET S` and records the answer at
+`<parent of inbox>/.photocull-sync/<server + inbox digest>/state/<date>.json`:
+the server's `missing` / `partial` / `complete` / `present` for every declared
+file, and when it was checked. The Mac's own upload bookkeeping is never
+evidence that a file is still on the server, so only a status response marks a
+file verified. The neighbouring `<date>.json` keeps the source stamps and
+SHA-256 values used to resume and to skip re-hashing.
+
+A session is **safe to wipe** — the card may be reused — when every file the
+sync would upload for it is server-verified, i.e. two copies exist: the Mac
+original (immutable after ingest) and the server's verified copy. One exception
+is deliberate: the RAW of a photo rejected on the Mac or on the server, which
+the sync never uploads. JPGs are always required; undecided photos count in
+full, their RAW included; a file the Mac has not declared yet is unverified.
+Anything `missing`, `partial`, `present` or unknown therefore blocks it, and a
+session with nothing to upload never claims it.
+
+The session list marks safe-to-wipe sessions with a shield, and Settings →
+Server sync lists each session's verified / required file count. Both come from
+the most recent successful pass and clear when a pass fails, because the
+server's state is then unknown.
+
+**No eviction.** Nothing on the Mac deletes or moves an original. Freeing space
+by removing server-verified originals is deferred to server-side Finalize
+(Wave 4), which will move them to the macOS Trash once the server holds its own
+verified copy.
 
 The server stores manifests, per-file lock files, partials and verification
 records under `<parent of inbox>/.photocull-incoming/<date>/` on the same
@@ -268,6 +296,7 @@ Both reads and writes refuse symlinked `.photocull-incoming/` or
 `.photocull-previews/` directories (and their date subfolders or files).
 Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` may
 persist until a later server Finalize phase cleans them up; they are safe to
-delete manually when no upload is running. Mac checksum and upload bookkeeping
-lives in `<parent of inbox>/.photocull-sync/`, outside all session folders, and
-is not a substitute for checking the server's status.
+delete manually when no upload is running. Mac checksum, upload and
+verified-state bookkeeping lives in `<parent of inbox>/.photocull-sync/`,
+outside all session folders, and is not a substitute for checking the server's
+status.

@@ -84,7 +84,7 @@ public struct SyncSessionPhoto: Sendable, Equatable {
 
 /// Where one original stands on the receiving host.
 public struct SyncFileState: Sendable, Equatable {
-    public enum State: String, Sendable {
+    public enum State: String, Sendable, Codable {
         /// Nothing received.
         case missing
         /// `received` bytes are staged; continue at that offset.

@@ -6,6 +6,14 @@ import PhotoCullCore
 /// subtle hover, quiet selection, no heavy borders.
 struct SessionsPane: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject private var sync: ServerSync
+
+    /// Observes the uploader so a session's "safe to wipe" badge appears as
+    /// soon as the server verifies its files.
+    @MainActor
+    init() {
+        _sync = ObservedObject(wrappedValue: ServerSync.shared)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,7 +32,7 @@ struct SessionsPane: View {
                     ScrollView {
                         LazyVStack(spacing: 1) {
                             ForEach(app.visibleSessions) { row in
-                                SessionRowView(row: row)
+                                SessionRowView(row: row, sync: status(for: row.date))
                             }
                         }
                         .padding(.horizontal, 4)
@@ -38,6 +46,10 @@ struct SessionsPane: View {
             }
         }
         .background(Surface.chrome)
+    }
+
+    private func status(for date: String) -> SyncSessionStatus? {
+        sync.statuses.first { $0.date == date }
     }
 
     private var trailing: some View {
@@ -148,6 +160,8 @@ private struct FilteredSessionsState: View {
 private struct SessionRowView: View {
     @EnvironmentObject var app: AppState
     let row: SessionRow
+    /// Present once the sync pass knows this session's server state.
+    var sync: SyncSessionStatus?
 
     @StateObject private var hover = ViewState(false)
 
@@ -173,6 +187,12 @@ private struct SessionRowView: View {
                         .font(isActive ? Typo.headline : Typo.body)
                         .foregroundStyle(isActive ? Palette.label : Palette.secondary)
                     Spacer(minLength: 0)
+                    if let sync, sync.safeToWipe {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.keep)
+                            .help("Safe to wipe — \(sync.verified)/\(sync.required) files verified on the server")
+                    }
                     DecisionBadge(text: row.status.rawValue, color: row.status.color, compact: true)
                 }
 

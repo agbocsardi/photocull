@@ -21,7 +21,8 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - [x] Owner: verify macOS build/tests on the Mac after L1 (`scripts/test.sh`) — not checkable on Linux
 - [ ] Owner: create REAL data root + token on the home server and start the service (docs/HOME-SERVER.md); pick a free tailnet port and check for an existing serve handler on the backend port
 - [x] Mac → server sync: previews first, then originals (JPG before RAW, skip RAW of rejects), resumable, hash-verified
-- [ ] Per-file sync state; Mac cache eviction only after server hash match; card "safe to wipe" after 2 verified copies
+- [x] Per-file sync state + card “safe to wipe” (server status is the only evidence; rejected RAWs excluded, undecided photos must be complete)
+- [ ] Mac cache eviction (only after server hash match; deferred to server-side Finalize → macOS Trash)
 - [ ] Decision sync Mac ↔ server via the same change API (offline queue on Mac)
 
 ## Wave 4 — Finalize on server → Immich
@@ -67,3 +68,4 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - Final fixes committed on `t3/mac-server-sync` (14671aa): pinned `inbox/.photocull-ingest-tmp/<run>` staging + `exclusiveRename` with dot-folder skip in `Library`/`SyncClient`/`CoreCullBackend`, FD-pinned `readSource` + `ImagePipeline.load(data:)`, `.h-` dot-prefixed hashed cache namespace, concurrent-save-safe `Session.loadWithBytes`, matching 3-field local vs 4-field uploaded preview ETags, and preview-aware embedded `rev`. Verified macOS `scripts/test.sh` + builds + DEV checks, pinned Linux podman build, `Package.resolved` unchanged, and real-data isolation. Final GPT-6.2-sol verification running.
 - GPT-6.2-sol verification of `14671aa`: the 6 prior items all resolved; `merge after fixes` with 2 Medium + 1 Low, all in Ingest (one open FD per date hit EMFILE at 256 FDs; the pinned copy lost mode/xattrs and ignored failed mtime writes; a run could remove another run's staging parent). The quota died mid-fix; picked up on Pi: fixes committed (`1d0ae4f`) after macOS checks + pinned Linux build + real-data isolation re-check.
 - Merged S1-sync into main (`f481ca2`, no-ff). `scripts/test.sh` on merged main: CHECKS 21, FAILURES 0. Not pushed. Owner next: deploy per docs/HOME-SERVER.md, then Settings → Server sync on the Mac.
+- S2-sync (per-file sync state + card “safe to wipe”) implemented on `t3/per-file-sync-safety`. Each pass ends with `GET S` and records the server’s per-file states in `.photocull-sync/<digest>/state/<date>.json`; `SyncRunResult` carries fresh per-session `verified/required/safeToWipe` to the app, which clears them when a pass fails. Sessions list shows a shield on safe sessions; Settings → Server sync lists X/Y verified per session. No eviction; contract §7 documents the definition and defers eviction to server Finalize.
