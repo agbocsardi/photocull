@@ -401,13 +401,13 @@ key is valid (a wrong key surfaces as a 401 on upload). Fixture runs show the
 section as unavailable and persist nothing.
 
 **What is sent.** Only the finalized session's originals in
-`<archive>/<date>/` — each JPG and each RAW as a separate asset (JPG before RAW
-per stem, sorted). Rendered crops and export copies live in the exports folder
-and are not read. `fileCreatedAt` is EXIF `DateTimeOriginal` when the file has
-one, otherwise the file's modification date; `fileModifiedAt` is always the
-modification date. The upload runs in the background, off the main actor,
-through one shared `ImmichClient`, whose own cap keeps at most two transfers in
-flight. Sessions are uploaded one at a time.
+`<archive>/<date>/` — each JPG and each RAW as a separate asset, ordered by
+stem with a capture's JPG before its RAW. Rendered crops and export copies live
+in the exports folder and are not read. `fileCreatedAt` is EXIF
+`DateTimeOriginal` when the file has one, otherwise the file's modification
+date; `fileModifiedAt` is always the modification date. The upload runs in the
+background, off the main actor, through one shared `ImmichClient`, whose own cap
+keeps at most two transfers in flight. Sessions are uploaded one at a time.
 
 **Safety gate (DEV and fixture builds).** A development build may only upload
 to an Immich whose URL host is loopback — `127.0.0.1`, `::1` or `localhost` —
@@ -425,10 +425,21 @@ leaves the list. There is no per-file ledger and no resume at a byte offset.
 A failed pass stops at the first failed file and leaves the session queued
 rather than hammering a server that is down or a key that was rejected.
 
-**Home-server owners.** Once Server sync is configured, the server's Finalize
-owns the Finalize → Immich hand-off. The Mac section is disabled with a
-one-line explanation and the upload path refuses, so the two hosts cannot both
-claim the same session.
+A session that cannot succeed by retrying is dropped from the list instead, so
+one broken date can never block every later one: its archive folder or a file
+in it is missing or unreadable, or Immich rejected a file for good — any 4xx
+except 401, 403, 408 and 429, which mean a wrong key, a forbidden key, or a
+server that is busy or timing out, and so are worth retrying. The section keeps
+a short note naming the date and the reason (until the app quits or Immich is
+disconnected), the pass moves on to the next date, and the archive copy is not
+touched.
+
+**Home-server owners.** Once Server sync is configured, the server's Finalize is
+meant to be the single owner of the Finalize → Immich hand-off, so the Mac
+section is disabled with a one-line explanation and the upload path refuses —
+including for a pass that is already running, which stops before its next file.
+The home server has no Immich upload yet, so until it gets one, Immich uploads
+are off while Server sync is configured.
 
 **Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
 client does not return asset ids, so the Mac hand-off uploads the pair as two

@@ -23,7 +23,9 @@ let package = Package(
         .library(name: "PhotoCullServer", targets: ["PhotoCullServer"]),
         // The host behind the HTTP API: PhotoCullCore answers CullServer's questions.
         .library(name: "PhotoCullHost", targets: ["PhotoCullHost"]),
-        // Immich upload client (docs/REMOTE-CULL.md §8). No flow calls it yet.
+        // Immich upload client (docs/REMOTE-CULL.md §8). The Mac app sends a
+        // finalized session's keepers through it (§9); the home server does not
+        // upload yet.
         .library(name: "PhotoCullImmich", targets: ["PhotoCullImmich"]),
         // Headless host for a home server: the same API and PWA, own data root.
         .executable(name: "photocull-serve", targets: ["PhotoCullServe"]),

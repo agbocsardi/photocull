@@ -29,7 +29,8 @@ struct ImmichSettingsSection: View {
                     .font(Typo.caption)
                     .foregroundStyle(Palette.tertiary)
             } else if sync.configured {
-                Label("Your home server sends keepers to Immich after its own Finalize. Set Immich up on the server instead.",
+                Label("Immich uploads will move to your home server once it supports them. "
+                      + "Until then, Mac uploads are off while Server sync is configured.",
                       systemImage: "server.rack")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.secondary)
@@ -51,6 +52,11 @@ struct ImmichSettingsSection: View {
                 .foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// The queued dates that are not the one the pass is uploading right now.
+    private var waiting: [String] {
+        immich.pending.filter { $0 != immich.uploading }
     }
 
     private var addressFields: some View {
@@ -101,10 +107,21 @@ struct ImmichSettingsSection: View {
                 .foregroundStyle(Palette.secondary)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
-            if !immich.pending.isEmpty {
-                Text("Waiting to retry: \(immich.pending.joined(separator: ", "))")
+            if let uploading = immich.uploading {
+                Text("Uploading: \(uploading)")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.secondary)
+            }
+            if !waiting.isEmpty {
+                Text("Waiting to retry: \(waiting.joined(separator: ", "))")
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !immich.dropped.isEmpty {
+                Text("Skipped: " + immich.dropped.joined(separator: "; "))
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if LibraryMode.current != .real {

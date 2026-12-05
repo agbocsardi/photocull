@@ -96,14 +96,27 @@ enum ImmichArchive {
     static func files(in folder: URL, jpgExts: Set<String>, rawExts: Set<String>) throws -> [URL] {
         let entries = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isDirectoryKey])
-        return entries.filter { url in
+        let originals = entries.filter { url in
             let name = url.lastPathComponent
             guard name.utf8.first != UInt8(ascii: ".") else { return false }
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             guard !isDirectory else { return false }
             let ext = url.pathExtension.uppercased()
             return jpgExts.contains(ext) || rawExts.contains(ext)
-        }.sorted { $0.lastPathComponent.utf8.lexicographicallyPrecedes($1.lastPathComponent.utf8) }
+        }
+        // By stem, then a capture's JPG before its RAW, then the name: the order
+        // docs/REMOTE-CULL.md §9 promises and what a per-capture stack will want
+        // once the hand-off creates one.
+        return originals.sorted { left, right in
+            let leftStem = Array(left.deletingPathExtension().lastPathComponent.utf8)
+            let rightStem = Array(right.deletingPathExtension().lastPathComponent.utf8)
+            guard leftStem == rightStem else { return leftStem.lexicographicallyPrecedes(rightStem) }
+            let leftIsJPG = jpgExts.contains(left.pathExtension.uppercased())
+            let rightIsJPG = jpgExts.contains(right.pathExtension.uppercased())
+            guard leftIsJPG == rightIsJPG else { return leftIsJPG }
+            return Array(left.lastPathComponent.utf8)
+                .lexicographicallyPrecedes(Array(right.lastPathComponent.utf8))
+        }
     }
 
     /// Attach Immich's timestamps to each file. `captureDate` supplies EXIF when
@@ -118,6 +131,40 @@ enum ImmichArchive {
                         deviceAssetId: file.deletingPathExtension().lastPathComponent.uppercased(),
                         createdAt: captureDate(file) ?? modified,
                         modifiedAt: modified)
+        }
+    }
+
+    // MARK: - Failures
+
+    /// Why a session's upload failed, reduced to what decides its fate.
+    enum FailureKind: Sendable, Equatable {
+        /// The archive folder or one of its files could not be read or scanned.
+        case localFile
+        /// Immich answered with this status.
+        case http(Int)
+        /// No answer at all: DNS, connection or timeout.
+        case transport
+        /// An answer that was not the JSON the contract expects.
+        case unexpected
+    }
+
+    /// Whether a failed session can never succeed by being retried.
+    ///
+    /// A missing or unreadable archive copy, and a rejection that will not change
+    /// (4xx other than 401, 403, 408 and 429 — those mean the key is wrong, the
+    /// key is forbidden, or the server is busy, which the owner can fix), are
+    /// terminal: the date leaves the retry list with a note instead of blocking
+    /// every later session forever. Transport errors, 5xx and those four codes
+    /// keep today's behaviour — stop the pass, keep the date queued.
+    static func isTerminal(_ kind: FailureKind) -> Bool {
+        switch kind {
+        case .localFile:
+            return true
+        case .transport, .unexpected:
+            return false
+        case .http(let status):
+            guard (400..<500).contains(status) else { return false }
+            return ![401, 403, 408, 429].contains(status)
         }
     }
 
@@ -156,7 +203,10 @@ struct ImmichRetryList {
 
     /// Queued session dates, oldest first, de-duplicated.
     var dates: [String] {
-        Array(Set(defaults.stringArray(forKey: Self.key) ?? [])).sorted()
+        // Filtered on read, not only on write: a preference damaged by hand or by
+        // an older build must never become a path component either.
+        let stored = defaults.stringArray(forKey: Self.key) ?? []
+        return Array(Set(stored.filter(Self.plausible))).sorted()
     }
 
     var isEmpty: Bool { dates.isEmpty }

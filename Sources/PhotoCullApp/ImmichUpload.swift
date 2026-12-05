@@ -7,13 +7,16 @@ import PhotoCullCore
 // The pass itself lives in ImmichArchive.swift; this file only supplies the
 // mode-scoped Keychain and preferences, the one shared `ImmichClient` (injected
 // by the entry point, like ServerSync's pass), the status line and the retry
-// list. Everything is scoped by `LibraryMode`: dev runs use the dev Keychain
-// service and the dev preferences suite, fixture runs persist nothing and never
-// upload, and only the installed app may reach a non-loopback Immich.
+// list. How a failure is worded and whether it is worth retrying lives in
+// ImmichReport.swift. Everything is scoped by `LibraryMode`: dev runs use the
+// dev Keychain service and the dev preferences suite, fixture runs persist
+// nothing and never upload, and only the installed app may reach a non-loopback
+// Immich.
 //
-// A home-server owner has the server's Finalize as the single owner of the
-// Immich hand-off, so the Mac's section is disabled and the upload path refuses
-// while Server sync is configured.
+// A home-server owner has the server's Finalize as the intended single owner of
+// the Immich hand-off, so the Mac's section is disabled and the upload path
+// refuses while Server sync is configured. The server does not upload yet, so
+// that is a preview of the hand-over, not a feature that works there today.
 
 /// What the app entry point supplies: one client per saved server, created
 /// outside this file so the check builds and the app shell need not link the
@@ -48,13 +51,29 @@ final class ImmichUploads: ObservableObject {
     @Published private(set) var busy = false
     /// Session dates whose upload did not finish, retried whole.
     @Published private(set) var pending: [String] = []
+    /// The date the running pass is on, listed apart from `pending` so the
+    /// section never calls the session it is uploading "waiting to retry".
+    @Published private(set) var uploading: String?
+    /// Sessions the pass dropped because retrying cannot help, each a short
+    /// "date — reason" note. Kept until the app quits or Immich is disconnected:
+    /// they are the owner's only signal that a finalized session never reached
+    /// Immich (its archive copy is untouched).
+    @Published private(set) var dropped: [String] = []
     /// Result of "Test connection", kept apart from the upload status.
     @Published private(set) var testNote: String?
+
+    /// What a disabled-by-the-server pass or save reports. The home server has
+    /// no Immich upload yet, so this is the whole story for now.
+    private static let serverOwnedStatus =
+        "Immich uploads will move to your home server once it supports them; until then, "
+        + "Mac uploads are off while Server sync is configured."
 
     private var cfg: PCConfig?
     private var makeSender: ImmichSender.Factory?
     private var sender: ImmichSender?
     private var origin: URL?
+    /// The saved key, held only to scrub it out of any text shown to the owner.
+    private var secret = ""
     private var task: Task<Void, Never>?
     private var generation: UInt64 = 0
     private let retries = ImmichRetryList(defaults: AppDefaults.store)
@@ -73,6 +92,7 @@ final class ImmichUploads: ObservableObject {
         let key = Self.service.flatMap { RemoteTokenStore.readKeychain(service: $0) } ?? ""
         sender = nil
         origin = nil
+        secret = key
         if Self.service != nil, !key.isEmpty, let saved = ImmichArchive.origin(server),
            ImmichArchive.refusal(origin: saved, mode: mode) == nil,
            let built = makeSender(saved, key) {
@@ -96,6 +116,7 @@ final class ImmichUploads: ObservableObject {
         task?.cancel()
         task = nil
         busy = false
+        uploading = nil
     }
 
     /// The server's Finalize owns the Immich hand-off once Server sync is on.
@@ -117,7 +138,7 @@ final class ImmichUploads: ObservableObject {
     func save(server rawServer: String, apiKey rawKey: String) -> Bool {
         guard let service = Self.service else { return false }
         guard !ownedByServer else {
-            status = "Your home server handles Immich after its own Finalize."
+            status = Self.serverOwnedStatus
             return false
         }
         guard !busy else { return false }
@@ -146,6 +167,7 @@ final class ImmichUploads: ObservableObject {
         server = origin.absoluteString
         sender = newSender
         self.origin = origin
+        secret = key
         configured = true
         testNote = nil
         status = "Ready"
@@ -161,15 +183,20 @@ final class ImmichUploads: ObservableObject {
         task = nil
         busy = false
         AppDefaults.store.removeObject(forKey: Self.urlKey)
-        _ = RemoteTokenStore.deleteKeychain(service: service)
+        let removed = RemoteTokenStore.deleteKeychain(service: service)
         retries.clear()
         server = ""
         sender = nil
         origin = nil
+        secret = ""
         configured = false
         pending = []
+        uploading = nil
+        dropped = []
         testNote = nil
-        status = "Not configured"
+        status = removed
+            ? "Not configured"
+            : "Disconnected; could not remove the Immich API key from your Keychain."
     }
 
     /// `GET /api/server/ping` against the address in the field (or the saved
@@ -201,7 +228,7 @@ final class ImmichUploads: ObservableObject {
                 ? "Immich answered at \(origin.absoluteString). Uploading still needs a valid API key."
                 : "That address answered, but not like an Immich server."
         } catch {
-            testNote = error.localizedDescription
+            testNote = ImmichReport.text(for: error, secret: secret)
         }
     }
 
@@ -229,7 +256,7 @@ final class ImmichUploads: ObservableObject {
             return
         }
         guard !ownedByServer else {
-            status = "Your home server handles Immich after its own Finalize."
+            status = Self.serverOwnedStatus
             return
         }
         guard task == nil else { return }
@@ -245,35 +272,54 @@ final class ImmichUploads: ObservableObject {
     }
 
     /// One pass over the queued dates. Each date is a whole session: on the
-    /// first failed file the date stays queued and the pass stops instead of
-    /// hammering a server that is down or a key that was rejected.
+    /// first failed file the pass stops instead of hammering a server that is
+    /// down or a key that was rejected. A session that cannot succeed by
+    /// retrying is dropped from the list with a note and the pass moves on, so
+    /// one broken date cannot block every later one forever.
     private func run(cfg: PCConfig, sender: ImmichSender, generation gen: UInt64) async {
         defer {
-            task = nil
-            busy = false
-            pending = retries.dates
+            // A pass that was stopped, disconnected or replaced must not clear
+            // the state of the pass that took its place.
+            if gen == generation {
+                task = nil
+                busy = false
+                uploading = nil
+                pending = retries.dates
+            }
         }
         let archive = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
         var sent = 0
+        var skipped: [String] = []
         var attempted: Set<String> = []
         while true {
             guard gen == generation, !Task.isCancelled else { return }
+            // Ownership can flip mid-pass; the server's Finalize is the single
+            // owner from that moment, so stop before the next date.
+            guard !ownedByServer else {
+                status = Self.serverOwnedStatus
+                return
+            }
             guard let date = retries.dates.first(where: { !attempted.contains($0) }) else { break }
             attempted.insert(date)
-            let folder = archive.appendingPathComponent(date)
+            uploading = date
+            var failure: String?
             do {
                 // Directory reads and EXIF metadata are blocking: prepare the
                 // session on the generic executor, never on the main actor.
-                let items = try await Self.prepare(folder: folder, jpgExts: cfg.jpgExtSet,
-                                                   rawExts: cfg.rawExtSet)
+                let items = try await Self.prepare(folder: archive.appendingPathComponent(date),
+                                                   jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
                 // A session whose keepers were all rejected (or archived by an
                 // older run) has nothing to send; it is done, not failed.
                 guard !items.isEmpty else {
                     retries.remove(date)
+                    uploading = nil
                     continue
                 }
                 status = "Uploading \(date) · 0/\(items.count)"
                 try await ImmichArchive.upload(items, send: { item in
+                    // The same flip, checked between files: a session already in
+                    // flight stops instead of racing the server for it.
+                    if self.ownedByServer { throw CancellationError() }
                     try await sender.upload(item)
                 }, progress: { done, total in
                     await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
@@ -283,16 +329,38 @@ final class ImmichUploads: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
-                retries.add(date)
-                status = "Immich upload failed: \(error.localizedDescription)"
+                let reason = ImmichReport.text(for: error, secret: secret)
+                if ImmichArchive.isTerminal(ImmichReport.kind(of: error)) {
+                    retries.remove(date)
+                    skipped.append(date)
+                    drop(date, reason)
+                } else {
+                    retries.add(date)
+                    failure = reason
+                }
+            }
+            uploading = nil
+            if let failure {
+                status = "Immich upload failed: \(failure)"
                 break
             }
         }
         guard gen == generation else { return }
         pending = retries.dates
         if sent > 0, retries.isEmpty {
-            status = "Sent \(sent) to Immich"
+            status = skipped.isEmpty
+                ? "Sent \(sent) to Immich"
+                : "Sent \(sent) to Immich; skipped \(skipped.joined(separator: ", "))"
         }
+    }
+
+    /// A session removed from the list because retrying cannot help. The note
+    /// names the date and the reason, the status keeps the latest one visible and
+    /// the section lists them all; the archive copy is not touched.
+    private func drop(_ date: String, _ reason: String) {
+        dropped.append("\(date) — \(reason)")
+        if dropped.count > 4 { dropped.removeFirst(dropped.count - 4) }
+        status = "Skipped \(date): \(reason)"
     }
 
     private func show(_ text: String, generation gen: UInt64) {
