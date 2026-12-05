@@ -30,6 +30,9 @@ export PHOTOCULL_UID=$(id -u) PHOTOCULL_GID=$(id -g)   # defaults: 1000:1000
 export PORT=8723                                       # default
 ```
 
+The later Immich upload phase adds `IMMICH_URL` and `IMMICH_API_KEY` (§9); no
+code reads them yet.
+
 ## 3. Data root
 
 A folder of its own, **not** inside another app's data (e.g. Immich's upload
@@ -138,4 +141,29 @@ A startup refusal (missing marker, bad token file) is permanent, so with
 `restart: unless-stopped` the container restarts in a loop; `logs` shows why.
 
 Still pending (later phases): two-way decision sync back to the Mac, Mac cache
-eviction / "safe to wipe", Finalize on the server, and Immich upload.
+eviction / "safe to wipe", Finalize on the server, and the Immich upload flow
+(the client library exists — §9).
+
+## 9. Immich upload (later phase)
+
+Server-side Finalize will upload keepers to Immich through `PhotoCullImmich`
+([REMOTE-CULL.md §8](REMOTE-CULL.md#8-immich-upload-library-only)). Nothing
+reads these settings yet; when the upload phase lands they join the
+container's environment and come from the git-ignored `.env` or the shell,
+never from the committed `deploy/compose.yaml`:
+
+```bash
+export IMMICH_URL=http://127.0.0.1:2283   # Immich's origin on the host
+export IMMICH_API_KEY=...                 # from Immich, never committed
+```
+
+Create the API key in Immich (Account Settings → API Keys) with the
+`asset.upload` permission and nothing else. Because the container uses the host
+network, Immich's own published port on the host's loopback is the origin to
+use. Immich keeps owning its upload library: PhotoCull sends bytes over HTTP
+and never writes into it (§3).
+
+The client spools each upload body to the system temporary directory, which is
+`tmpfs` in this container. Before the upload phase ships, give it a disk-backed
+`TMPDIR` (e.g. a folder under the data root) so a large RAW is not written
+into RAM.

@@ -8,5 +8,8 @@ dist/
 .DS_Store
 *.xcuserstate
 
+# Deploy-time secrets (docs/HOME-SERVER.md §9)
+.env
+
 # Local audits stay out of the public repo
 docs/performance-audit.md
