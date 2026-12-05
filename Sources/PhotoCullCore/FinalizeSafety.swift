@@ -152,7 +152,9 @@ final class FinalizeDirectory {
         try verifyVisible()
         let name = prefix + UUID().uuidString
         guard mkdirat(fd, name, 0o700) == 0 else { throw finalizePOSIX("mkdir private directory") }
-        let child = try FinalizeDirectory(url.appendingPathComponent(name))
+        guard let child = try openExistingChildDirectory(name) else {
+            throw FinalizeSafetyError("Private directory disappeared")
+        }
         let anchored = try readIdentity(name, regular: false)
         guard anchored.sameObject(child.identity) else { throw FinalizeSafetyError("Private directory replaced") }
         return child

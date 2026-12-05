@@ -166,6 +166,9 @@ public struct CoreCullBackend: CullBackend {
     /// `GET /api/sessions` lists (it skips only folders it cannot read), and
     /// the URL comes from the directory entry, never from the request string.
     private func sessionFolder(date: String) throws -> URL {
+        guard date.utf8.first != UInt8(ascii: ".") else {
+            throw CullBackendError.notFound("unknown session \(date)")
+        }
         let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
         let children = (try? FileManager.default.contentsOfDirectory(
             at: inbox, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
@@ -242,7 +245,7 @@ public struct CoreCullBackend: CullBackend {
                                 crop: crop,
                                 preview: previewPath(date: date, stem: item.stem, etag: etag))
         }
-        let rev = Self.revision(sidecarBytes: sidecarBytes, readsUploads: readsUploads,
+        let rev = Self.revision(sidecarBytes: sidecarBytes,
                                 manifestBytes: manifestBytes, photos: photos)
         return SessionDetail(date: date, rev: rev, lastIndex: session.lastIndex, photos: photos)
     }
@@ -308,20 +311,14 @@ public struct CoreCullBackend: CullBackend {
                               reject: row.reject, undecided: row.undecided, status: status)
     }
 
-    /// Opaque `rev`: hashes the exact sidecar bytes decoded for this response
-    /// and — on a host receiving uploads — the stored manifest and every photo's
-    /// preview URL (including availability and content hash), so open PWA
-    /// clients never see mismatched decisions + `rev` and pick up arriving or
-    /// replaced previews.
-    private static func revision(sidecarBytes: Data?, readsUploads: Bool,
+    /// Opaque `rev`: hashes the exact sidecar bytes decoded for this response,
+    /// any stored manifest, and every photo's preview URL (including
+    /// availability and content hash), so open PWA clients never see mismatched
+    /// decisions + `rev` and pick up arriving or replaced previews on both
+    /// embedded and home-server hosts.
+    private static func revision(sidecarBytes: Data?,
                                  manifestBytes: Data?, photos: [SessionPhoto]) -> String {
-        if !readsUploads {
-            guard let sidecarBytes else { return "0" }
-            var hash: UInt64 = 0xcbf2_9ce4_8422_2325   // FNV-1a
-            mix(&hash, bytes: sidecarBytes)
-            return String(hash, radix: 16)
-        }
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325   // FNV-1a
         if let sidecarBytes { mix(&hash, bytes: sidecarBytes) }
         mixByte(&hash, 0x00)
         if let manifestBytes { mix(&hash, bytes: manifestBytes) }

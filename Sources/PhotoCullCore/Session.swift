@@ -125,13 +125,33 @@ public final class Session {
 
     /// Load from `folder/.photocull.json`, returning both the decoded session
     /// and the exact bytes that were decoded (or nil when the sidecar is absent).
-    /// When `strict` is true, reads through a pinned no-follow directory FD.
+    /// When `strict` is true, opens the sidecar through a pinned no-follow
+    /// directory FD and reads that complete inode to EOF, tolerating a
+    /// concurrent atomic save replacing the directory entry.
     public static func loadWithBytes(folder: URL, strict: Bool = false) throws -> (session: Session, bytes: Data?) {
         if strict {
             let dir = try FinalizeDirectory(folder)
-            let captured = try FinalizeSidecar.capture(dir)
-            guard let bytes = captured.bytes else { return (Session.fresh(), nil) }
-            return (try decode(data: bytes, strict: true), bytes)
+            let fd = openat(dir.fd, Session.fileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            if fd < 0 {
+                if errno == ENOENT { return (Session.fresh(), nil) }
+                throw finalizePOSIX("open sidecar")
+            }
+            defer { close(fd) }
+            var st = stat()
+            guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+                throw SidecarError.invalid("sidecar is not a regular non-symlink file")
+            }
+            var data = Data(), buffer = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let count = read(fd, &buffer, buffer.count)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw finalizePOSIX("read sidecar")
+                }
+                if count == 0 { break }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+            return (try decode(data: data, strict: true), data)
         }
         let url = folder.appendingPathComponent(Session.fileName)
         let data: Data

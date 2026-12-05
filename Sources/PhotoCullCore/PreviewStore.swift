@@ -129,7 +129,7 @@ public enum PreviewStore {
         #if canImport(ImageIO)
         guard allowGenerate, sourcePresent else { throw PreviewError.generationUnavailable(stem) }
         let dir = try ensureCacheDirectory(cfg: cfg, date: date)
-        let generated = try generate(source: source, baseName: base, in: dir, stamp: stamp)
+        let generated = try generate(source: source, baseName: base, in: dir)
         return (dir.url.appendingPathComponent(previewName), generated.data, generated.etag)
         #else
         // Previews are rendered on the Mac and cached here; without ImageIO only
@@ -173,8 +173,10 @@ public enum PreviewStore {
             return (true, cachedETag)
         }
         #if canImport(ImageIO)
-        if allowGenerate, sourcePresent, ImagePipeline.canDecode(url: source) {
-            return (true, stamp.etag)
+        if allowGenerate, sourcePresent,
+           let loaded = try? readSource(at: source),
+           ImagePipeline.canDecode(data: loaded.data) {
+            return (true, loaded.stamp.etag)
         }
         return (false, "\(stamp.etag)-pending")
         #else
@@ -196,8 +198,14 @@ public enum PreviewStore {
     private static func effectiveStamp(source: URL,
                                        declared: SyncFile?) throws -> (stamp: SourceStamp, sourcePresent: Bool) {
         if let declared {
-            var st = stat()
-            if lstat(source.path, &st) != 0, errno == ENOENT {
+            let name = source.lastPathComponent
+            try validate(name, name: "source")
+            if let parent = try openExistingDirectory(source.deletingLastPathComponent()) {
+                var st = stat()
+                if fstatat(parent.fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT {
+                    return (SourceStamp(declared), false)
+                }
+            } else {
                 return (SourceStamp(declared), false)
             }
         }
@@ -269,10 +277,15 @@ public enum PreviewStore {
         guard let dir = try? existingCacheDirectory(cfg: cfg, date: date) else { return }
         let declaredStamp = SourceStamp(file)
         guard actual != declaredStamp,
-              let cached = try? cachedPreviewETag(in: dir, baseName: base, expected: declaredStamp) else { return }
-        let tag = cached.split(separator: "-").last.map(String.init)
-        guard let tag, !tag.isEmpty else { return }
-        try? writeAtomic(Data(actual.text(contentTag: tag).utf8), name: stampName, in: dir)
+              let stampData = try? readRegularFile(in: dir, name: stampName, maxBytes: 256),
+              let recorded = String(data: stampData, encoding: .utf8) else { return }
+        let parsed = parseStamp(recorded, expected: declaredStamp)
+        guard parsed.matched else { return }
+        var st = stat()
+        guard fstatat(dir.fd, previewName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              st.st_mode & S_IFMT == S_IFREG else { return }
+        let updated = parsed.contentTag.map { actual.text(contentTag: $0) } ?? actual.text
+        try? writeAtomic(Data(updated.utf8), name: stampName, in: dir)
     }
 
     /// Generate every missing/stale preview for `date` in the background: low
@@ -357,13 +370,14 @@ public enum PreviewStore {
 
     /// Cache filename base for `stem`: normalizes to NFC so canonically
     /// equivalent stems share one preview on Linux, and hashes stems > 200
-    /// UTF-8 bytes so `.jpg` / `.jpg.src` always fit inside the 255-byte limit.
+    /// UTF-8 bytes into a dot-prefixed `.h-` namespace that no literal stem
+    /// can ever occupy (even on case-insensitive APFS), staying under 255 bytes.
     static func cacheBaseName(forStem stem: String) -> String {
         let normalized = stem.precomposedStringWithCanonicalMapping
         if normalized.utf8.count <= 200, (try? validate(normalized, name: "stem")) != nil {
             return normalized
         }
-        return "sha256-" + SyncHash.hex(Data(normalized.utf8))
+        return ".h-" + SyncHash.hex(Data(normalized.utf8))
     }
 
     static func contentTag(for jpeg: Data) -> String {
@@ -494,7 +508,8 @@ public enum PreviewStore {
 
     /// Reads the cached preview bytes and ETag directly through `dir.fd` when
     /// both `<base>.jpg` and `<base>.jpg.src` are real regular files and the
-    /// recorded stamp matches `expected`.
+    /// recorded stamp matches `expected`. Uploaded previews carry a content tag
+    /// suffix; locally generated previews use the source-derived ETag.
     private static func cachedPreviewData(in dir: FinalizeDirectory, baseName: String,
                                           expected: SourceStamp) throws -> (data: Data, etag: String)? {
         let previewName = baseName + ".jpg"
@@ -506,13 +521,12 @@ public enum PreviewStore {
         guard let jpeg = try readRegularFile(in: dir, name: previewName, maxBytes: SyncStore.maxPreviewBytes) else {
             return nil
         }
-        let tag = parsed.contentTag ?? contentTag(for: jpeg)
-        return (jpeg, "\(expected.etag)-\(tag)")
+        let etag = parsed.contentTag.map { "\(expected.etag)-\($0)" } ?? expected.etag
+        return (jpeg, etag)
     }
 
     /// Checks whether a current cached preview exists inside `dir` and returns
-    /// its content-tagged ETag without reading the JPEG bytes when the sidecar
-    /// already carries the content tag.
+    /// its ETag (with content tag for uploaded previews, source-only for local).
     private static func cachedPreviewETag(in dir: FinalizeDirectory, baseName: String,
                                           expected: SourceStamp) throws -> String? {
         let previewName = baseName + ".jpg"
@@ -529,13 +543,7 @@ public enum PreviewStore {
               let recorded = String(data: stampData, encoding: .utf8) else { return nil }
         let parsed = parseStamp(recorded, expected: expected)
         guard parsed.matched else { return nil }
-        if let tag = parsed.contentTag {
-            return "\(expected.etag)-\(tag)"
-        }
-        guard let jpeg = try readRegularFile(in: dir, name: previewName, maxBytes: SyncStore.maxPreviewBytes) else {
-            return nil
-        }
-        return "\(expected.etag)-\(contentTag(for: jpeg))"
+        return parsed.contentTag.map { "\(expected.etag)-\($0)" } ?? expected.etag
     }
 
     /// Writes `data` to a short dot-prefixed temp file inside `dir` and renames
@@ -576,7 +584,10 @@ public enum PreviewStore {
         /// First 3 fields of the sidecar: version, size, mtime.
         var prefix: String { "\(PreviewStore.formatVersion) \(size) \(mtimeNs)" }
 
-        /// Sidecar contents with a preview content hash suffix.
+        /// Sidecar contents for a locally generated preview (3 fields).
+        var text: String { "\(prefix)\n" }
+
+        /// Sidecar contents for an uploaded preview with a content hash suffix.
         func text(contentTag: String) -> String { "\(prefix) \(contentTag)\n" }
 
         var etag: String {
@@ -592,12 +603,7 @@ public enum PreviewStore {
         }
     }
 
-    /// Size + modification time of a real, non-symlink source file (nanosecond resolution).
-    static func sourceStamp(_ url: URL) throws -> SourceStamp {
-        var st = stat()
-        guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
-            throw PreviewError.sourceUnreadable(url.path)
-        }
+    private static func sourceStamp(from st: stat) -> SourceStamp {
         let mtime = modificationTime(st)
         let seconds = UInt64(max(mtime.seconds, 0))
         let nanos = UInt64(max(mtime.nanos, 0))
@@ -605,6 +611,67 @@ public enum PreviewStore {
         // must not trap.
         return SourceStamp(size: UInt64(max(st.st_size, 0)),
                            mtimeNs: seconds &* 1_000_000_000 &+ nanos)
+    }
+
+    /// Size + modification time of a real, non-symlink source file pinned
+    /// through its parent directory descriptor.
+    static func sourceStamp(_ url: URL) throws -> SourceStamp {
+        let name = url.lastPathComponent
+        try validate(name, name: "source")
+        guard let parent = try openExistingDirectory(url.deletingLastPathComponent()) else {
+            throw PreviewError.sourceUnreadable(url.path)
+        }
+        var st = stat()
+        guard fstatat(parent.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              st.st_mode & S_IFMT == S_IFREG else {
+            throw PreviewError.sourceUnreadable(url.path)
+        }
+        return sourceStamp(from: st)
+    }
+
+    /// Opens and reads a regular non-symlink source file relative to its pinned
+    /// parent directory descriptor, returning both the exact stamp and bytes
+    /// read from that descriptor (so ImageIO never reopens a path).
+    private static func readSource(at url: URL) throws -> (stamp: SourceStamp, data: Data) {
+        let name = url.lastPathComponent
+        try validate(name, name: "source")
+        guard let parent = try openExistingDirectory(url.deletingLastPathComponent()) else {
+            throw PreviewError.sourceUnreadable(url.path)
+        }
+        let fd = openat(parent.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw PreviewError.sourceUnreadable(url.path)
+        }
+        defer { close(fd) }
+        var before = stat()
+        guard fstat(fd, &before) == 0,
+              before.st_mode & S_IFMT == S_IFREG,
+              Int64(before.st_size) <= SyncStore.maxFileBytes else {
+            throw PreviewError.sourceUnreadable(url.path)
+        }
+        var data = Data()
+        if before.st_size > 0 && before.st_size <= 64 * 1024 * 1024 {
+            data.reserveCapacity(Int(before.st_size))
+        }
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw PreviewError.sourceUnreadable(url.path)
+            }
+            if n == 0 { break }
+            guard Int64(data.count + n) <= SyncStore.maxFileBytes else {
+                throw PreviewError.sourceUnreadable(url.path)
+            }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        var after = stat()
+        guard fstat(fd, &after) == 0,
+              FinalizeIdentity(before) == FinalizeIdentity(after) else {
+            throw PreviewError.sourceUnreadable(url.path)
+        }
+        return (sourceStamp(from: before), data)
     }
 
     /// Modification time in the spelling this platform's `stat` uses.
@@ -620,21 +687,24 @@ public enum PreviewStore {
 
     #if canImport(ImageIO)
 
-    /// Decode a 2048px orientation-corrected thumbnail, encode it to sRGB JPEG
-    /// in memory, and write it + its source stamp atomically through `dir.fd`.
-    static func generate(source: URL, baseName: String, in dir: FinalizeDirectory,
-                         stamp: SourceStamp) throws -> (data: Data, etag: String) {
-        guard let image = ImagePipeline.load(url: source, maxPixel: maxPixel) else {
+    /// Read the original through a pinned no-follow descriptor, decode a 2048px
+    /// orientation-corrected thumbnail in memory, encode it as sRGB JPEG, and
+    /// write it + its source stamp atomically through `dir.fd`.
+    static func generate(source: URL, baseName: String, in dir: FinalizeDirectory) throws
+        -> (data: Data, etag: String) {
+        let loaded = try readSource(at: source)
+        guard let image = ImagePipeline.load(data: loaded.data, maxPixel: maxPixel) else {
             throw PreviewError.decodeFailed(source.path)
         }
         let jpeg = try ImagePipeline.encodeJPEG(sRGB(image), quality: quality)
         let previewName = baseName + ".jpg"
         let stampName = baseName + ".jpg.src"
-        let tag = contentTag(for: jpeg)
         try writeAtomic(jpeg, name: previewName, in: dir)
         // Written after the JPEG: a crash here only costs one regeneration.
-        try writeAtomic(Data(stamp.text(contentTag: tag).utf8), name: stampName, in: dir)
-        return (jpeg, "\(stamp.etag)-\(tag)")
+        // Local generation uses the 3-field source stamp so the ETag matches
+        // the source-derived URL advertised before first generation.
+        try writeAtomic(Data(loaded.stamp.text.utf8), name: stampName, in: dir)
+        return (jpeg, loaded.stamp.etag)
     }
 
     /// Re-render into sRGB when the source carries another profile (P3 camera

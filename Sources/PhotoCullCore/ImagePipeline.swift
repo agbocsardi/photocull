@@ -86,6 +86,20 @@ public enum ImagePipeline {
         return image.cropping(to: CGRect(x: px, y: py, width: pwid, height: phei))
     }
 
+    /// Decode `data` downsampled so the longest edge is <= `maxPixel`,
+    /// with EXIF orientation already applied (never touches the filesystem).
+    public static func load(data: Data, maxPixel: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
     /// Encode a CGImage as JPEG bytes in memory (never touches the filesystem).
     public static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {
         let data = NSMutableData()
@@ -100,9 +114,9 @@ public enum ImagePipeline {
         return data as Data
     }
 
-    /// True when `url` can be decoded by ImageIO via the same path as `load`.
-    public static func canDecode(url: URL) -> Bool {
-        load(url: url, maxPixel: 64) != nil
+    /// True when `data` can be decoded by ImageIO via the same path as `load`.
+    public static func canDecode(data: Data) -> Bool {
+        load(data: data, maxPixel: 64) != nil
     }
 
     /// Write a CGImage as JPEG.

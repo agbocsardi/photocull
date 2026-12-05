@@ -51,8 +51,10 @@ public struct SyncClient: Sendable {
         let entries = try FileManager.default.contentsOfDirectory(
             at: inbox, includingPropertiesForKeys: [.isDirectoryKey])
         let dates = entries.compactMap { entry -> String? in
+            let name = entry.lastPathComponent
+            if name.utf8.first == UInt8(ascii: ".") { return nil }
             let dir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            return dir ? entry.lastPathComponent : nil
+            return dir ? name : nil
         }.sorted(by: >)
 
         var skipped = 0

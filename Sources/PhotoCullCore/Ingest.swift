@@ -126,29 +126,41 @@ public enum Ingest {
             var jobs: [CopyJob] = []
             // Collision map per date folder: date → uppercased stem → count.
             var collisions: [String: [String: Int]] = [:]
-            // Files arrive sorted by path, so consecutive files usually share
-            // one destination date folder — create it once per change.
-            var createdFolder: URL?
+            var inboxDir: FinalizeDirectory?
+            var destDirs: [String: FinalizeDirectory] = [:]
+
+            func pinnedInbox() throws -> FinalizeDirectory {
+                if let existing = inboxDir { return existing }
+                var st = stat()
+                if lstat(inboxRoot.path, &st) != 0, errno == ENOENT {
+                    try fm.createDirectory(at: inboxRoot, withIntermediateDirectories: true)
+                }
+                let pinned = try FinalizeDirectory(inboxRoot)
+                inboxDir = pinned
+                return pinned
+            }
+
+            func pinnedDest(_ date: String) throws -> FinalizeDirectory {
+                if let existing = destDirs[date] { return existing }
+                let dir = try pinnedInbox().ensureChildDirectory(date)
+                destDirs[date] = dir
+                return dir
+            }
 
             for (file, fileSize) in files {
                 _ = progressBox.update { $0.current = file.lastPathComponent }
                 let date = ExifReader.captureDate(url: file)
-                let destFolder = inboxRoot.appendingPathComponent(date)
-                if createdFolder != destFolder {
-                    try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
-                    createdFolder = destFolder
-                }
+                let destDir = try pinnedDest(date)
 
                 var seen = collisions[date] ?? [:]
                 let destName = safeDestName(file, seen: &seen)
                 collisions[date] = seen
-                let dest = destFolder.appendingPathComponent(destName)
 
-                if sameFile(dest: dest, srcSize: fileSize) {
+                if sameFile(in: destDir, name: destName, srcSize: fileSize) {
                     result.skipped += 1
                     _ = progressBox.update { $0.skipped = result.skipped }
                 } else {
-                    jobs.append(CopyJob(src: file, dest: dest))
+                    jobs.append(CopyJob(src: file, destFD: destDir.fd, destName: destName))
                 }
                 if !result.folders.contains(date) {
                     result.folders.append(date)
@@ -157,35 +169,27 @@ public enum Ingest {
             }
 
             // ── Phase 2 (parallel copies). Cross-volume copies cannot be
-            // APFS-cloned (EXDEV — clonefile is same-volume only), so this is
-            // a plain copyItem per file. Width is capped at 4: SSD fixtures
-            // scale to ~5×, real UHS-I cards only to ~1.1–1.4×, and going
-            // wider just contends on the card controller. Files are similar
-            // sizes, so the width-bounded handout below behaves like a static
-            // round-robin partition.
-            //
-            // Progress: counters live under the ProgressBox lock; report()
-            // fires after each completed copy (AppState's 150ms
-            // ProgressThrottle coalesces). `current` shifts from "file being
-            // copied" to "most recently completed file" — with parallel
-            // copies nothing is singularly "in flight" anymore.
-            //
-            // Errors: the first copy error stops new copies from starting;
-            // already-started copies finish. Unstarted files stay on the
-            // card, so a re-run picks up where this one stopped (sameFile
-            // skips what landed completely) — the same user-visible outcome
-            // as the old serial fail-fast.
+            // APFS-cloned (EXDEV — clonefile is same-volume only), so this
+            // streams each file into a pinned staging directory inside `inbox`
+            // (same filesystem as every date folder, never following symlinks)
+            // and publishes it with an exclusive atomic rename (`renameatx_np`
+            // / `renameat2`). Width is capped at 4: SSD fixtures scale to ~5×,
+            // real UHS-I cards only to ~1.1–1.4×, and going wider just contends
+            // on the card controller.
             if !jobs.isEmpty {
-                let stagingParent = inboxRoot.deletingLastPathComponent()
-                    .appendingPathComponent(".photocull-ingest-tmp", isDirectory: true)
-                let stagingDir = stagingParent.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                let pinned = try pinnedInbox()
+                let stagingRoot = try pinned.ensureChildDirectory(".photocull-ingest-tmp")
+                let stagingRun = try stagingRoot.privateDirectory("run-")
                 defer {
-                    try? fm.removeItem(at: stagingDir)
-                    _ = rmdir(stagingParent.path)
+                    Self.removeAllFiles(in: stagingRun)
+                    try? stagingRoot.removeEmptyChild(stagingRun, requireVisible: false)
+                    _ = unlinkat(pinned.fd, ".photocull-ingest-tmp", AT_REMOVEDIR)
                 }
-                try copyAllParallel(jobs: jobs, stagingDir: stagingDir,
+                try copyAllParallel(jobs: jobs, stagingFD: stagingRun.fd,
                                     progressBox: progressBox, onProgress: onProgress)
+                // Keep pinned directories open until every worker finishes.
+                _ = destDirs
+                _ = stagingRun
             }
             result.copied = progressBox.snapshot().copied
 
@@ -249,24 +253,40 @@ public enum Ingest {
         return ext.isEmpty ? "\(stem)_\(count)" : "\(stem)_\(count).\(ext)"
     }
 
-    /// True when `dest` exists with the same byte size as the source. The
-    /// source size comes from the scan pass (B4), so only the destination is
-    /// stat'ed here. A missing source size (stat failed during the scan)
-    /// counts as "not the same", matching the old behavior of failing both
-    /// stats → copy again.
-    static func sameFile(dest: URL, srcSize: Int64?) -> Bool {
-        guard let srcSize,
-              let d = try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64 else {
+    /// True when `name` exists inside `dir` as a regular file with the same
+    /// byte size as the source.
+    static func sameFile(in dir: FinalizeDirectory, name: String, srcSize: Int64?) -> Bool {
+        guard let srcSize else { return false }
+        var st = stat()
+        guard fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              st.st_mode & S_IFMT == S_IFREG else {
             return false
         }
-        return d == srcSize
+        return Int64(st.st_size) == srcSize
+    }
+
+    private static func removeAllFiles(in dir: FinalizeDirectory) {
+        let dupFD = dup(dir.fd)
+        guard dupFD >= 0, let stream = fdopendir(dupFD) else {
+            if dupFD >= 0 { close(dupFD) }
+            return
+        }
+        defer { closedir(stream) }
+        while let entry = readdir(stream) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            _ = unlinkat(dir.fd, name, 0)
+        }
     }
 }
 
 /// One planned byte copy (phase-2 work item).
 private struct CopyJob: Sendable {
     let src: URL
-    let dest: URL
+    let destFD: Int32
+    let destName: String
 }
 
 /// Lock-protected IngestProgress shared between the serial planner and the
@@ -296,7 +316,7 @@ extension Ingest {
     /// a detached task and the synchronous caller waits on a semaphore —
     /// `run` stays a synchronous API (AppState and the CLI call it directly).
     fileprivate static func copyAllParallel(jobs: [CopyJob],
-                                stagingDir: URL,
+                                stagingFD: Int32,
                                 progressBox: ProgressBox,
                                 onProgress: (@Sendable (IngestProgress) -> Void)?) throws {
         final class ErrorBox: @unchecked Sendable { var error: Error? }
@@ -313,28 +333,10 @@ extension Ingest {
                     func add(_ i: Int) {
                         let job = jobs[i]
                         group.addTask {
-                            let staged = stagingDir.appendingPathComponent(UUID().uuidString)
-                            do {
-                                try FileManager.default.copyItem(at: job.src, to: staged)
-                                #if !canImport(Darwin)
-                                // Linux's copyItem drops the modification date, which
-                                // also picks the inbox folder for EXIF-less files.
-                                if let attrs = try? FileManager.default.attributesOfItem(atPath: job.src.path),
-                                   let mod = attrs[.modificationDate] as? Date {
-                                    try? FileManager.default.setAttributes([.modificationDate: mod],
-                                                                           ofItemAtPath: staged.path)
-                                }
-                                #endif
-                                // Atomic same-volume publish: readers/sync never see a half-copied
-                                // file at `job.dest`, and `moveItem` still refuses to overwrite.
-                                try FileManager.default.moveItem(at: staged, to: job.dest)
-                            } catch {
-                                try? FileManager.default.removeItem(at: staged)
-                                throw error
-                            }
+                            try Self.copyAndPublish(job: job, stagingFD: stagingFD)
                             let snap = progressBox.update {
                                 $0.copied += 1
-                                $0.current = job.dest.lastPathComponent
+                                $0.current = job.destName
                             }
                             onProgress?(snap)
                         }
@@ -359,5 +361,69 @@ extension Ingest {
         }
         sem.wait()
         if let error = errors.error { throw error }
+    }
+
+    /// Streams `job.src` into a fresh `O_EXCL | O_NOFOLLOW` temp file inside
+    /// `stagingFD`, preserves modification time via `futimens`, and publishes
+    /// it into `job.destFD` via `exclusiveRename` (atomic, no cross-volume copy,
+    /// never overwrites an existing file).
+    private static func copyAndPublish(job: CopyJob, stagingFD: Int32) throws {
+        try FinalizeDirectory.basename(job.destName)
+        let srcFD = open(job.src.path, O_RDONLY | O_CLOEXEC)
+        guard srcFD >= 0 else { throw finalizePOSIX("open \(job.src.path)") }
+        defer { close(srcFD) }
+        var srcStat = stat()
+        guard fstat(srcFD, &srcStat) == 0, srcStat.st_mode & S_IFMT == S_IFREG else {
+            throw IngestError.scanFailed("source is not a regular file: \(job.src.path)")
+        }
+
+        let tmpName = ".tmp.\(UUID().uuidString)"
+        let dstFD = openat(stagingFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard dstFD >= 0 else { throw finalizePOSIX("create ingest staging file") }
+        var published = false
+        var dstOpen = true
+        defer {
+            if dstOpen { close(dstFD) }
+            if !published { _ = unlinkat(stagingFD, tmpName, 0) }
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 131072)
+        while true {
+            let n = read(srcFD, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw finalizePOSIX("read \(job.src.lastPathComponent)")
+            }
+            if n == 0 { break }
+            try buffer.withUnsafeBytes { raw in
+                var written = 0
+                while written < n {
+                    let w = write(dstFD, raw.baseAddress!.advanced(by: written), n - written)
+                    if w < 0 {
+                        if errno == EINTR { continue }
+                        throw finalizePOSIX("write \(job.destName)")
+                    }
+                    guard w > 0 else { throw finalizePOSIX("short write \(job.destName)", code: EIO) }
+                    written += w
+                }
+            }
+        }
+
+        let mtime = PreviewStore.modificationTime(srcStat)
+        var times = [
+            timespec(tv_sec: time_t(mtime.seconds), tv_nsec: Int(mtime.nanos)),
+            timespec(tv_sec: time_t(mtime.seconds), tv_nsec: Int(mtime.nanos)),
+        ]
+        _ = futimens(dstFD, &times)
+        guard close(dstFD) == 0 else {
+            dstOpen = false
+            throw finalizePOSIX("close \(job.destName)")
+        }
+        dstOpen = false
+
+        guard exclusiveRename(stagingFD, tmpName, job.destFD, job.destName) == 0 else {
+            throw finalizePOSIX("publish \(job.destName)")
+        }
+        published = true
     }
 }
