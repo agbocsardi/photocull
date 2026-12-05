@@ -122,7 +122,9 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 
 `run(cfg:date:dump:cropMode:dumpOverride:)`:
 1. Resolve dump folder: `dumpOverride` if given, else `cfg.paths.dump/{date}`.
-   Only created when `dump == true`.
+   Only created when `dump == true`. `FinalizeHooks.prepare` runs after the
+   session lock is taken and before any destination exists; throwing there
+   aborts with nothing moved.
 2. For each pair, decision `reject` → trash `jpg` and `raw` (RAW first is fine).
 3. Otherwise (keep **or** undecided) → archive `jpg` and `raw` into
    `cfg.paths.archive/{date}/`, and when `dump == true` write the JPG into the dump
@@ -141,6 +143,13 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 
 `trash`: use `FileManager.trashItem(at:resultingItemURL:)`; fall back to moving into
 `~/.Trash` with a `_<timestamp>` suffix on collision.
+
+`FinalizeHooks` are the only per-invocation seams, and `photocull-serve` uses them to
+run a **different policy** on the same machinery (undecided and still-arriving photos
+refused, destination collisions refused instead of `_2`, rejects into a server trash
+folder; `ServerFinalize.swift`, `docs/REMOTE-CULL.md` §8). Do not "simplify" that
+wrapper back to the Mac's behaviour: the defaults above are what the Mac needs and
+the hook-free path must keep them exactly.
 
 `runMulti`: single dump folder named by `dumpFolderName(dates:)` =
 sorted first date for one date, else `"<first> to <last>"`.

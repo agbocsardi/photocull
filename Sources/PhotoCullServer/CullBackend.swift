@@ -34,6 +34,9 @@ public enum CullBackendError: Error, Sendable, Equatable {
     /// 409 — the request conflicts with the session's current state: photos are
     /// still undecided, or a destination already holds that name.
     case conflict(String)
+    /// 409 — a server-side Finalize already moved this date, so no upload for it
+    /// is accepted any more (§7). The body adds `"finalized": true`.
+    case finalized(String)
     /// 500 — the backend failed.
     case failure(String)
 }

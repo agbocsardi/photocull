@@ -43,14 +43,19 @@ private func descriptorPath(_ fd: Int32, fallback: String) -> String {
 }
 
 /// A Finalize refusal or failure. Public so a host can map its lock
-/// contention onto the API's 409 (`docs/REMOTE-CULL.md` §8).
+/// contention and its strict-destination refusal onto the API's 409
+/// (`docs/REMOTE-CULL.md` §8).
 public struct FinalizeSafetyError: LocalizedError {
     public let message: String
     /// True when the failure is the cooperative session lock being held
     /// elsewhere; `SessionStore` maps that to `SessionLockedError` (HTTP 409).
     public var lockContention = false
-    public init(_ message: String, lockContention: Bool = false) {
+    /// True when the opt-in strict-destination policy refused a name that is
+    /// already taken. No destination was touched.
+    public var destinationTaken = false
+    public init(_ message: String, lockContention: Bool = false, destinationTaken: Bool = false) {
         self.message = message; self.lockContention = lockContention
+        self.destinationTaken = destinationTaken
     }
     public var errorDescription: String? { message }
 }
@@ -326,11 +331,34 @@ final class FinalizeRecovery {
     }
 }
 
+/// Everything the session holds, captured under the session lock and before any
+/// destination exists. Handed to `FinalizeHooks.prepare` so a host can refuse a
+/// session without moving a byte (`docs/REMOTE-CULL.md` §8).
+package struct FinalizePreparation {
+    /// The sidecar as Finalize read it.
+    package let session: Session
+    /// Every photo on disk, by uppercased stem: JPG pairs and orphan RAWs. A
+    /// host adds the upload manifest's stems to get the same photo set the
+    /// other API routes serve.
+    package let stems: [String]
+}
+
 /// Only per-invocation seams. Production never reads a Trash override from config/environment.
 package struct FinalizeHooks {
     package var boundary: ((String, URL) throws -> Void)?
     package var trash: ((URL) throws -> URL?)?
-    package init(boundary: ((String, URL) throws -> Void)? = nil, trash: ((URL) throws -> URL?)? = nil) {
+    /// Runs after the session lock is taken and the session is scanned, before
+    /// any destination folder is created. Throwing aborts with nothing moved.
+    package var prepare: ((FinalizePreparation) throws -> Void)?
+    /// Opt-in: refuse a destination name that is already taken instead of
+    /// suffixing it with `_2`. Off by default — the Mac suffixes while the
+    /// owner watches; a headless host has nobody to ask.
+    package var strictDestinations: Bool
+    package init(boundary: ((String, URL) throws -> Void)? = nil,
+                 trash: ((URL) throws -> URL?)? = nil,
+                 prepare: ((FinalizePreparation) throws -> Void)? = nil,
+                 strictDestinations: Bool = false) {
         self.boundary = boundary; self.trash = trash
+        self.prepare = prepare; self.strictDestinations = strictDestinations
     }
 }

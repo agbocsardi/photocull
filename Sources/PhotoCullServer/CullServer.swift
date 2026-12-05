@@ -258,22 +258,22 @@ private func jsonResponse<T: Encodable>(_ value: T,
                     body: .init(byteBuffer: ByteBuffer(bytes: encoded)))
 }
 
+/// The §3 error body. `finalized` is additive and only present when a 409 is
+/// about a date a server-side Finalize already moved (§7/§8).
 private struct ErrorBody: Encodable {
     let error: String
+    var finalized: Bool?
 }
 
-private func errorResponse(_ status: HTTPResponse.Status, _ message: String) throws -> Response {
-    try jsonResponse(ErrorBody(error: message), status: status)
+private func errorResponse(_ status: HTTPResponse.Status, _ message: String,
+                           finalized: Bool = false) throws -> Response {
+    try jsonResponse(ErrorBody(error: message, finalized: finalized ? true : nil), status: status)
 }
 
 // MARK: - Request body decoding and validation
 
 private struct ChangesBody: Decodable {
     var changes: [ChangePayload]
-}
-
-private struct FinalizeBody: Decodable {
-    var confirm: Bool?
 }
 
 private struct ChangePayload: Decodable {
@@ -328,11 +328,12 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
 }
 
 /// `POST /api/sessions/{date}/finalize` carries no data: the body is absent, or
-/// it says `{"confirm": true}` (§8).
+/// it says exactly `{"confirm": true}` (§8). Strict on purpose: an unknown field
+/// would be a client that expects something this route does not do.
 private func confirmFinalize(_ data: Data) throws {
     guard !data.isEmpty else { return }
-    let body: FinalizeBody = try decodeJSON(data)
-    guard body.confirm == true else {
+    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    guard object?.count == 1, object?["confirm"] as? Bool == true else {
         throw HTTPError(.badRequest, message: "finalize body must be {\"confirm\": true} or empty")
     }
 }
@@ -467,35 +468,44 @@ private struct JSONErrorMiddleware: RouterMiddleware {
         do {
             return try await next(request, context)
         } catch {
-            let (status, message) = Self.describe(error, logger: context.logger)
-            return try errorResponse(status, message)
+            let described = Self.describe(error, logger: context.logger)
+            return try errorResponse(described.status, described.message, finalized: described.finalized)
         }
     }
 
-    private static func describe(_ error: any Error, logger: Logger) -> (HTTPResponse.Status, String) {
+    private struct Described {
+        let status: HTTPResponse.Status
+        let message: String
+        var finalized = false
+    }
+
+    private static func describe(_ error: any Error, logger: Logger) -> Described {
         switch error {
         case let error as CullBackendError:
             switch error {
-            case let .badRequest(message): return (.badRequest, message)
-            case let .notFound(message): return (.notFound, message)
-            case let .locked(message): return (.conflict, message)
-            case let .conflict(message): return (.conflict, message)
-            case let .failure(message): return (.internalServerError, message)
+            case let .badRequest(message): return Described(status: .badRequest, message: message)
+            case let .notFound(message): return Described(status: .notFound, message: message)
+            case let .locked(message): return Described(status: .conflict, message: message)
+            case let .conflict(message): return Described(status: .conflict, message: message)
+            case let .finalized(message):
+                return Described(status: .conflict, message: message, finalized: true)
+            case let .failure(message): return Described(status: .internalServerError, message: message)
             }
         case let error as SyncReceiverError:
             switch error {
-            case let .tooLarge(message): return (.contentTooLarge, message)
-            case let .hashMismatch(message): return (.unprocessableContent, message)
+            case let .tooLarge(message): return Described(status: .contentTooLarge, message: message)
+            case let .hashMismatch(message):
+                return Described(status: .unprocessableContent, message: message)
             }
         case let error as HTTPError:
-            return (error.status, error.body ?? error.status.reasonPhrase)
+            return Described(status: error.status, message: error.body ?? error.status.reasonPhrase)
         case let error as any HTTPResponseError:
-            return (error.status, error.status.reasonPhrase)
+            return Described(status: error.status, message: error.status.reasonPhrase)
         case is DecodingError:
-            return (.badRequest, "invalid JSON body")
+            return Described(status: .badRequest, message: "invalid JSON body")
         default:
             logger.error("unhandled API error: \(error)")
-            return (.internalServerError, "internal error")
+            return Described(status: .internalServerError, message: "internal error")
         }
     }
 }

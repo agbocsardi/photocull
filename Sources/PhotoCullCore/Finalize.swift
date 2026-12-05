@@ -107,6 +107,12 @@ public enum Finalize {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
         try sidecar.verify(input)
+        // Opt-in host policy, under the session lock and before any destination
+        // exists: a host that refuses undecided photos, half-arrived sessions or
+        // taken destination names aborts here with nothing moved.
+        try hooks.prepare?(FinalizePreparation(
+            session: session,
+            stems: pairs.map(\.stem) + orphans.map { $0.deletingPathExtension().lastPathComponent.uppercased() }))
         let archiveURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)).appendingPathComponent(date))
         let dumpURL = canonical(dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date))
         try validateOutputs(input: input.url, outputs: dump ? [archiveURL, dumpURL] : [archiveURL])
@@ -127,7 +133,8 @@ public enum Finalize {
             var kind = Plan.Kind.clone, dumpDst: URL?
             if session.get(pair.stem) == .reject { kind = .reject }
             else if dump {
-                let dst = reserveDestination(for: pair.jpg, in: dumpURL, reservations: &reservations)
+                let dst = try planDestination(for: pair.jpg, in: dumpURL, reservations: &reservations,
+                                              strict: hooks.strictDestinations)
                 let crop = cropMode == .applyCrop ? session.crop(for: pair.stem) : nil
                 let tilt = cropMode == .applyCrop ? session.tilt(for: pair.stem) : 0
                 let turns = cropMode == .applyCrop ? session.quarterTurns(for: pair.stem) : 0
@@ -138,12 +145,19 @@ public enum Finalize {
             }
             var jpgDst: URL?, rawDst: URL?
             if case .reject = kind {} else if let raw = pair.raw {
-                let destinations = reservePair(jpg: pair.jpg, raw: raw, in: archiveURL, reservations: &reservations)
+                let destinations = try planPair(jpg: pair.jpg, raw: raw, in: archiveURL,
+                                                reservations: &reservations, strict: hooks.strictDestinations)
                 jpgDst = destinations.jpg; rawDst = destinations.raw
-            } else { jpgDst = reserveDestination(for: pair.jpg, in: archiveURL, reservations: &reservations) }
+            } else {
+                jpgDst = try planDestination(for: pair.jpg, in: archiveURL, reservations: &reservations,
+                                             strict: hooks.strictDestinations)
+            }
             plans.append(Plan(kind: kind, jpg: pair.jpg, raw: pair.raw, dumpDst: dumpDst, jpgDst: jpgDst, rawDst: rawDst))
         }
-        let orphanPlans = orphans.map { ($0, reserveDestination(for: $0, in: archiveURL, reservations: &reservations)) }
+        let orphanPlans = try orphans.map {
+            ($0, try planDestination(for: $0, in: archiveURL, reservations: &reservations,
+                                     strict: hooks.strictDestinations))
+        }
         let invocation = UUID().uuidString
         let claims = try input.privateDirectory(".photocull-claims-\(invocation)-")
         var record: FinalizeRecovery?
@@ -557,6 +571,31 @@ public enum Finalize {
     }
     private static func destinationReservations(in dir: URL) throws -> Set<String> {
         Set(try FileManager.default.contentsOfDirectory(atPath: dir.path).map { reservationKey(for: dir.appendingPathComponent($0)) })
+    }
+    /// Plans one destination. With `strict` (opt-in, server hosts) a name that
+    /// is already in the inventory is refused instead of suffixed.
+    private static func planDestination(for src: URL, in dir: URL, reservations: inout Set<String>,
+                                        strict: Bool) throws -> URL {
+        guard strict else { return reserveDestination(for: src, in: dir, reservations: &reservations) }
+        let candidate = named(src, in: dir, suffix: 1)
+        guard !reservations.contains(reservationKey(for: candidate)) else {
+            throw FinalizeSafetyError("\(candidate.path) already exists; nothing was moved",
+                                      destinationTaken: true)
+        }
+        reservations.insert(reservationKey(for: candidate))
+        return candidate
+    }
+    private static func planPair(jpg: URL, raw: URL, in dir: URL, reservations: inout Set<String>,
+                                 strict: Bool) throws -> (jpg: URL, raw: URL) {
+        guard strict else { return reservePair(jpg: jpg, raw: raw, in: dir, reservations: &reservations) }
+        let jpgDst = named(jpg, in: dir, suffix: 1), rawDst = named(raw, in: dir, suffix: 1)
+        let jpgKey = reservationKey(for: jpgDst), rawKey = reservationKey(for: rawDst)
+        guard !reservations.contains(jpgKey), !reservations.contains(rawKey) else {
+            throw FinalizeSafetyError("\(dir.path)/\(jpgDst.lastPathComponent) already exists; "
+                + "nothing was moved", destinationTaken: true)
+        }
+        reservations.insert(jpgKey); reservations.insert(rawKey)
+        return (jpgDst, rawDst)
     }
     private static func reserveDestination(for src: URL, in dir: URL, reservations: inout Set<String>) -> URL {
         var suffix = 1

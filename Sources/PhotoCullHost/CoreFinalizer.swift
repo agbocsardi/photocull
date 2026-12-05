@@ -22,23 +22,35 @@ public struct CoreFinalizer: SessionFinalizer {
         let result: ServerFinalizeResult
         do {
             result = try ServerFinalize.run(cfg: cfg, date: date)
-        } catch let refusal as ServerFinalizeRefusal {
-            switch refusal {
+        } catch let error as ServerFinalizeRefusal {
+            switch error {
             case .locked(let message):
                 throw CullBackendError.locked(message)
-            case .undecided(let message), .collision(let message):
+            case .stillArriving(let message), .undecided(let message), .collision(let message):
                 throw CullBackendError.conflict(message)
             }
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            // The folder went away between the check above and the lock.
+            throw CullBackendError.notFound("unknown session \(date)")
+        } catch let error as SyncError {
+            throw CullBackendError.failure(error.description)
         } catch let error as FinalizeSafetyError {
             throw CullBackendError.failure(error.message)
         } catch {
             throw CullBackendError.failure("finalize \(date) failed: \(error.localizedDescription)")
         }
 
+        // The photos are gone from the inbox; record that durably *before*
+        // cleaning up, so the Mac's next pass cannot recreate this date (§7).
+        do {
+            try SyncStore.markFinalized(cfg: cfg, date: date)
+        } catch {
+            throw CullBackendError.failure("session \(date) was finalized, but the server could not "
+                + "record it: \(error). Do not sync this date again.")
+        }
         dropDerivedData(date: date)
-        let stats = result.stats
-        return SessionSummary(date: date, total: stats.total, keep: stats.keep,
-                              reject: stats.reject, undecided: 0, status: .complete)
+        return SessionSummary(date: date, total: result.total, keep: result.keep,
+                              reject: result.reject, undecided: 0, status: .complete)
     }
 
     /// Nothing derived survives a finalized date: this date's upload staging

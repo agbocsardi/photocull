@@ -124,11 +124,14 @@ public enum SyncError: Error, Equatable, CustomStringConvertible {
     case hashMismatch(String)
     case tooLarge(String)
     case failure(String)
+    /// A server-side Finalize already moved this date, so nothing more may be
+    /// uploaded for it. The API adds `"finalized": true` (§7).
+    case finalized(String)
 
     public var description: String {
         switch self {
         case .badRequest(let m), .notFound(let m), .conflict(let m),
-             .hashMismatch(let m), .tooLarge(let m), .failure(let m): return m
+             .hashMismatch(let m), .tooLarge(let m), .failure(let m), .finalized(let m): return m
         }
     }
 }
@@ -136,6 +139,10 @@ public enum SyncError: Error, Equatable, CustomStringConvertible {
 public enum SyncStore {
     /// `<parent of inbox>/.photocull-incoming`.
     public static let folderName = ".photocull-incoming"
+    /// `<parent of inbox>/.photocull-finalized` — one marker file per date a
+    /// server-side Finalize moved (§8). Durable, so the Mac's next upload pass
+    /// cannot recreate the session that was finalized.
+    public static let finalizedFolderName = ".photocull-finalized"
     static let manifestName = "manifest.json"
     /// Largest original accepted (a RAW is typically 20–100 MB).
     public static let maxFileBytes: Int64 = 1 << 30
@@ -433,21 +440,31 @@ public enum SyncStore {
         }
     }
 
-    /// Deletes `<parent of inbox>/.photocull-incoming/<date>/` — this date's
-    /// manifest, per-file locks, partial uploads and receipts — after a server
-    /// Finalize moved the session (docs/REMOTE-CULL.md §8). A missing folder is
-    /// a no-op; a symlinked or non-directory staging folder is refused like
-    /// every other read and write here.
+    /// Empties `<parent of inbox>/.photocull-incoming/<date>/` — this date's
+    /// manifest, partial uploads and receipts — after a server Finalize moved
+    /// the session (docs/REMOTE-CULL.md §8). A missing folder is a no-op; a
+    /// symlinked or non-directory staging folder is refused like every other
+    /// read and write here.
+    ///
+    /// Takes the same directory flock `saveManifest` takes, and never unlinks a
+    /// per-file `.lock` file: a concurrent retry must contend on the same inode
+    /// (`acquireFileLock`). A date that was synced therefore keeps an otherwise
+    /// empty staging folder holding only those locks; it is inert, because the
+    /// finalized marker refuses every later upload for the date.
     public static func removeIncoming(cfg: PCConfig, date: String) throws {
         guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
         guard let root = try openExistingDirectory(try incomingRoot(cfg: cfg)) else { return }
-        let staged: FinalizeDirectory?
+        let staged: FinalizeDirectory
         do {
-            staged = try root.openExistingChildDirectory(date)
+            guard let existing = try root.openExistingChildDirectory(date) else { return }
+            staged = existing
         } catch {
             throw SyncError.failure("\(date) is not a real directory")
         }
-        guard let staged else { return }
+        guard directoryFlock(staged.fd, LOCK_EX) == 0 else {
+            throw SyncError.failure("cannot lock upload staging for \(date)")
+        }
+        defer { _ = directoryFlock(staged.fd, LOCK_UN) }
         // A fresh open file description gives readdir its own offset.
         let fd = dup(staged.fd)
         guard fd >= 0, let stream = fdopendir(fd) else {
@@ -459,12 +476,69 @@ public enum SyncStore {
             let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
             }
-            if name == "." || name == ".." { continue }
+            if name == "." || name == ".." || name.hasSuffix(".lock") { continue }
             _ = unlinkat(staged.fd, name, 0)
         }
-        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0 {
+        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOTEMPTY {
             throw finalizePOSIX("remove upload staging \(date)")
         }
+    }
+
+    /// `<parent of inbox>/.photocull-finalized`.
+    static func finalizedRoot(cfg: PCConfig) throws -> URL {
+        URL(fileURLWithPath: try incomingRoot(cfg: cfg).deletingLastPathComponent().path)
+            .appendingPathComponent(finalizedFolderName)
+    }
+
+    /// Whether a server-side Finalize already moved `date`. Reads the durable
+    /// marker directly: a symlinked record folder or marker still counts as
+    /// finalized (that is the safe answer), and only ENOENT means "not yet".
+    public static func isFinalized(cfg: PCConfig, date: String) throws -> Bool {
+        guard plainComponent(date) else { return false }
+        let root = try finalizedRoot(cfg: cfg)
+        var st = stat()
+        if lstat(root.appendingPathComponent(date).path, &st) == 0 { return true }
+        guard errno == ENOENT else {
+            throw SyncError.failure("cannot inspect the finalized record for \(date)")
+        }
+        return false
+    }
+
+    /// Every write for a finalized date is a 409 that names the reason, so a
+    /// Mac pass can skip it instead of failing (§7).
+    static func refuseFinalized(cfg: PCConfig, date: String) throws {
+        guard try isFinalized(cfg: cfg, date: date) else { return }
+        throw SyncError.finalized("session \(date) was finalized on this server; "
+            + "nothing more can be uploaded for it")
+    }
+
+    /// Writes the durable marker that `isFinalized` reads. Idempotent, and
+    /// refuses a symlinked record folder or marker like every other write here.
+    public static func markFinalized(cfg: PCConfig, date: String) throws {
+        guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
+        let root: FinalizeDirectory
+        do {
+            root = try ensureDirectory(try finalizedRoot(cfg: cfg))
+        } catch {
+            throw SyncError.failure("cannot create the finalized record folder: \(error)")
+        }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(FinalizedRecord(finalizedAt: Int64(Date().timeIntervalSince1970 * 1000)))
+        } catch {
+            throw SyncError.failure("cannot encode the finalized record for \(date)")
+        }
+        do {
+            try writeAtomicFile(data, name: date, in: root)
+        } catch {
+            throw SyncError.failure("cannot record \(date) as finalized: \(error)")
+        }
+    }
+
+    struct FinalizedRecord: Codable {
+        /// Unix milliseconds, for an operator wondering when a date moved.
+        let finalizedAt: Int64
+        private enum CodingKeys: String, CodingKey { case finalizedAt = "finalized_at" }
     }
 
     private static func existingSessionDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
@@ -602,6 +676,7 @@ public enum SyncStore {
     /// existing declarations are immutable, including during an upload.
     public static func saveManifest(_ manifest: SyncManifest, cfg: PCConfig, date: String) throws -> SyncSessionState {
         try requireDate(date)
+        try refuseFinalized(cfg: cfg, date: date)
         let manifest = try validated(manifest, cfg: cfg)
         let sessionDir = try ensureSessionDirectory(cfg: cfg, date: date)
         let incoming = try incomingDirectory(cfg: cfg, date: date)
@@ -751,34 +826,59 @@ public enum SyncStore {
         return try state(cfg: cfg, date: date, manifest: manifest, incoming: incoming, session: session)
     }
 
+    /// Where one manifest-declared file stands, from the same facts `GET
+    /// /api/sync/sessions/{date}` reports.
+    private static func fileState(_ file: SyncFile, in session: FinalizeDirectory?,
+                                  incoming: FinalizeDirectory,
+                                  stemKinds: [StemKind: [String]], cfg: PCConfig) throws -> SyncFileState {
+        guard plainComponent(file.name) else {
+            throw SyncError.failure("invalid file name in manifest")
+        }
+        var st = stat()
+        if let session, fstatat(session.fd, file.name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            let receipt = try readReceipt(for: file, in: incoming)
+            let receiptMatches = st.st_mode & S_IFMT == S_IFREG
+                && receipt?.sha256 == file.sha256
+                && receipt?.stamp == SyncHash.FileStamp(st)
+            // Never report complete when another same-stem file of the same
+            // kind exists in the session folder (including Unicode-equivalent
+            // byte-distinct names on Linux).
+            let siblings = fileKind(of: file.name, cfg: cfg)
+                .flatMap { stemKinds[StemKind(stem: uppercasedStem(of: file.name), kind: $0)] } ?? []
+            let unshadowed = siblings.count == 1 && exactBytesEqual(siblings[0], file.name)
+            let committed = receiptMatches && unshadowed
+            return SyncFileState(name: file.name, state: committed ? .complete : .present,
+                                 received: committed ? file.size : 0)
+        }
+        if fstatat(incoming.fd, nameDigest(file.name) + ".part", &st, AT_SYMLINK_NOFOLLOW) == 0,
+           st.st_mode & S_IFMT == S_IFREG {
+            return SyncFileState(name: file.name, state: .partial, received: Int64(st.st_size))
+        }
+        return SyncFileState(name: file.name, state: .missing, received: 0)
+    }
+
+    /// Names of manifest-declared files that are not yet `complete` in the
+    /// session folder — missing, partial, or present but unverified. Empty when
+    /// this date has no manifest, which is the case for a session that never
+    /// synced. A server-side Finalize refuses to move such a session (§8).
+    static func arrivingFiles(cfg: PCConfig, date: String) throws -> [String] {
+        guard let incoming = try existingIncomingDirectory(cfg: cfg, date: date),
+              let manifest = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest else {
+            return []
+        }
+        let session = try existingSessionDirectory(cfg: cfg, date: date)
+        let stemKinds = try session.map { try scanStemKinds(in: $0, cfg: cfg) } ?? [:]
+        return try manifest.files.compactMap { file in
+            try fileState(file, in: session, incoming: incoming, stemKinds: stemKinds, cfg: cfg)
+                .state == .complete ? nil : file.name
+        }
+    }
+
     private static func state(cfg: PCConfig, date: String, manifest: SyncManifest,
                               incoming: FinalizeDirectory, session: FinalizeDirectory?) throws -> SyncSessionState {
         let stemKinds = try session.map { try scanStemKinds(in: $0, cfg: cfg) } ?? [:]
-        let files: [SyncFileState] = try manifest.files.map { file in
-            guard plainComponent(file.name) else {
-                throw SyncError.failure("invalid file name in manifest")
-            }
-            var st = stat()
-            if let session, fstatat(session.fd, file.name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                let receipt = try readReceipt(for: file, in: incoming)
-                let receiptMatches = st.st_mode & S_IFMT == S_IFREG
-                    && receipt?.sha256 == file.sha256
-                    && receipt?.stamp == SyncHash.FileStamp(st)
-                // Never report complete when another same-stem file of the same
-                // kind exists in the session folder (including Unicode-equivalent
-                // byte-distinct names on Linux).
-                let siblings = fileKind(of: file.name, cfg: cfg)
-                    .flatMap { stemKinds[StemKind(stem: uppercasedStem(of: file.name), kind: $0)] } ?? []
-                let unshadowed = siblings.count == 1 && exactBytesEqual(siblings[0], file.name)
-                let committed = receiptMatches && unshadowed
-                return SyncFileState(name: file.name, state: committed ? .complete : .present,
-                                     received: committed ? file.size : 0)
-            }
-            if fstatat(incoming.fd, nameDigest(file.name) + ".part", &st, AT_SYMLINK_NOFOLLOW) == 0,
-               st.st_mode & S_IFMT == S_IFREG {
-                return SyncFileState(name: file.name, state: .partial, received: Int64(st.st_size))
-            }
-            return SyncFileState(name: file.name, state: .missing, received: 0)
+        let files: [SyncFileState] = try manifest.files.map {
+            try fileState($0, in: session, incoming: incoming, stemKinds: stemKinds, cfg: cfg)
         }
         // Use the exact same source-selection rule as session detail and
         // preview serving, so status never disagrees with what gets served.
@@ -820,6 +920,7 @@ public enum SyncStore {
     /// stays valid once the original arrives.
     public static func storePreview(_ jpeg: Data, cfg: PCConfig, date: String, stem: String) throws {
         try requireDate(date)
+        try refuseFinalized(cfg: cfg, date: date)
         guard plainComponent(stem) else {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
         }
@@ -888,6 +989,7 @@ public enum SyncStore {
     /// bytes already staged. Feed the body to `write`, then call `finish`.
     public static func beginUpload(cfg: PCConfig, date: String, name: String, offset: Int64) throws -> SyncUpload {
         try requireDate(date)
+        try refuseFinalized(cfg: cfg, date: date)
         guard plainComponent(name) else {
             throw SyncError.notFound("unknown file \(name) in the manifest for \(date)")
         }

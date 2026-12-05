@@ -140,13 +140,19 @@ curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
 Keepers move byte for byte to `archive/<date>/`, rejects and their RAWs to
 `trash/<date>/`, the emptied session folder and its `.photocull.json` go away,
 and that date's `.photocull-incoming/` and `.photocull-previews/` folders are
-deleted. The route is a 409 while any photo is still undecided or a destination
-name is taken, and it never renders crops, tilt or rotation — that needs macOS,
-so edited keepers stay a Mac-side job. No Immich upload yet.
+emptied. The route is a 409 while any photo is still undecided, while the date
+is still syncing (§7: every declared file must be `complete`), or when a
+destination name is taken; it never renders crops, tilt or rotation — that needs
+macOS, so edited keepers stay a Mac-side job. The date is then recorded in
+`.photocull-finalized/` beside the inbox, so the Mac's later upload passes skip
+it instead of recreating the session it just emptied. No Immich upload yet.
 
 Rejects are kept, not deleted: `--trash-retention-days N` (default `30`, `0` =
-keep forever) removes whole `trash/<date>/` folders older than that, once at
-startup. To change it, add the flag to the `command:` list in
+keep forever) removes whole `trash/<date>/` folders older than that. The sweep
+runs once at startup, before the API starts listening, so a long upload or a
+request never races it; it only removes entries named `YYYY-MM-DD` that are real
+directories (a symlinked trash root or a symlinked entry is refused, and
+`undated` is never swept). To change it, add the flag to the `command:` list in
 `deploy/compose.yaml`:
 
 ```yaml

@@ -86,6 +86,11 @@ public struct SyncClient: Sendable {
                 try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: true)
                 skipped += try await sync(date: date, photos: localPhotos, cfg: cfg,
                                           ledger: ledger.appendingPathComponent(date + ".json"), progress: progress)
+            } catch is ServerFinalized {
+                // §7/§8: this date was finalized where its photos live. The
+                // session is gone on purpose, so there is nothing to send and
+                // nothing to report as a failure — the rest of the pass goes on.
+                await progress("\(date) was finalized on the server · skipped")
             } catch {
                 try Task.checkCancellation()
                 if firstError == nil { firstError = "\(date): \(error.localizedDescription)" }
@@ -317,13 +322,22 @@ public struct SyncClient: Sendable {
         }
         guard let http = response.1 as? HTTPURLResponse else { throw Issue("Invalid server response.") }
         guard (200..<300).contains(http.statusCode) else {
-            let message = (try? JSONDecoder().decode(ServerError.self, from: response.0))?.error
-            throw Issue("HTTP \(http.statusCode)" + (message.map { ": \($0)" } ?? ""))
+            let error = try? JSONDecoder().decode(ServerError.self, from: response.0)
+            if error?.finalized == true { throw ServerFinalized() }
+            throw Issue("HTTP \(http.statusCode)" + (error.map { ": \($0.error)" } ?? ""))
         }
         return response.0
     }
 
-    private struct ServerError: Decodable { let error: String }
+    private struct ServerError: Decodable {
+        let error: String
+        /// Additive §3 field: a 409 about a date a server-side Finalize moved.
+        let finalized: Bool?
+    }
+
+    /// `409` with `"finalized": true`: the date was finalized on the server, so
+    /// every later upload for it is refused. Not a sync failure (§7).
+    private struct ServerFinalized: Error {}
     private struct Issue: LocalizedError {
         let message: String
         init(_ message: String) { self.message = message }
