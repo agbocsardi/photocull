@@ -101,7 +101,7 @@ enum RemoteTokenStore {
          kSecAttrAccount as String: account]
     }
 
-    private static func readKeychain() -> String? {
+    static func readKeychain(service: String? = service) -> String? {
         guard let service else { return nil }
         var query = query(service: service)
         query[kSecReturnData as String] = true
@@ -115,20 +115,24 @@ enum RemoteTokenStore {
     }
 
     @discardableResult
-    private static func writeKeychain(_ token: String) -> Bool {
+    static func writeKeychain(_ token: String, service: String? = service) -> Bool {
         guard let service else { return false }
-        deleteKeychain()
         var attributes = query(service: service)
-        attributes[kSecValueData as String] = Data(token.utf8)
+        let data = Data(token.utf8)
+        let status = SecItemUpdate(attributes as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        attributes[kSecValueData as String] = data
         // Unlocked-only: the phone API is useless while the login session is
         // locked, and this keeps the key off an unlocked-disk copy.
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
         return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
     }
 
-    private static func deleteKeychain() {
-        guard let service else { return }
-        _ = SecItemDelete(query(service: service) as CFDictionary)
+    @discardableResult
+    static func deleteKeychain(service: String? = service) -> Bool {
+        guard let service else { return false }
+        let status = SecItemDelete(query(service: service) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 

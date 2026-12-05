@@ -1133,6 +1133,7 @@ final class AppState: ObservableObject {
                 // Ingest can add to any date: old pair lists/undo references must be reloaded, not saved.
                 finishFileOperation(affected: knownSessionDates)
                 warmPreviews(result.folders, cfg: cfg)
+                ServerSync.shared.request()
                 toastMessage("Ingested \(result.copied) files into \(result.folders.count) session(s)")
             case .failure(let error):
                 terminal.error = error.localizedDescription; ingestProgress = terminal

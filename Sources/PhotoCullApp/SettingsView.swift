@@ -100,6 +100,8 @@ struct SettingsView: View {
                     .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
                 RemoteCullPanel(remote: .shared)
                     .tabItem { Label("Cull from phone", systemImage: "iphone") }
+                ServerSyncPanel(sync: .shared, fixture: readOnly)
+                    .tabItem { Label("Server sync", systemImage: "arrow.up.circle") }
                 GeneralTab(draft: draft, readOnly: readOnly)
                     .tabItem { Label("General", systemImage: "gearshape") }
             }
