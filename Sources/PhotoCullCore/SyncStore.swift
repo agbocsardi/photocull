@@ -433,6 +433,40 @@ public enum SyncStore {
         }
     }
 
+    /// Deletes `<parent of inbox>/.photocull-incoming/<date>/` — this date's
+    /// manifest, per-file locks, partial uploads and receipts — after a server
+    /// Finalize moved the session (docs/REMOTE-CULL.md §8). A missing folder is
+    /// a no-op; a symlinked or non-directory staging folder is refused like
+    /// every other read and write here.
+    public static func removeIncoming(cfg: PCConfig, date: String) throws {
+        guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
+        guard let root = try openExistingDirectory(try incomingRoot(cfg: cfg)) else { return }
+        let staged: FinalizeDirectory?
+        do {
+            staged = try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+        guard let staged else { return }
+        // A fresh open file description gives readdir its own offset.
+        let fd = dup(staged.fd)
+        guard fd >= 0, let stream = fdopendir(fd) else {
+            if fd >= 0 { close(fd) }
+            throw SyncError.failure("cannot enumerate upload staging \(date)")
+        }
+        defer { closedir(stream) }
+        while let entry = readdir(stream) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            _ = unlinkat(staged.fd, name, 0)
+        }
+        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0 {
+            throw finalizePOSIX("remove upload staging \(date)")
+        }
+    }
+
     private static func existingSessionDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
         guard let inbox = try openExistingDirectory(Library.inboxFolder(cfg: cfg, date: "")) else { return nil }
         do {

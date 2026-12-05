@@ -61,7 +61,8 @@ may already serve another app there).
 
 Errors: `{"error": "<message>"}` with 400 (bad input), 401 (bad or missing
 token), 404 (unknown session or stem), 409 (session locked, e.g. Finalize is
-running: retry later), 500.
+running: retry later; or the request conflicts with the session's state, §8),
+500.
 
 `date` must exactly equal a session folder name returned by `GET /api/sessions`.
 `stem` must exactly equal a stem in that session (uppercased). Anything else
@@ -152,6 +153,7 @@ root instead of reading the app's config.
 
 ```
 photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
+                [--trash-retention-days N]
 ```
 
 - **DEV is the default.** Without `--real` the host serves the throwaway dev
@@ -177,6 +179,9 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
 - `--pwa DIR` serves that folder; otherwise `PWAStaticRoot.resolve(mode:)`, the
   same resolution the app uses — a REAL host with no bundled PWA serves the API
   only.
+- `--trash-retention-days N` (default 30, `0` = keep forever) is how long
+  `trash/<date>/` folders from §8 Finalize survive. Checked once at startup,
+  never by a timer.
 - Startup prints the mode, data root, `127.0.0.1:<port>` and the PWA folder (or
   "API only") to stderr. SIGINT/SIGTERM stop the listener cleanly.
 - Exit codes: 2 for a usage error (unknown flag, missing value, bad `--port`,
@@ -266,8 +271,66 @@ filesystem as the inbox. Only verified originals reach `inbox/<date>/`,
 alongside the regular sidecar. Previews use `.photocull-previews/` as before.
 Both reads and writes refuse symlinked `.photocull-incoming/` or
 `.photocull-previews/` directories (and their date subfolders or files).
-Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` may
-persist until a later server Finalize phase cleans them up; they are safe to
-delete manually when no upload is running. Mac checksum and upload bookkeeping
+Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` persist
+until a server-side Finalize (§8) removes that date's staging folder; they are
+safe to delete manually when no upload is running. Mac checksum and upload bookkeeping
 lives in `<parent of inbox>/.photocull-sync/`, outside all session folders, and
 is not a substitute for checking the server's status.
+
+## 8. Server-side Finalize
+
+Mac Finalize (`Finalize.swift`) uses the macOS Trash and Apple's image library.
+A `photocull-serve` host runs the plain-file part itself, so a session can be
+finalized next to the photos and their decisions: keepers into the archive,
+rejects into a trash folder of its own.
+
+### POST /api/sessions/{date}/finalize
+Only hosts that register it have it — `photocull-serve`, like §7 — so on the
+Mac's embedded API the path is an ordinary 404.
+
+Body optional: `{"confirm": true}`, or no body at all; anything else is a 400.
+The field records the client's confirmation, it carries no data.
+
+- 404: not a session folder of this host.
+- 409: a conflict — retry later, or resolve it first. Either the session is
+  locked by another Finalize, or a photo in it is still **undecided** (the body
+  names the count), or a destination already holds a file with that name.
+  Finalizing only decided sessions is stricter than the Mac, which treats
+  undecided as keep: a phone-driven Finalize must not archive photos the owner
+  never looked at. A name collision is refused instead of using the Mac's `_2`
+  suffix, because nobody is at the server to approve a rename.
+- 500: the move failed. The §3 error body carries the safety message; a failed
+  run leaves the recovery record and claims folder Finalize documents, and is
+  never retried automatically.
+
+The response is the summary (`GET /api/sessions` shape) of what Finalize moved:
+`keep` + `reject` = `total`, `undecided` 0, `status` `complete`.
+The session folder is gone afterwards, so the date no longer appears in
+`GET /api/sessions`.
+
+What moves, where, and with what guarantees:
+
+- Keepers (whole JPG+RAW pairs, and orphan RAWs) → `<data root>/archive/<date>/`,
+  byte for byte. Rejects and their RAWs → `<data root>/trash/<date>/`; Linux has
+  no Trash, so the server owns one, and `--trash-retention-days` (§6) decides
+  how long it lives. `<data root>` is the inbox's parent, exactly like
+  `.photocull-incoming/` and `.photocull-previews/`, so DEV writes under the dev
+  root.
+- The moves are the Mac's: the same session lock (`flock`), claims directory,
+  per-file identity checks, exclusive renames that never replace a destination,
+  recovery record and progress journal. A session left with anything besides its
+  sidecar is retained, not deleted.
+- The emptied session folder and its sidecar are removed the way the Mac does
+  it, so nothing but the photos is archived.
+- `<parent of inbox>/.photocull-incoming/<date>/` — manifest, per-file locks,
+  abandoned partials, receipts — is deleted once the move succeeded, which is
+  where §7's leftover partials go. `.photocull-previews/<date>/` is dropped too:
+  previews are disposable. Both cleanups are best effort; a leftover folder is
+  inert and safe to delete manually.
+- No crop, tilt or rotation is rendered, and no `dump`/exports are written: that
+  needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. A Mac renders edited
+  keepers before upload in a later phase. There is no Immich upload and no eviction
+  of Mac files here.
+- Finalize does not coordinate with an upload that is still running: let a date
+  finish syncing before finalizing it, or the late files start a new session
+  folder for that date.

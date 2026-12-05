@@ -13,6 +13,7 @@ struct ServeOptions {
     var port = CullServer.defaultPort
     var tokenFile: String?
     var pwa: String?
+    var trashRetentionDays = 30
     var help = false
 
     /// A malformed command line: message plus usage on stderr, exit 2.
@@ -28,6 +29,7 @@ struct ServeOptions {
 
     static let usage = """
     usage: photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
+                            [--trash-retention-days N]
 
     Serve the PhotoCull HTTP API v1 and the phone web app on 127.0.0.1.
 
@@ -40,6 +42,9 @@ struct ServeOptions {
                           symlink), not accessible by group or others, at least 32
                           characters
       --pwa DIR           phone web app folder (default: bundled or repository pwa/)
+      --trash-retention-days N
+                          delete trash/<date>/ folders older than N days at
+                          startup; 0 keeps them forever (default 30)
       -h, --help          show this help and exit
 
     Without --real this is a DEV host: it serves the throwaway library under
@@ -76,6 +81,13 @@ struct ServeOptions {
                 options.port = port
             case "--token-file":
                 options.tokenFile = try value(for: argument)
+            case "--trash-retention-days":
+                let raw = try value(for: argument)
+                guard let days = Int(raw), days >= 0 else {
+                    throw UsageError.message("--trash-retention-days needs a number of days (0 keeps "
+                        + "everything), got \(raw)")
+                }
+                options.trashRetentionDays = days
             case "--pwa":
                 options.pwa = try value(for: argument)
             default:

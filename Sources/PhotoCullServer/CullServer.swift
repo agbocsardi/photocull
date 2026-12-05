@@ -56,7 +56,8 @@ public actor CullServer {
                       token: String,
                       staticRoot: URL? = nil,
                       backend: some CullBackend,
-                      sync: (any SyncReceiver)? = nil) async throws {
+                      sync: (any SyncReceiver)? = nil,
+                      finalize: (any SessionFinalizer)? = nil) async throws {
         guard self.running == nil, !self.starting else { throw CullServerError.alreadyRunning }
         guard !token.isEmpty else { throw CullServerError.emptyToken }
         self.starting = true
@@ -67,7 +68,8 @@ public actor CullServer {
         let backend: any CullBackend = backend
         let application = Self.makeApplication(host: host, port: port, token: token,
                                                staticRoot: staticRoot, backend: backend,
-                                               sync: sync, signal: signal, logger: logger)
+                                               sync: sync, finalize: finalize,
+                                               signal: signal, logger: logger)
         let group = ServiceGroup(services: [application], logger: logger)
         let task = Task {
             do {
@@ -106,6 +108,7 @@ extension CullServer {
                                         staticRoot: URL?,
                                         backend: any CullBackend,
                                         sync: (any SyncReceiver)?,
+                                        finalize: (any SessionFinalizer)?,
                                         signal: StartupSignal,
                                         logger: Logger) -> Application<RouterResponder<BasicRequestContext>> {
         let router = Router<BasicRequestContext>()
@@ -114,7 +117,8 @@ extension CullServer {
             router.add(middleware: StaticFilesMiddleware(root: staticRoot.path, logger: logger))
         }
         router.add(middleware: BearerTokenMiddleware(token: token))
-        addRoutes(to: router, backend: backend, upload: sync != nil)
+        addRoutes(to: router, backend: backend, upload: sync != nil,
+                  finalize: finalize)
         if let sync {
             addSyncRoutes(to: router, sync: sync)
         }
@@ -130,7 +134,7 @@ extension CullServer {
     }
 
     private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend,
-                                  upload: Bool) {
+                                  upload: Bool, finalize: (any SessionFinalizer)?) {
         router.get("api/health") { _, _ in
             try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
                                             upload: upload))
@@ -172,6 +176,16 @@ extension CullServer {
             let changes = try payload.changes.map(validated)
             let detail = try await backend.applyChanges(date: date, changes: changes)
             return try jsonResponse(detail)
+        }
+
+        // §8: only a host that owns the photos registers this, so the Mac's
+        // embedded API keeps answering 404 here.
+        if let finalize {
+            router.post("api/sessions/:date/finalize") { request, context in
+                let date = try requiredParameter("date", context)
+                try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
+                return try jsonResponse(try await finalize.finalize(date: date))
+            }
         }
     }
 }
@@ -258,6 +272,10 @@ private struct ChangesBody: Decodable {
     var changes: [ChangePayload]
 }
 
+private struct FinalizeBody: Decodable {
+    var confirm: Bool?
+}
+
 private struct ChangePayload: Decodable {
     enum Field: String, Decodable {
         case decision
@@ -306,6 +324,16 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
         return try JSONDecoder().decode(T.self, from: data)
     } catch let error as DecodingError {
         throw HTTPError(.badRequest, message: decodingMessage(error))
+    }
+}
+
+/// `POST /api/sessions/{date}/finalize` carries no data: the body is absent, or
+/// it says `{"confirm": true}` (§8).
+private func confirmFinalize(_ data: Data) throws {
+    guard !data.isEmpty else { return }
+    let body: FinalizeBody = try decodeJSON(data)
+    guard body.confirm == true else {
+        throw HTTPError(.badRequest, message: "finalize body must be {\"confirm\": true} or empty")
     }
 }
 
@@ -451,6 +479,7 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             case let .badRequest(message): return (.badRequest, message)
             case let .notFound(message): return (.notFound, message)
             case let .locked(message): return (.conflict, message)
+            case let .conflict(message): return (.conflict, message)
             case let .failure(message): return (.internalServerError, message)
             }
         case let error as SyncReceiverError:

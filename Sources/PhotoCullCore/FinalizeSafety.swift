@@ -42,15 +42,17 @@ private func descriptorPath(_ fd: Int32, fallback: String) -> String {
     #endif
 }
 
-struct FinalizeSafetyError: LocalizedError {
-    let message: String
+/// A Finalize refusal or failure. Public so a host can map its lock
+/// contention onto the API's 409 (`docs/REMOTE-CULL.md` §8).
+public struct FinalizeSafetyError: LocalizedError {
+    public let message: String
     /// True when the failure is the cooperative session lock being held
     /// elsewhere; `SessionStore` maps that to `SessionLockedError` (HTTP 409).
-    var lockContention = false
-    init(_ message: String, lockContention: Bool = false) {
+    public var lockContention = false
+    public init(_ message: String, lockContention: Bool = false) {
         self.message = message; self.lockContention = lockContention
     }
-    var errorDescription: String? { message }
+    public var errorDescription: String? { message }
 }
 
 func finalizePOSIX(_ action: String, code: Int32 = errno) -> Error {

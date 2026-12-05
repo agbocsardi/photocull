@@ -25,7 +25,7 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - [ ] Decision sync Mac ↔ server via the same change API (offline queue on Mac)
 
 ## Wave 4 — Finalize on server → Immich
-- [ ] Server-side Finalize (Linux port: no macOS Trash; server trash folder with retention)
+- [x] Server-side Finalize (Linux port: no macOS Trash; server trash folder with retention) — §8 `POST /api/sessions/{date}/finalize`, keepers → `archive/`, rejects → `trash/`, staging + preview cleanup, `--trash-retention-days`
 - [ ] Immich upload API for keepers (checksum dedupe, RAW+JPG stack), delete own copy after confirm
 - [ ] Cropped keepers: rendered on Mac before Finalize, uploaded as separate asset
 - [ ] Optional Immich target for single-machine users
@@ -36,6 +36,9 @@ review with Pi GLM-5.3 (thinking high). One worktree per task. No new tests unle
 - Shared data disk with ~400 GB free
 
 ## Log
+
+### 2026-12-05
+- Server-side Finalize (Wave 4 part 1) on `t3/server-side-finalize`: contract §8 first, then implementation. `ServerFinalize` (Core) reuses Finalize's lock, claims, recovery record and exclusive renames; the `FinalizeHooks.trash` seam moves rejects into `<parent of inbox>/trash/<date>/` instead of the macOS Trash. `/api/sessions/{date}/finalize` exists only where a `SessionFinalizer` is passed (photocull-serve), so the Mac's embedded API keeps 404. Refusals are 409: still-undecided photos (stricter than the Mac, which treats undecided as keep), an occupied destination name (the Mac suffixes `_2`; a host has nobody to ask), or another Finalize holding the lock. `.photocull-incoming/<date>/` and `.photocull-previews/<date>/` are dropped after a successful move (closes the §7 abandoned-partials waiver). `--trash-retention-days N` (default 30, 0 = keep) sweeps whole `trash/<date>/` folders at startup only. `FinalizeSafetyError` became public so the host can map lock contention. No crops/tilt/rotation (ImageIO), no Immich, no Mac behaviour change. Verified: `scripts/test.sh` green, pinned Linux podman build of `photocull-serve`, DEV curl e2e (move layout, retained folder, 404/400/401/409s, staging + preview cleanup, retention 30 vs 0), and real-data isolation (`find ~/Pictures/PhotoCull ~/.config/photocull -newer` empty).
 
 ### 2026-11-20
 - Designed architecture with owner: local-first Mac, server holds previews + originals, server Finalize → Immich upload API; Mac-as-server + tailscale serve for single-machine users.
