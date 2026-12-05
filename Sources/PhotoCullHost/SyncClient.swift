@@ -43,19 +43,42 @@ public struct SyncClient: Sendable {
         let ledger = ledgerRoot.appendingPathComponent(destinationID, isDirectory: true)
         try requireDevPath(inbox)
         try requireDevPath(ledger)
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: inbox.path, isDirectory: &isDir), isDir.boolValue else {
+            return "Up to date"
+        }
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: inbox, includingPropertiesForKeys: [.isDirectoryKey])
+        let dates = entries.compactMap { entry -> String? in
+            let dir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            return dir ? entry.lastPathComponent : nil
+        }.sorted(by: >)
+
         var skipped = 0
         var firstError: String?
-        for row in Library.loadSessions(cfg: cfg) where row.total > 0 {
+        for date in dates {
             try Task.checkCancellation()
-            let date = row.date
             do {
+                let folder = inbox.appendingPathComponent(date)
+                try requireDevPath(folder)
+                try checkNoSameStemDuplicates(in: folder, cfg: cfg)
+                let scanned = try FilePairs.scan(folder: folder,
+                                                 jpgExts: cfg.jpgExtSet,
+                                                 rawExts: cfg.rawExtSet)
+                guard !scanned.pairs.isEmpty || !scanned.orphanRAWs.isEmpty else { continue }
                 guard SyncStore.validDate(date) else { throw Issue("Not a syncable session date.") }
-                try requireDevPath(inbox.appendingPathComponent(date))
                 try requireDevPath(parent.appendingPathComponent(".photocull-previews/\(date)"))
-                let pairs = try Library.pairs(cfg: cfg, date: date)
-                guard !pairs.isEmpty else { continue }
+                var localPhotos = scanned.pairs.map {
+                    LocalPhoto(stem: $0.stem, jpg: $0.jpg, raw: $0.raw)
+                }
+                for raw in scanned.orphanRAWs {
+                    let stem = raw.deletingPathExtension().lastPathComponent.uppercased()
+                    localPhotos.append(LocalPhoto(stem: stem, jpg: nil, raw: raw))
+                }
+                localPhotos.sort { $0.stem < $1.stem }
                 try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: true)
-                skipped += try await sync(date: date, pairs: pairs, cfg: cfg,
+                skipped += try await sync(date: date, photos: localPhotos, cfg: cfg,
                                           ledger: ledger.appendingPathComponent(date + ".json"), progress: progress)
             } catch {
                 try Task.checkCancellation()
@@ -67,13 +90,47 @@ public struct SyncClient: Sendable {
         return skipped == 1 ? "Up to date · 1 rejected RAW skipped" : "Up to date · \(skipped) rejected RAWs skipped"
     }
 
+    private struct LocalPhoto {
+        let stem: String
+        let jpg: URL?
+        let raw: URL?
+    }
+
     private struct Entry: Codable, Equatable {
         let stamp: SyncHash.FileStamp
         let sha256: String
         var confirmed: Bool
     }
 
-    private func sync(date: String, pairs: [FilePair], cfg: PCConfig, ledger: URL,
+    /// Rejects sessions with multiple JPGs or multiple RAWs sharing one stem,
+    /// so `FilePairs.scan` cannot silently omit one and report "Up to date".
+    private func checkNoSameStemDuplicates(in folder: URL, cfg: PCConfig) throws {
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey])
+        var seenJPG: [String: String] = [:]
+        var seenRAW: [String: String] = [:]
+        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = url.lastPathComponent
+            if name.utf8.first == UInt8(ascii: ".") { continue }
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            if isDir { continue }
+            let ext = url.pathExtension.uppercased()
+            let stem = url.deletingPathExtension().lastPathComponent.uppercased()
+            if cfg.jpgExtSet.contains(ext) {
+                if let prior = seenJPG[stem] {
+                    throw Issue("Multiple JPGs share stem \(stem) (\(prior), \(name)).")
+                }
+                seenJPG[stem] = name
+            } else if cfg.rawExtSet.contains(ext) {
+                if let prior = seenRAW[stem] {
+                    throw Issue("Multiple RAWs share stem \(stem) (\(prior), \(name)).")
+                }
+                seenRAW[stem] = name
+            }
+        }
+    }
+
+    private func sync(date: String, photos: [LocalPhoto], cfg: PCConfig, ledger: URL,
                       progress: @Sendable (String) async -> Void) async throws -> Int {
         let previous = (try? Data(contentsOf: ledger))
             .flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
@@ -101,10 +158,12 @@ public struct SyncClient: Sendable {
             return SyncFile(name: name, size: stamp.size, sha256: entries[name]!.sha256, mtimeNs: stamp.mtimeNs)
         }
         if previous.isEmpty { await progress("Checking \(date)…") }
-        let manifest = try SyncManifest(photos: pairs.map { pair in
-            try SyncPhoto(stem: pair.stem, jpg: describe(pair.jpg), raw: pair.raw.map(describe))
+        let rawManifest = try SyncManifest(photos: photos.map { item in
+            try SyncPhoto(stem: item.stem, jpg: item.jpg.map(describe), raw: item.raw.map(describe))
         })
-        let body = try JSONEncoder().encode(SyncStore.validated(manifest, cfg: cfg))
+        let manifest = try SyncStore.validated(rawManifest, cfg: cfg)
+        let localByStem = Dictionary(uniqueKeysWithValues: photos.map { ($0.stem, $0) })
+        let body = try JSONEncoder().encode(manifest)
         guard body.count <= SyncStore.maxManifestBytes else { throw Issue("Manifest is too large.") }
         let route = ["api", "sync", "sessions", date]
         let initial: SyncStatusResponse = try await decode(route + ["manifest"], body: body, type: "application/json")
@@ -116,18 +175,40 @@ public struct SyncClient: Sendable {
         defer { try? saveLedger() }
 
         let ready = Set(initial.previews)
-        for pair in pairs where !ready.contains(pair.stem) {
+        for photo in manifest.photos where !ready.contains(photo.stem) {
             try Task.checkCancellation()
-            await progress("Sending previews · \(date)")
-            guard entries[pair.jpg.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: pair.jpg.path)) else {
-                throw Issue("\(pair.jpg.lastPathComponent) changed before preview upload.")
+            guard let item = localByStem[photo.stem] else { continue }
+            if let jpg = item.jpg {
+                await progress("Sending previews · \(date)")
+                guard entries[jpg.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: jpg.path)) else {
+                    throw Issue("\(jpg.lastPathComponent) changed before preview upload.")
+                }
+                let preview = try PreviewStore.preview(cfg: cfg, date: date, stem: item.stem, source: jpg)
+                let jpeg = try Data(contentsOf: preview.url)
+                guard entries[jpg.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: jpg.path)) else {
+                    throw Issue("\(jpg.lastPathComponent) changed during preview generation.")
+                }
+                _ = try await request(route + ["previews", item.stem], body: jpeg, type: "image/jpeg")
+            } else if let raw = item.raw {
+                // RAW-only photo: render a preview via ImageIO when supported;
+                // if ImageIO cannot decode this RAW, skip the preview and still
+                // upload the RAW original below.
+                guard entries[raw.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: raw.path)) else {
+                    throw Issue("\(raw.lastPathComponent) changed before preview upload.")
+                }
+                let preview: Preview
+                do {
+                    preview = try PreviewStore.preview(cfg: cfg, date: date, stem: item.stem, source: raw)
+                } catch PreviewError.decodeFailed, PreviewError.generationUnavailable {
+                    continue
+                }
+                await progress("Sending previews · \(date)")
+                let jpeg = try Data(contentsOf: preview.url)
+                guard entries[raw.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: raw.path)) else {
+                    throw Issue("\(raw.lastPathComponent) changed during preview generation.")
+                }
+                _ = try await request(route + ["previews", item.stem], body: jpeg, type: "image/jpeg")
             }
-            let preview = try PreviewStore.preview(cfg: cfg, date: date, pair: pair)
-            let jpeg = try Data(contentsOf: preview.url)
-            guard entries[pair.jpg.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: pair.jpg.path)) else {
-                throw Issue("\(pair.jpg.lastPathComponent) changed during preview generation.")
-            }
-            _ = try await request(route + ["previews", pair.stem], body: jpeg, type: "image/jpeg")
         }
 
         func send(_ file: SyncFile, from url: URL) async throws {
@@ -142,9 +223,11 @@ public struct SyncClient: Sendable {
                 entries[file.name]?.confirmed = true
             }
         }
-        for (pair, photo) in zip(pairs, manifest.photos) where entries[photo.jpg.name]?.confirmed != true {
+        for photo in manifest.photos {
+            guard let jpg = photo.jpg, let url = localByStem[photo.stem]?.jpg,
+                  entries[jpg.name]?.confirmed != true else { continue }
             await progress("Sending JPGs · \(date)")
-            try await send(photo.jpg, from: pair.jpg)
+            try await send(jpg, from: url)
         }
         guard manifest.photos.contains(where: { photo in
             photo.raw.map { entries[$0.name]?.confirmed != true } == true
@@ -154,16 +237,17 @@ public struct SyncClient: Sendable {
         // rejections can still stop later RAWs before they are sent.
         var rejected = Set<String>(), refreshed: Date?
         var skipped = 0
-        for (pair, photo) in zip(pairs, manifest.photos) {
-            guard let raw = photo.raw, let url = pair.raw, entries[raw.name]?.confirmed != true else { continue }
+        for photo in manifest.photos {
+            guard let raw = photo.raw, let url = localByStem[photo.stem]?.raw,
+                  entries[raw.name]?.confirmed != true else { continue }
             if refreshed.map({ Date().timeIntervalSince($0) >= 10 }) ?? true {
                 let remote: SessionDetail = try await decode(["api", "sessions", date])
                 let local = try Session.load(folder: Library.inboxFolder(cfg: cfg, date: date), strict: true)
                 rejected = Set(remote.photos.filter { $0.decision == .reject }.map(\.stem))
-                rejected.formUnion(pairs.lazy.filter { local.get($0.stem) == .reject }.map(\.stem))
+                rejected.formUnion(photos.lazy.filter { local.get($0.stem) == .reject }.map(\.stem))
                 refreshed = Date()
             }
-            if rejected.contains(pair.stem) { skipped += 1; continue }
+            if rejected.contains(photo.stem) { skipped += 1; continue }
             await progress("Sending RAWs · \(date)")
             try await send(raw, from: url)
         }

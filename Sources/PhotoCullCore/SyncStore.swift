@@ -8,13 +8,16 @@ import Glibc
 // SyncStore.swift — the receiving side of Mac → server sync (docs/REMOTE-CULL.md §7).
 //
 // Layout, all derived from the already mode-gated cfg:
-//   <parent of inbox>/.photocull-incoming/<date>/manifest.json   what the Mac holds
-//   <parent of inbox>/.photocull-incoming/<date>/<name digest>.part   partial uploads
-//   <parent of inbox>/.photocull-incoming/<date>/<name digest>.verified   recently verified files
-//   <parent of inbox>/inbox/<date>/<name>                        verified originals
+//   <parent of inbox>/.photocull-incoming/<date>/manifest.json          what the Mac holds
+//   <parent of inbox>/.photocull-incoming/<date>/<name digest>.lock     stable per-file upload lock
+//   <parent of inbox>/.photocull-incoming/<date>/<name digest>.part     partial uploads
+//   <parent of inbox>/.photocull-incoming/<date>/<name digest>.verified recently verified files
+//   <parent of inbox>/inbox/<date>/<name>                               verified originals
 // Session folders keep holding only photos and the sidecar: a file reaches the
-// inbox only by one exclusive rename after its SHA-256 matched the manifest.
-// Every date and name is validated before it becomes a path component.
+// inbox only by one exclusive rename after its SHA-256 matched the manifest and
+// no same-stem same-kind collision exists. Every date and name is validated on
+// UTF-8 bytes before it becomes a path component, and every directory and file
+// read/write refuses symlinks.
 
 /// One original as the uploading Mac describes it.
 public struct SyncFile: Codable, Sendable, Equatable {
@@ -37,12 +40,17 @@ public struct SyncFile: Codable, Sendable, Equatable {
 
 public struct SyncPhoto: Codable, Sendable, Equatable {
     public var stem: String
-    public var jpg: SyncFile
+    /// Present for JPG-only and JPG+RAW photos; nil for RAW-only photos.
+    public var jpg: SyncFile?
     public var raw: SyncFile?
 
-    public init(stem: String, jpg: SyncFile, raw: SyncFile?) {
+    public init(stem: String, jpg: SyncFile? = nil, raw: SyncFile? = nil) {
         self.stem = stem; self.jpg = jpg; self.raw = raw
     }
+
+    /// Source file that previews for this photo are stamped against (JPG when
+    /// present, otherwise RAW).
+    public var previewSource: SyncFile? { jpg ?? raw }
 }
 
 public struct SyncManifest: Codable, Sendable, Equatable {
@@ -50,7 +58,28 @@ public struct SyncManifest: Codable, Sendable, Equatable {
     public init(photos: [SyncPhoto]) { self.photos = photos }
 
     /// Every file, JPG before RAW per photo.
-    public var files: [SyncFile] { photos.flatMap { [$0.jpg] + ($0.raw.map { [$0] } ?? []) } }
+    public var files: [SyncFile] {
+        photos.flatMap { [$0.jpg, $0.raw].compactMap { $0 } }
+    }
+}
+
+/// One photo in a session listing (on disk and/or declared in a manifest).
+/// Supports JPG-only, JPG+RAW, and RAW-only stems.
+public struct SyncSessionPhoto: Sendable, Equatable {
+    public var stem: String
+    public var jpg: URL?
+    public var raw: URL?
+    public var declaredPreviewSource: SyncFile?
+
+    public var hasRAW: Bool { raw != nil }
+    public var previewSourceURL: URL? { jpg ?? raw }
+
+    public init(stem: String, jpg: URL?, raw: URL?, declaredPreviewSource: SyncFile? = nil) {
+        self.stem = stem
+        self.jpg = jpg
+        self.raw = raw
+        self.declaredPreviewSource = declaredPreviewSource
+    }
 }
 
 /// Where one original stands on the receiving host.
@@ -60,10 +89,12 @@ public struct SyncFileState: Sendable, Equatable {
         case missing
         /// `received` bytes are staged; continue at that offset.
         case partial
-        /// In the session folder and verified against the declared SHA-256.
+        /// In the session folder and verified against the declared SHA-256,
+        /// with no same-stem same-kind file shadowing it.
         case complete
-        /// A file of that name is in the session folder but was not committed
-        /// by sync; an upload compares hashes instead of writing.
+        /// A file of that name is in the session folder but is unverified or
+        /// shadowed by a same-stem collision; an upload compares hashes (or
+        /// fails with 409 on collision) instead of writing.
         case present
     }
 
@@ -78,7 +109,7 @@ public struct SyncFileState: Sendable, Equatable {
 
 public struct SyncSessionState: Sendable, Equatable {
     public var date: String
-    /// Stems whose preview matches the manifest's JPG.
+    /// Stems whose preview matches the manifest's preview source.
     public var previews: [String]
     /// Manifest order, JPG before RAW per photo.
     public var files: [SyncFileState]
@@ -88,7 +119,7 @@ public enum SyncError: Error, Equatable, CustomStringConvertible {
     case badRequest(String)
     case notFound(String)
     /// Another upload holds the file, the offset is stale, or a different
-    /// file already has the name.
+    /// file already has the name or shares the same stem and kind.
     case conflict(String)
     case hashMismatch(String)
     case tooLarge(String)
@@ -113,6 +144,16 @@ public enum SyncStore {
     /// Largest manifest body.
     public static let maxManifestBytes = 8 << 20
     public static let maxPhotos = 20_000
+
+    enum FileKind: Hashable {
+        case jpg
+        case raw
+    }
+
+    struct StemKind: Hashable {
+        let stem: String
+        let kind: FileKind
+    }
 
     // MARK: - Validation
 
@@ -150,16 +191,30 @@ public enum SyncStore {
         guard validDate(date) else { throw SyncError.notFound("unknown session \(date)") }
     }
 
-    /// Plain path component, no control characters, no leading dot.
-    static func plainComponent(_ value: String) -> Bool {
+    /// Plain single path component on UTF-8 bytes: no separators, no NUL, no
+    /// ASCII control bytes, no leading dot, <= 255 UTF-8 bytes.
+    public static func plainComponent(_ value: String) -> Bool {
         (try? PreviewStore.validate(value, name: "name")) != nil
             && value.utf8.count <= 255
-            && !value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7f }
+            && !value.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f })
+    }
+
+    static func fileKind(of name: String, cfg: PCConfig) -> FileKind? {
+        guard plainComponent(name) else { return nil }
+        let ext = URL(fileURLWithPath: "/").appendingPathComponent(name).pathExtension.uppercased()
+        if cfg.jpgExtSet.contains(ext) { return .jpg }
+        if cfg.rawExtSet.contains(ext) { return .raw }
+        return nil
+    }
+
+    static func uppercasedStem(of name: String) -> String {
+        URL(fileURLWithPath: "/").appendingPathComponent(name)
+            .deletingPathExtension().lastPathComponent.uppercased()
     }
 
     /// Checks and normalizes a manifest: uppercased stems, names that are plain
-    /// components with a configured extension and the photo's stem, unique
-    /// names and stems, sane sizes, hex SHA-256.
+    /// components with a configured extension and the photo's stem, at least a
+    /// JPG or RAW per photo, unique names and stems, sane sizes, hex SHA-256.
     public static func validated(_ manifest: SyncManifest, cfg: PCConfig) throws -> SyncManifest {
         guard manifest.photos.count <= maxPhotos else {
             throw SyncError.badRequest("too many photos (max \(maxPhotos) per session)")
@@ -170,9 +225,12 @@ public enum SyncStore {
             photo.stem = photo.stem.uppercased()
             guard plainComponent(photo.stem) else { throw SyncError.badRequest("invalid stem \(photo.stem)") }
             guard stems.insert(photo.stem).inserted else { throw SyncError.badRequest("duplicate stem \(photo.stem)") }
-            try check(photo.jpg, stem: photo.stem, extensions: cfg.jpgExtSet, kind: "jpg")
+            guard photo.jpg != nil || photo.raw != nil else {
+                throw SyncError.badRequest("\(photo.stem) must declare a jpg, a raw, or both")
+            }
+            if let jpg = photo.jpg { try check(jpg, stem: photo.stem, extensions: cfg.jpgExtSet, kind: "jpg") }
             if let raw = photo.raw { try check(raw, stem: photo.stem, extensions: cfg.rawExtSet, kind: "raw") }
-            for file in [photo.jpg] + (photo.raw.map { [$0] } ?? []) {
+            for file in [photo.jpg, photo.raw].compactMap({ $0 }) {
                 guard names.insert(file.name.uppercased()).inserted else {
                     throw SyncError.badRequest("duplicate file name \(file.name)")
                 }
@@ -201,12 +259,91 @@ public enum SyncStore {
         guard file.mtimeNs >= 0 else { throw SyncError.badRequest("\(file.name): mtime_ns must not be negative") }
     }
 
-    // MARK: - Paths
+    /// Cheap structural JPEG validation without an image library: starts with
+    /// SOI (`FF D8`), ends with EOI (`FF D9`), valid marker framing up to SOS,
+    /// and a SOF marker whose dimensions are within `1...maxPixel`.
+    public static func isValidPreviewJPEG(_ data: Data, maxPixel: Int = PreviewStore.maxPixel) -> Bool {
+        let count = data.count
+        guard count >= 4 else { return false }
+        return data.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard bytes[0] == 0xFF, bytes[1] == 0xD8,
+                  bytes[count - 2] == 0xFF, bytes[count - 1] == 0xD9 else {
+                return false
+            }
+            var i = 2
+            var foundSOF = false
+            while i < count {
+                guard bytes[i] == 0xFF else { return false }
+                while i < count && bytes[i] == 0xFF { i += 1 }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                if marker == 0x00 || marker == 0xD8 { return false }
+                if marker == 0xD9 {
+                    // EOI reached before SOS: only accept if at the end and SOF was seen.
+                    return foundSOF && i == count
+                }
+                if marker == 0x01 || (0xD0...0xD7).contains(marker) {
+                    continue
+                }
+                guard i + 2 <= count else { return false }
+                let segLen = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                guard segLen >= 2, i + segLen <= count else { return false }
+                if marker == 0xDA {
+                    // Start of Scan: SOF must precede SOS, and EOI trails scan data.
+                    return foundSOF && i + segLen <= count - 2
+                }
+                if isSOFMarker(marker) {
+                    guard segLen >= 8 else { return false }
+                    let height = (Int(bytes[i + 3]) << 8) | Int(bytes[i + 4])
+                    let width = (Int(bytes[i + 5]) << 8) | Int(bytes[i + 6])
+                    let components = Int(bytes[i + 7])
+                    guard components >= 1, segLen == 8 + 3 * components,
+                          (1...maxPixel).contains(width),
+                          (1...maxPixel).contains(height) else {
+                        return false
+                    }
+                    foundSOF = true
+                }
+                i += segLen
+            }
+            return false
+        }
+    }
+
+    private static func isSOFMarker(_ marker: UInt8) -> Bool {
+        switch marker {
+        case 0xC0...0xC3, 0xC5...0xC7, 0xC9...0xCB, 0xCD...0xCF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Paths & safe I/O
 
     static func incomingRoot(cfg: PCConfig) throws -> URL {
         let inbox = PCConfig.expandHome(cfg.paths.inbox)
-        guard inbox.hasPrefix("/") else { throw SyncError.failure("inbox path is not absolute") }
+        guard inbox.utf8.first == UInt8(ascii: "/") else {
+            throw SyncError.failure("inbox path is not absolute")
+        }
         return URL(fileURLWithPath: inbox).deletingLastPathComponent().appendingPathComponent(folderName)
+    }
+
+    /// Opens an existing real, non-symlink directory, or returns nil on ENOENT.
+    private static func openExistingDirectory(_ url: URL) throws -> FinalizeDirectory? {
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            if errno == ENOENT { return nil }
+            throw SyncError.failure("cannot stat \(url.lastPathComponent)")
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR else {
+            throw SyncError.failure("\(url.lastPathComponent) is not a real directory")
+        }
+        do { return try FinalizeDirectory(url) } catch {
+            throw SyncError.failure("\(url.lastPathComponent) is not a real directory")
+        }
     }
 
     /// Creates (if needed) and pins a real, non-symlink directory.
@@ -219,6 +356,12 @@ public enum SyncStore {
         }
     }
 
+    private static func existingIncomingDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
+        guard validDate(date) else { return nil }
+        guard let root = try openExistingDirectory(try incomingRoot(cfg: cfg)) else { return nil }
+        return try openExistingDirectory(root.url.appendingPathComponent(date))
+    }
+
     private static func incomingDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
         let root = try ensureDirectory(try incomingRoot(cfg: cfg))
         return try ensureDirectory(root.url.appendingPathComponent(date))
@@ -229,6 +372,106 @@ public enum SyncStore {
         Library.inboxFolder(cfg: cfg, date: date)
     }
 
+    /// Reads a regular non-symlink file inside a pinned directory, returning
+    /// nil on ENOENT. Refuses symlinks and oversized files.
+    static func readRegularFile(in dir: FinalizeDirectory, name: String, maxBytes: Int) throws -> Data? {
+        let fd = openat(dir.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw SyncError.failure("\(name) is not a readable regular file")
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            throw SyncError.failure("\(name) is not a regular file")
+        }
+        guard st.st_size <= maxBytes else {
+            throw SyncError.tooLarge("\(name) exceeds maximum size")
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 { if errno == EINTR { continue }; throw SyncError.failure("cannot read \(name)") }
+            if n == 0 { break }
+            guard data.count + n <= maxBytes else {
+                throw SyncError.tooLarge("\(name) exceeds maximum size")
+            }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        return data
+    }
+
+    /// Atomically writes a regular file inside a pinned directory, refusing to
+    /// overwrite a symlink.
+    static func writeAtomicFile(_ data: Data, name: String, in dir: FinalizeDirectory) throws {
+        var st = stat()
+        if fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard st.st_mode & S_IFMT == S_IFREG else {
+                throw SyncError.failure("\(name) is not a regular file")
+            }
+        } else if errno != ENOENT {
+            throw SyncError.failure("cannot stat \(name)")
+        }
+        let tempName = ".\(name).\(UUID().uuidString).tmp"
+        let fd = openat(dir.fd, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SyncError.failure("cannot create temp file for \(name)") }
+        var committed = false
+        defer {
+            close(fd)
+            if !committed { _ = unlinkat(dir.fd, tempName, 0) }
+        }
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let n = posixWrite(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                if n < 0 { if errno == EINTR { continue }; throw SyncError.failure("cannot write \(name)") }
+                guard n > 0 else { throw SyncError.failure("short write for \(name)") }
+                offset += n
+            }
+        }
+        guard fsync(fd) == 0 else { throw SyncError.failure("cannot flush \(name)") }
+        guard renameat(dir.fd, tempName, dir.fd, name) == 0 else {
+            throw SyncError.failure("cannot rename \(name)")
+        }
+        committed = true
+    }
+
+    // MARK: - Same-stem collision checks
+
+    /// Groups every non-dot, non-directory photo file in `dir` by
+    /// `(uppercased stem, kind)`, with filenames sorted alphabetically.
+    static func scanStemKinds(in dir: FinalizeDirectory, cfg: PCConfig) throws -> [StemKind: [String]] {
+        try dir.verifyVisible()
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: dir.url, includingPropertiesForKeys: nil)
+        } catch {
+            throw SyncError.failure("cannot read session folder \(dir.url.lastPathComponent)")
+        }
+        var map: [StemKind: [String]] = [:]
+        for name in entries.map({ $0.lastPathComponent }).sorted() {
+            if name.utf8.first == UInt8(ascii: ".") { continue }
+            var st = stat()
+            guard fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            if st.st_mode & S_IFMT == S_IFDIR { continue }
+            guard let kind = fileKind(of: name, cfg: cfg) else { continue }
+            let key = StemKind(stem: uppercasedStem(of: name), kind: kind)
+            map[key, default: []].append(name)
+        }
+        return map
+    }
+
+    /// Other files in `dir` sharing the same case-insensitive stem and same
+    /// kind (JPG or RAW) as `fileName`.
+    static func collidingFiles(for fileName: String, in dir: FinalizeDirectory, cfg: PCConfig) throws -> [String] {
+        guard let kind = fileKind(of: fileName, cfg: cfg) else { return [] }
+        let key = StemKind(stem: uppercasedStem(of: fileName), kind: kind)
+        let byStemKind = try scanStemKinds(in: dir, cfg: cfg)
+        return (byStemKind[key] ?? []).filter { $0 != fileName }
+    }
+
     // MARK: - Manifest
 
     /// Creates the session folder for decisions. Manifests may grow, but
@@ -237,11 +480,10 @@ public enum SyncStore {
         try requireDate(date)
         let manifest = try validated(manifest, cfg: cfg)
         let inbox = Library.inboxFolder(cfg: cfg, date: "")
-        var st = stat()
-        guard lstat(inbox.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else {
+        guard (try openExistingDirectory(inbox)) != nil else {
             throw SyncError.failure("the inbox folder does not exist on this host")
         }
-        _ = try ensureDirectory(sessionURL(cfg: cfg, date: date))
+        let sessionDir = try ensureDirectory(sessionURL(cfg: cfg, date: date))
         let incoming = try incomingDirectory(cfg: cfg, date: date)
         guard directoryFlock(incoming.fd, LOCK_EX) == 0 else {
             throw SyncError.failure("cannot lock manifest for \(date)")
@@ -249,14 +491,15 @@ public enum SyncStore {
         let merged: SyncManifest
         do {
             defer { _ = directoryFlock(incoming.fd, LOCK_UN) }
-            let url = incoming.url.appendingPathComponent(manifestName)
-            let previous = try readManifest(at: url)
+            let previous = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest
             var photos = Dictionary(uniqueKeysWithValues: (previous?.photos ?? []).map { ($0.stem, $0) })
             for var photo in manifest.photos {
                 if let old = photos[photo.stem] {
-                    guard old.jpg == photo.jpg, old.raw == nil || photo.raw == nil || old.raw == photo.raw else {
+                    guard (old.jpg == nil || photo.jpg == nil || old.jpg == photo.jpg),
+                          (old.raw == nil || photo.raw == nil || old.raw == photo.raw) else {
                         throw SyncError.conflict("the manifest already declares different files for \(photo.stem)")
                     }
+                    photo.jpg = photo.jpg ?? old.jpg
                     photo.raw = photo.raw ?? old.raw
                 }
                 photos[photo.stem] = photo
@@ -268,33 +511,40 @@ public enum SyncStore {
                     throw SyncError.failure("cannot encode manifest for \(date)")
                 }
                 guard data.count <= maxManifestBytes else { throw SyncError.tooLarge("manifest too large") }
-                do { try data.write(to: url, options: .atomic) } catch {
-                    throw SyncError.failure("cannot write manifest for \(date)")
-                }
+                try writeAtomicFile(data, name: manifestName, in: incoming)
             }
         }
-        return try state(cfg: cfg, date: date, manifest: merged)
+        return try state(cfg: cfg, date: date, manifest: merged, incoming: incoming, session: sessionDir)
     }
 
-    /// The stored manifest, or nil when this date has none (or it is unreadable).
-    public static func manifest(cfg: PCConfig, date: String) -> SyncManifest? {
-        guard validDate(date), let root = try? incomingRoot(cfg: cfg) else { return nil }
-        return try? readManifest(at: root.appendingPathComponent(date).appendingPathComponent(manifestName))
+    /// The stored, re-validated manifest, or nil when this date has none.
+    /// Throws `SyncError.failure` if `.photocull-incoming`, `<date>`, or
+    /// `manifest.json` is a symlink, unreadable, or invalid.
+    public static func manifest(cfg: PCConfig, date: String) throws -> SyncManifest? {
+        try manifestWithBytes(cfg: cfg, date: date)?.manifest
     }
 
-    private static func readManifest(at url: URL) throws -> SyncManifest? {
-        var st = stat()
-        if lstat(url.path, &st) != 0 {
-            if errno == ENOENT { return nil }
-            throw SyncError.failure("cannot stat stored manifest")
+    /// Stored manifest plus its raw bytes (for folding into session `rev`).
+    public static func manifestWithBytes(cfg: PCConfig, date: String) throws -> (manifest: SyncManifest, bytes: Data)? {
+        guard let incoming = try existingIncomingDirectory(cfg: cfg, date: date) else { return nil }
+        return try readManifestWithBytes(in: incoming, cfg: cfg)
+    }
+
+    private static func readManifestWithBytes(in incoming: FinalizeDirectory,
+                                              cfg: PCConfig) throws -> (manifest: SyncManifest, bytes: Data)? {
+        guard let data = try readRegularFile(in: incoming, name: manifestName, maxBytes: maxManifestBytes) else {
+            return nil
         }
-        guard st.st_mode & S_IFMT == S_IFREG else {
-            throw SyncError.failure("stored manifest is not a regular file")
-        }
+        let decoded: SyncManifest
         do {
-            return try JSONDecoder().decode(SyncManifest.self, from: Data(contentsOf: url))
+            decoded = try JSONDecoder().decode(SyncManifest.self, from: data)
         } catch {
             throw SyncError.failure("stored manifest is unreadable")
+        }
+        do {
+            return (try validated(decoded, cfg: cfg), data)
+        } catch {
+            throw SyncError.failure("stored manifest is invalid: \(error)")
         }
     }
 
@@ -305,99 +555,158 @@ public enum SyncStore {
         let stamp: SyncHash.FileStamp
     }
 
-    static func receiptURL(_ file: SyncFile, in incoming: URL) -> URL {
-        incoming.appendingPathComponent(nameDigest(file.name) + ".verified")
+    static func receiptName(_ file: SyncFile) -> String {
+        nameDigest(file.name) + ".verified"
     }
 
-    /// Pairs on disk plus manifest photos whose JPG has not arrived, and the
-    /// declared JPG of each photo still waiting for it. Absent files are given
-    /// their future inbox URLs; nothing is created.
-    public static func sessionPairs(cfg: PCConfig, date: String,
-                                    present: [FilePair], manifest: SyncManifest)
-        -> (pairs: [FilePair], declared: [String: SyncFile]) {
+    static func readReceipt(for file: SyncFile, in incoming: FinalizeDirectory) throws -> Receipt? {
+        guard let data = try readRegularFile(in: incoming, name: receiptName(file), maxBytes: 4096) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(Receipt.self, from: data)
+    }
+
+    /// Union of on-disk photos (`presentPairs` + `orphanRAWs`) and manifest
+    /// declarations (including JPG-only, JPG+RAW, and RAW-only stems). Absent
+    /// files are given their future inbox URLs; nothing is created.
+    public static func sessionPhotos(cfg: PCConfig, date: String,
+                                     presentPairs: [FilePair], orphanRAWs: [URL],
+                                     manifest: SyncManifest?) -> [SyncSessionPhoto] {
         let folder = sessionURL(cfg: cfg, date: date)
-        var byStem = Dictionary(uniqueKeysWithValues: present.map { ($0.stem, $0) })
-        var declared: [String: SyncFile] = [:]
-        for photo in manifest.photos {
-            if var pair = byStem[photo.stem] {
-                if pair.raw == nil, let raw = photo.raw { pair.raw = folder.appendingPathComponent(raw.name) }
-                byStem[photo.stem] = pair
-            } else {
-                byStem[photo.stem] = FilePair(stem: photo.stem,
-                                              jpg: folder.appendingPathComponent(photo.jpg.name),
-                                              raw: photo.raw.map { folder.appendingPathComponent($0.name) })
-                declared[photo.stem] = photo.jpg
+        var byStem: [String: SyncSessionPhoto] = [:]
+        for pair in presentPairs {
+            byStem[pair.stem] = SyncSessionPhoto(stem: pair.stem, jpg: pair.jpg, raw: pair.raw)
+        }
+        for raw in orphanRAWs {
+            let stem = raw.deletingPathExtension().lastPathComponent.uppercased()
+            if byStem[stem] == nil {
+                byStem[stem] = SyncSessionPhoto(stem: stem, jpg: nil, raw: raw)
             }
         }
-        return (byStem.keys.sorted().compactMap { byStem[$0] }, declared)
+        if let manifest {
+            for photo in manifest.photos {
+                guard plainComponent(photo.stem) else { continue }
+                let declaredJPG = photo.jpg.flatMap { plainComponent($0.name) ? $0 : nil }
+                let declaredRAW = photo.raw.flatMap { plainComponent($0.name) ? $0 : nil }
+                guard declaredJPG != nil || declaredRAW != nil else { continue }
+                if var entry = byStem[photo.stem] {
+                    if entry.jpg == nil, let jpg = declaredJPG {
+                        entry.jpg = folder.appendingPathComponent(jpg.name)
+                        entry.declaredPreviewSource = jpg
+                    } else if let jpg = declaredJPG, entry.jpg?.lastPathComponent == jpg.name {
+                        entry.declaredPreviewSource = jpg
+                    }
+                    if entry.raw == nil, let raw = declaredRAW {
+                        entry.raw = folder.appendingPathComponent(raw.name)
+                        if entry.jpg == nil { entry.declaredPreviewSource = raw }
+                    } else if entry.jpg == nil, let raw = declaredRAW, entry.raw?.lastPathComponent == raw.name {
+                        entry.declaredPreviewSource = raw
+                    }
+                    byStem[photo.stem] = entry
+                } else {
+                    byStem[photo.stem] = SyncSessionPhoto(
+                        stem: photo.stem,
+                        jpg: declaredJPG.map { folder.appendingPathComponent($0.name) },
+                        raw: declaredRAW.map { folder.appendingPathComponent($0.name) },
+                        declaredPreviewSource: declaredJPG ?? declaredRAW)
+                }
+            }
+        }
+        return byStem.keys.sorted().compactMap { byStem[$0] }
     }
 
     // MARK: - Status
 
     public static func state(cfg: PCConfig, date: String) throws -> SyncSessionState {
         try requireDate(date)
-        guard let manifest = manifest(cfg: cfg, date: date) else {
+        guard let incoming = try existingIncomingDirectory(cfg: cfg, date: date),
+              let manifest = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest else {
             throw SyncError.notFound("no manifest for session \(date)")
         }
-        return try state(cfg: cfg, date: date, manifest: manifest)
+        let session = try openExistingDirectory(sessionURL(cfg: cfg, date: date))
+        return try state(cfg: cfg, date: date, manifest: manifest, incoming: incoming, session: session)
     }
 
-    private static func state(cfg: PCConfig, date: String, manifest: SyncManifest) throws -> SyncSessionState {
-        let folder = sessionURL(cfg: cfg, date: date)
-        let incoming = try incomingRoot(cfg: cfg).appendingPathComponent(date)
+    private static func state(cfg: PCConfig, date: String, manifest: SyncManifest,
+                              incoming: FinalizeDirectory, session: FinalizeDirectory?) throws -> SyncSessionState {
+        let stemKinds = try session.map { try scanStemKinds(in: $0, cfg: cfg) } ?? [:]
         var verified = Set<String>()
-        let files = manifest.files.map { file -> SyncFileState in
+        let files: [SyncFileState] = try manifest.files.map { file in
+            guard plainComponent(file.name) else {
+                throw SyncError.failure("invalid file name in manifest")
+            }
             var st = stat()
-            if lstat(folder.appendingPathComponent(file.name).path, &st) == 0 {
-                let receipt = (try? Data(contentsOf: receiptURL(file, in: incoming)))
-                    .flatMap { try? JSONDecoder().decode(Receipt.self, from: $0) }
-                let committed = st.st_mode & S_IFMT == S_IFREG && receipt?.sha256 == file.sha256
+            if let session, fstatat(session.fd, file.name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                let receipt = try readReceipt(for: file, in: incoming)
+                let receiptMatches = st.st_mode & S_IFMT == S_IFREG
+                    && receipt?.sha256 == file.sha256
                     && receipt?.stamp == SyncHash.FileStamp(st)
+                // Never report complete when another same-stem file of the same
+                // kind exists in the session folder (would shadow/collide).
+                let siblings = fileKind(of: file.name, cfg: cfg)
+                    .flatMap { stemKinds[StemKind(stem: uppercasedStem(of: file.name), kind: $0)] } ?? []
+                let unshadowed = siblings == [file.name]
+                let committed = receiptMatches && unshadowed
                 if committed { verified.insert(file.name) }
                 return SyncFileState(name: file.name, state: committed ? .complete : .present,
                                      received: committed ? file.size : 0)
             }
-            if lstat(incoming.appendingPathComponent(nameDigest(file.name) + ".part").path, &st) == 0,
+            if fstatat(incoming.fd, nameDigest(file.name) + ".part", &st, AT_SYMLINK_NOFOLLOW) == 0,
                st.st_mode & S_IFMT == S_IFREG {
                 return SyncFileState(name: file.name, state: .partial, received: Int64(st.st_size))
             }
             return SyncFileState(name: file.name, state: .missing, received: 0)
         }
-        let previews = manifest.photos
-            .filter { photo in
-                let source = verified.contains(photo.jpg.name) ? folder.appendingPathComponent(photo.jpg.name) : nil
-                return PreviewStore.isCurrent(cfg: cfg, date: date, stem: photo.stem, source: photo.jpg,
-                                              verifiedURL: source)
+        var previews: [String] = []
+        for photo in manifest.photos {
+            guard let previewSource = photo.previewSource else { continue }
+            let sourceURL = (verified.contains(previewSource.name) && session != nil)
+                ? session!.url.appendingPathComponent(previewSource.name) : nil
+            let current: Bool
+            do {
+                current = try PreviewStore.isCurrent(cfg: cfg, date: date, stem: photo.stem,
+                                                     source: previewSource, verifiedURL: sourceURL)
+            } catch {
+                throw SyncError.failure("cannot check preview cache: \(error)")
             }
-            .map(\.stem)
+            if current { previews.append(photo.stem) }
+        }
         return SyncSessionState(date: date, previews: previews, files: files)
     }
 
     // MARK: - Previews
 
     /// Stores a Mac-rendered preview for a manifest photo, stamped with the
-    /// manifest's JPG so it stays valid once the original arrives.
+    /// manifest's preview source (JPG, or RAW for a RAW-only photo) so it
+    /// stays valid once the original arrives.
     public static func storePreview(_ jpeg: Data, cfg: PCConfig, date: String, stem: String) throws {
         try requireDate(date)
-        guard let manifest = manifest(cfg: cfg, date: date),
-              let photo = manifest.photos.first(where: { $0.stem == stem.uppercased() }) else {
+        guard plainComponent(stem) else {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
         }
-        guard jpeg.count >= 4, jpeg.prefix(2) == Data([0xFF, 0xD8]) else {
-            throw SyncError.badRequest("preview must be a JPEG")
+        guard let manifest = try manifest(cfg: cfg, date: date),
+              let photo = manifest.photos.first(where: { $0.stem == stem.uppercased() }),
+              let previewSource = photo.previewSource else {
+            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
+        }
+        guard isValidPreviewJPEG(jpeg, maxPixel: PreviewStore.maxPixel) else {
+            throw SyncError.badRequest("preview must be a valid JPEG with dimensions 1…\(PreviewStore.maxPixel) px")
         }
         do {
-            let folder = try PreviewStore.directory(cfg: cfg, date: date)
-            _ = try ensureDirectory(folder.deletingLastPathComponent())
-            _ = try ensureDirectory(folder)
-            try PreviewStore.store(cfg: cfg, date: date, stem: photo.stem, jpeg: jpeg, source: photo.jpg)
-            let source = sessionURL(cfg: cfg, date: date).appendingPathComponent(photo.jpg.name)
-            let receiptURL = try receiptURL(photo.jpg, in: incomingRoot(cfg: cfg).appendingPathComponent(date))
-            if let data = try? Data(contentsOf: receiptURL),
-               let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
-               receipt.sha256 == photo.jpg.sha256, receipt.stamp == (try? SyncHash.stamp(fileAt: source.path)) {
-                PreviewStore.adoptSource(cfg: cfg, date: date, stem: photo.stem, declared: photo.jpg, source: source)
+            try PreviewStore.store(cfg: cfg, date: date, stem: photo.stem, jpeg: jpeg, source: previewSource)
+            if let incoming = try existingIncomingDirectory(cfg: cfg, date: date),
+               let session = try openExistingDirectory(sessionURL(cfg: cfg, date: date)),
+               try collidingFiles(for: previewSource.name, in: session, cfg: cfg).isEmpty,
+               let receipt = try readReceipt(for: previewSource, in: incoming) {
+                let source = session.url.appendingPathComponent(previewSource.name)
+                if receipt.sha256 == previewSource.sha256,
+                   receipt.stamp == (try? SyncHash.stamp(fileAt: source.path)) {
+                    PreviewStore.adoptSource(cfg: cfg, date: date, stem: photo.stem,
+                                             declared: previewSource, source: source)
+                }
             }
+        } catch let error as SyncError {
+            throw error
         } catch {
             throw SyncError.failure("cannot store preview: \(error)")
         }
@@ -405,25 +714,71 @@ public enum SyncStore {
 
     // MARK: - Originals
 
+    /// Acquires a stable per-file flock in staging. Lock files are never
+    /// unlinked, so concurrent retries contend on the same inode.
+    private static func acquireFileLock(in incoming: FinalizeDirectory, fileName: String) throws -> Int32 {
+        let lockName = nameDigest(fileName) + ".lock"
+        for _ in 0..<2 {
+            let fd = openat(incoming.fd, lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw SyncError.failure("cannot open lock file for \(fileName)") }
+            guard directoryFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                let code = errno
+                close(fd)
+                if code == EWOULDBLOCK || code == EAGAIN {
+                    throw SyncError.conflict("\(fileName) is already being uploaded")
+                }
+                throw SyncError.failure("cannot lock \(fileName)")
+            }
+            var openStat = stat(), pathStat = stat()
+            guard fstat(fd, &openStat) == 0, openStat.st_mode & S_IFMT == S_IFREG else {
+                _ = directoryFlock(fd, LOCK_UN)
+                close(fd)
+                throw SyncError.failure("lock file for \(fileName) is not a regular file")
+            }
+            if fstatat(incoming.fd, lockName, &pathStat, AT_SYMLINK_NOFOLLOW) == 0,
+               FinalizeIdentity(openStat).sameObject(FinalizeIdentity(pathStat)) {
+                return fd
+            }
+            _ = directoryFlock(fd, LOCK_UN)
+            close(fd)
+        }
+        throw SyncError.conflict("lock file for \(fileName) changed; retry")
+    }
+
     /// Starts (or resumes) receiving `name` at `offset`, which must equal the
     /// bytes already staged. Feed the body to `write`, then call `finish`.
     public static func beginUpload(cfg: PCConfig, date: String, name: String, offset: Int64) throws -> SyncUpload {
         try requireDate(date)
-        guard let manifest = manifest(cfg: cfg, date: date),
-              let file = manifest.files.first(where: { $0.name == name }) else {
+        guard plainComponent(name) else {
             throw SyncError.notFound("unknown file \(name) in the manifest for \(date)")
         }
-        let session: FinalizeDirectory
-        do { session = try FinalizeDirectory(sessionURL(cfg: cfg, date: date)) } catch {
+        guard let manifest = try manifest(cfg: cfg, date: date),
+              let photo = manifest.photos.first(where: { $0.jpg?.name == name || $0.raw?.name == name }),
+              let file = (photo.jpg?.name == name ? photo.jpg : photo.raw) else {
+            throw SyncError.notFound("unknown file \(name) in the manifest for \(date)")
+        }
+        guard plainComponent(file.name) else {
+            throw SyncError.failure("invalid file name in manifest")
+        }
+        guard let session = try openExistingDirectory(sessionURL(cfg: cfg, date: date)) else {
             throw SyncError.notFound("unknown session \(date)")
         }
         let incoming = try incomingDirectory(cfg: cfg, date: date)
-        var st = stat()
-        let existing = fstatat(session.fd, file.name, &st, AT_SYMLINK_NOFOLLOW) == 0
         guard offset <= file.size else { throw SyncError.conflict("offset exceeds declared size") }
-        let upload = SyncUpload(cfg: cfg, date: date, file: file, session: session, incoming: incoming,
-                                existing: existing, offset: offset)
-        if !existing { try upload.open(offset: offset) }
+
+        // Take the stable per-file lock before checking the destination or
+        // opening the partial, and hold it through write/verify/rename/unlink.
+        let lockFD = try acquireFileLock(in: incoming, fileName: file.name)
+        let isPreviewSource = photo.previewSource?.name == file.name
+        let upload = SyncUpload(cfg: cfg, date: date, stem: photo.stem, file: file,
+                                isPreviewSource: isPreviewSource, session: session,
+                                incoming: incoming, lockFD: lockFD)
+        do {
+            try upload.prepare(offset: offset)
+        } catch {
+            upload.closeAll()
+            throw error
+        }
         return upload
     }
 }
@@ -432,40 +787,76 @@ public enum SyncStore {
 public final class SyncUpload {
     let cfg: PCConfig
     let date: String
+    let stem: String
     let file: SyncFile
+    let isPreviewSource: Bool
     let session: FinalizeDirectory
     /// The name is already in the session folder: bytes are counted and
     /// dropped, and `finish` compares the existing file's hash.
-    let existing: Bool
+    private(set) var existing: Bool = false
     private let incoming: FinalizeDirectory
+    private var lockFD: Int32
     private var fd: Int32 = -1
     private var received: Int64 = 0
     private var partName: String { SyncStore.nameDigest(file.name) + ".part" }
 
-    init(cfg: PCConfig, date: String, file: SyncFile, session: FinalizeDirectory,
-         incoming: FinalizeDirectory, existing: Bool, offset: Int64) {
-        self.cfg = cfg; self.date = date; self.file = file; self.session = session
-        self.incoming = incoming; self.existing = existing
-        self.received = existing ? offset : 0
+    init(cfg: PCConfig, date: String, stem: String, file: SyncFile, isPreviewSource: Bool,
+         session: FinalizeDirectory, incoming: FinalizeDirectory, lockFD: Int32) {
+        self.cfg = cfg; self.date = date; self.stem = stem; self.file = file
+        self.isPreviewSource = isPreviewSource
+        self.session = session; self.incoming = incoming; self.lockFD = lockFD
     }
 
-    deinit { if fd >= 0 { close(fd) } }
+    deinit { closeAll() }
 
-    func open(offset: Int64) throws {
+    func closeAll() {
+        if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
+        if lockFD >= 0 {
+            _ = directoryFlock(lockFD, LOCK_UN)
+            close(lockFD)
+            lockFD = -1
+        }
+    }
+
+    func prepare(offset: Int64) throws {
+        try checkNoCollision(in: session)
+        var st = stat()
+        existing = fstatat(session.fd, file.name, &st, AT_SYMLINK_NOFOLLOW) == 0
+        if existing {
+            received = offset
+            return
+        }
         fd = openat(incoming.fd, partName, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw SyncError.failure("cannot open staging file for \(file.name)") }
-        guard directoryFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            throw SyncError.conflict("\(file.name) is already being uploaded")
-        }
-        var st = stat()
         guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
             throw SyncError.failure("staging file for \(file.name) is not a regular file")
         }
+        try verifyPartMatchesOpenFD()
         received = Int64(st.st_size)
         guard offset == received else {
             throw SyncError.conflict("offset \(offset) does not match the \(received) bytes held for \(file.name)")
         }
         guard lseek(fd, off_t(received), SEEK_SET) >= 0 else { throw SyncError.failure("cannot seek staging file") }
+    }
+
+    private func verifyPartMatchesOpenFD() throws {
+        var openStat = stat(), pathStat = stat()
+        guard fd >= 0,
+              fstat(fd, &openStat) == 0,
+              fstatat(incoming.fd, partName, &pathStat, AT_SYMLINK_NOFOLLOW) == 0,
+              FinalizeIdentity(openStat).sameObject(FinalizeIdentity(pathStat)) else {
+            throw SyncError.conflict("staging file for \(file.name) changed; retry")
+        }
+    }
+
+    private func checkNoCollision(in dir: FinalizeDirectory) throws {
+        let collisions = try SyncStore.collidingFiles(for: file.name, in: dir, cfg: cfg)
+        if let first = collisions.first {
+            throw SyncError.conflict("another file (\(first)) already exists for stem \(stem) in session \(date)")
+        }
     }
 
     /// Appends one body chunk. More bytes than the manifest declares are
@@ -490,13 +881,26 @@ public final class SyncUpload {
     /// complete one is verified, given its mtime, and renamed into the
     /// session folder. A hash mismatch discards the staged bytes.
     public func finish() throws -> SyncFileState {
-        if existing { return try compareExisting() }
+        defer { closeAll() }
+        if existing {
+            let locked = try lockSession()
+            defer { locked.releaseLock() }
+            guard locked.identity.sameObject(session.identity) else {
+                throw SyncError.conflict("session \(date) changed; retry")
+            }
+            do { try locked.verifyVisible() } catch {
+                throw SyncError.conflict("session \(date) changed; retry")
+            }
+            try checkNoCollision(in: locked)
+            return try compareExisting(in: locked)
+        }
         guard fsync(fd) == 0 else { throw SyncError.failure("cannot flush staging file") }
         guard received == file.size else {
             return SyncFileState(name: file.name, state: .partial, received: received)
         }
         let hash = try SyncHash.hex(fd: fd)
         guard hash == file.sha256 else {
+            try verifyPartMatchesOpenFD()
             try incoming.unlink(partName)
             throw SyncError.hashMismatch("\(file.name): SHA-256 mismatch; the staged bytes were discarded")
         }
@@ -511,18 +915,27 @@ public final class SyncUpload {
         // phone does not reject a finished upload with 409.
         let locked = try lockSession()
         defer { locked.releaseLock() }
-        guard locked.identity.sameObject(session.identity) else { throw SyncError.conflict("session \(date) changed; retry") }
+        guard locked.identity.sameObject(session.identity) else {
+            throw SyncError.conflict("session \(date) changed; retry")
+        }
         do { try locked.verifyVisible() } catch {
             throw SyncError.conflict("session \(date) changed; retry")
         }
+        try checkNoCollision(in: locked)
+        try verifyPartMatchesOpenFD()
+        guard SyncStore.plainComponent(file.name) else {
+            throw SyncError.failure("invalid file name \(file.name)")
+        }
         if exclusiveRename(incoming.fd, partName, locked.fd, file.name) != 0 {
             guard errno == EEXIST else { throw SyncError.failure("cannot move \(file.name) into the session") }
-            try? incoming.unlink(partName)
-            return try compareExisting()
+            if (try? verifyPartMatchesOpenFD()) != nil {
+                try? incoming.unlink(partName)
+            }
+            return try compareExisting(in: locked)
         }
         var st = stat()
         guard fstat(fd, &st) == 0 else { throw SyncError.failure("cannot stat committed file") }
-        return try recordVerification(SyncHash.FileStamp(st))
+        return try recordVerification(SyncHash.FileStamp(st), in: locked)
     }
 
     private func lockSession() throws -> FinalizeDirectory {
@@ -540,23 +953,23 @@ public final class SyncUpload {
     }
 
     /// Same bytes already in the session = done; anything else is never overwritten.
-    private func compareExisting() throws -> SyncFileState {
-        let path = session.url.appendingPathComponent(file.name).path
+    private func compareExisting(in locked: FinalizeDirectory) throws -> SyncFileState {
+        let path = locked.url.appendingPathComponent(file.name).path
         guard let stamp = try? SyncHash.stamp(fileAt: path), stamp.size == file.size,
               let hash = try? SyncHash.hex(fileAt: path), hash == file.sha256,
               stamp == (try? SyncHash.stamp(fileAt: path)) else {
             throw SyncError.conflict("a different or unreadable \(file.name) already exists in session \(date)")
         }
-        return try recordVerification(stamp)
+        return try recordVerification(stamp, in: locked)
     }
 
-    private func recordVerification(_ stamp: SyncHash.FileStamp) throws -> SyncFileState {
+    private func recordVerification(_ stamp: SyncHash.FileStamp, in locked: FinalizeDirectory) throws -> SyncFileState {
         let receipt = SyncStore.Receipt(sha256: file.sha256, stamp: stamp)
-        try JSONEncoder().encode(receipt).write(to: SyncStore.receiptURL(file, in: incoming.url), options: .atomic)
-        let source = session.url.appendingPathComponent(file.name)
-        if cfg.jpgExtSet.contains(source.pathExtension.uppercased()) {
-            PreviewStore.adoptSource(cfg: cfg, date: date, stem: source.deletingPathExtension().lastPathComponent.uppercased(),
-                                     declared: file, source: source)
+        let data = try JSONEncoder().encode(receipt)
+        try SyncStore.writeAtomicFile(data, name: SyncStore.receiptName(file), in: incoming)
+        if isPreviewSource {
+            let source = locked.url.appendingPathComponent(file.name)
+            PreviewStore.adoptSource(cfg: cfg, date: date, stem: stem, declared: file, source: source)
         }
         return SyncFileState(name: file.name, state: .complete, received: file.size)
     }

@@ -42,7 +42,7 @@ public struct SyncFileStatus: Codable, Sendable, Equatable {
 /// Body of `GET /api/sync/sessions/{date}` and `PUT …/manifest`.
 public struct SyncStatusResponse: Codable, Sendable, Equatable {
     public var date: String
-    /// Stems whose stored preview matches the manifest's JPG.
+    /// Stems whose stored preview matches the manifest's preview source.
     public var previews: [String]
     public var files: [SyncFileStatus]
 
@@ -169,7 +169,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
 /// Body of `GET /api/sessions/{date}` and `POST /api/sessions/{date}/changes`.
 public struct SessionDetail: Codable, Sendable, Equatable {
     public var date: String
-    /// Opaque revision that changes whenever the sidecar changes.
+    /// Opaque revision that changes whenever the sidecar, manifest, or preview availability changes.
     public var rev: String
     public var lastIndex: Int
     /// Ascending stem, the order the Mac app shows.

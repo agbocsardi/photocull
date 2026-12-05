@@ -43,6 +43,8 @@ public enum PreviewError: Error, Equatable, CustomStringConvertible {
     case decodeFailed(String)
     /// No cached preview exists and this platform cannot generate one.
     case generationUnavailable(String)
+    /// The preview cache directory or file is a symlink or otherwise unsafe.
+    case unsafePath(String)
 
     public var description: String {
         switch self {
@@ -51,6 +53,7 @@ public enum PreviewError: Error, Equatable, CustomStringConvertible {
         case .decodeFailed(let path): return "Preview: cannot decode \(path)"
         case .generationUnavailable(let stem):
             return "Preview: \(stem) has no cached preview and this host cannot generate one"
+        case .unsafePath(let detail): return "Preview: unsafe cache path — \(detail)"
         }
     }
 }
@@ -69,7 +72,7 @@ public enum PreviewStore {
 
     /// URL and ETag of the preview for `pair.jpg` in session `date`, generating
     /// (or regenerating) it when missing or stale. Errors are thrown for bad
-    /// `date`/`stem` and unreadable sources; the cache folder is created here.
+    /// `date`/`stem`, symlinked cache paths, and unreadable sources.
     ///
     /// `declared` is the uploading Mac's description of a JPG that has not
     /// reached this host yet (docs/REMOTE-CULL.md §7): while `pair.jpg` is
@@ -77,12 +80,20 @@ public enum PreviewStore {
     /// uploaded ahead of its original is served. Nothing is generated then.
     public static func preview(cfg: PCConfig, date: String, pair: FilePair,
                                declared: SyncFile? = nil) throws -> Preview {
+        try preview(cfg: cfg, date: date, stem: pair.stem, source: pair.jpg,
+                    declared: declared, allowGenerate: true)
+    }
+
+    /// URL and ETag of the preview for `stem` derived from `source` (JPG or RAW).
+    /// When `allowGenerate` is false (or on a host without ImageIO), only an
+    /// already cached preview whose stamp matches is returned.
+    public static func preview(cfg: PCConfig, date: String, stem: String, source: URL,
+                               declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> Preview {
         try validate(date, name: "date")
-        try validate(pair.stem, name: "stem")
+        try validate(stem, name: "stem")
         let folder = try directory(cfg: cfg, date: date)
-        let previewURL = folder.appendingPathComponent(pair.stem + ".jpg")
-        let stampURL = folder.appendingPathComponent(pair.stem + ".jpg.src")
-        let (stamp, sourcePresent) = try effectiveStamp(pair, declared: declared)
+        let previewURL = folder.appendingPathComponent(stem + ".jpg")
+        let (stamp, sourcePresent) = try effectiveStamp(source: source, declared: declared)
 
         // Serialize per preview path: concurrent callers for the same stem wait
         // instead of writing the same file twice, then see the fresh result
@@ -91,23 +102,21 @@ public enum PreviewStore {
         lock.lock()
         defer { lock.unlock() }
 
-        let fm = FileManager.default
-        if fm.fileExists(atPath: previewURL.path),
-           let recorded = try? String(contentsOf: stampURL, encoding: .utf8),
-           recorded == stamp.text {
-            return Preview(url: previewURL, etag: stamp.etag)
+        if let dir = try existingCacheDirectory(cfg: cfg, date: date),
+           let cached = try cachedPreview(in: dir, stem: stem, expectedStamp: stamp.text) {
+            return Preview(url: cached, etag: stamp.etag)
         }
 
         #if canImport(ImageIO)
-        guard sourcePresent else { throw PreviewError.generationUnavailable(pair.stem) }
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        try generate(source: pair.jpg, to: previewURL, stamp: stamp, stampURL: stampURL)
-        return Preview(url: previewURL, etag: stamp.etag)
+        guard allowGenerate, sourcePresent else { throw PreviewError.generationUnavailable(stem) }
+        let dir = try ensureCacheDirectory(cfg: cfg, date: date)
+        try generate(source: source, stem: stem, in: dir, stamp: stamp)
+        return Preview(url: dir.url.appendingPathComponent(stem + ".jpg"), etag: stamp.etag)
         #else
         // Previews are rendered on the Mac and cached here; without ImageIO only
         // an already cached preview (returned above) can be served.
-        _ = sourcePresent
-        throw PreviewError.generationUnavailable(pair.stem)
+        _ = (sourcePresent, allowGenerate)
+        throw PreviewError.generationUnavailable(stem)
         #endif
     }
 
@@ -115,35 +124,64 @@ public enum PreviewStore {
     /// Used to build the `?v=<etag>` preview URL in a session listing; matches
     /// what `preview(cfg:date:pair:declared:)` returns for the same source.
     public static func etag(for pair: FilePair, declared: SyncFile? = nil) throws -> String {
-        try effectiveStamp(pair, declared: declared).stamp.etag
+        try etag(forSource: pair.jpg, declared: declared)
     }
 
-    /// The local JPG's stamp, or the declared one while the JPG is absent.
-    private static func effectiveStamp(_ pair: FilePair,
+    /// ETag the preview for `source` (JPG or RAW) carries right now.
+    public static func etag(forSource source: URL, declared: SyncFile? = nil) throws -> String {
+        try effectiveStamp(source: source, declared: declared).stamp.etag
+    }
+
+    /// Whether a preview can be served right now for `stem` (either cached and
+    /// current, or generatable locally on a host with ImageIO). Throws
+    /// `PreviewError.unsafePath` if the preview cache path is a symlink.
+    public static func isAvailable(cfg: PCConfig, date: String, stem: String, source: URL,
+                                   declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> Bool {
+        try validate(date, name: "date")
+        try validate(stem, name: "stem")
+        let dir = try existingCacheDirectory(cfg: cfg, date: date)
+        let (stamp, sourcePresent) = try effectiveStamp(source: source, declared: declared)
+        if let dir, try cachedPreview(in: dir, stem: stem, expectedStamp: stamp.text) != nil {
+            return true
+        }
+        #if canImport(ImageIO)
+        return allowGenerate && sourcePresent
+        #else
+        _ = (sourcePresent, allowGenerate)
+        return false
+        #endif
+    }
+
+    /// The local source's stamp, or the declared one while the source is absent.
+    private static func effectiveStamp(source: URL,
                                        declared: SyncFile?) throws -> (stamp: SourceStamp, sourcePresent: Bool) {
         if let declared {
             var st = stat()
-            if lstat(pair.jpg.path, &st) != 0, errno == ENOENT {
+            if lstat(source.path, &st) != 0, errno == ENOENT {
                 return (SourceStamp(declared), false)
             }
         }
-        return (try sourceStamp(pair.jpg), true)
+        return (try sourceStamp(source), true)
     }
 
     // MARK: - Uploaded previews (docs/REMOTE-CULL.md §7)
 
     /// Whether the cached preview for `stem` was made from the source `file`
-    /// describes (same size, mtime and format version).
+    /// describes (same size, mtime and format version). Throws
+    /// `PreviewError.unsafePath` if the preview cache path is a symlink.
     public static func isCurrent(cfg: PCConfig, date: String, stem: String, source file: SyncFile,
-                                 verifiedURL: URL?) -> Bool {
-        guard (try? validate(date, name: "date")) != nil, (try? validate(stem, name: "stem")) != nil,
-              let folder = try? directory(cfg: cfg, date: date) else { return false }
-        let previewURL = folder.appendingPathComponent(stem + ".jpg")
-        let stampURL = folder.appendingPathComponent(stem + ".jpg.src")
-        guard FileManager.default.fileExists(atPath: previewURL.path),
-              let stamp = try? String(contentsOf: stampURL, encoding: .utf8) else { return false }
-        if let verifiedURL { return stamp == (try? sourceStamp(verifiedURL))?.text }
-        return stamp == SourceStamp(file).text
+                                 verifiedURL: URL?) throws -> Bool {
+        try validate(date, name: "date")
+        try validate(stem, name: "stem")
+        guard let dir = try existingCacheDirectory(cfg: cfg, date: date) else { return false }
+        let expected: String
+        if let verifiedURL {
+            guard let stamp = try? sourceStamp(verifiedURL) else { return false }
+            expected = stamp.text
+        } else {
+            expected = SourceStamp(file).text
+        }
+        return try cachedPreview(in: dir, stem: stem, expectedStamp: expected) != nil
     }
 
     /// Store a preview rendered elsewhere (the uploading Mac) for the source
@@ -152,34 +190,38 @@ public enum PreviewStore {
         try validate(date, name: "date")
         try validate(stem, name: "stem")
         let folder = try directory(cfg: cfg, date: date)
-        let previewURL = folder.appendingPathComponent(stem + ".jpg")
-        let stampURL = folder.appendingPathComponent(stem + ".jpg.src")
-        let lock = lock(forPath: previewURL.path)
+        let previewName = stem + ".jpg"
+        let stampName = stem + ".jpg.src"
+        let lock = lock(forPath: folder.appendingPathComponent(previewName).path)
         lock.lock()
         defer { lock.unlock() }
-        let fm = FileManager.default
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let dir = try ensureCacheDirectory(cfg: cfg, date: date)
+        try requireNotSymlink(in: dir, name: previewName)
+        try requireNotSymlink(in: dir, name: stampName)
         // Drop the old stamp first: a crash between the two writes then leaves
         // a preview without a stamp (regenerated or re-uploaded), never a new
         // stamp on old bytes.
-        try? fm.removeItem(at: stampURL)
-        try jpeg.write(to: previewURL, options: .atomic)
-        try Data(SourceStamp(file).text.utf8).write(to: stampURL, options: .atomic)
+        _ = unlinkat(dir.fd, stampName, 0)
+        try writeAtomic(jpeg, name: previewName, in: dir)
+        try writeAtomic(Data(SourceStamp(file).text.utf8), name: stampName, in: dir)
     }
 
     /// After an original arrives, point a preview recorded against its
     /// declared stamp at the file actually on disk, in case this filesystem
     /// stored the modification time at a coarser resolution.
     static func adoptSource(cfg: PCConfig, date: String, stem: String, declared file: SyncFile, source: URL) {
-        guard let folder = try? directory(cfg: cfg, date: date),
+        guard (try? validate(date, name: "date")) != nil,
+              (try? validate(stem, name: "stem")) != nil,
+              let dir = try? existingCacheDirectory(cfg: cfg, date: date),
               let actual = try? sourceStamp(source) else { return }
-        let stampURL = folder.appendingPathComponent(stem + ".jpg.src")
-        let lock = lock(forPath: folder.appendingPathComponent(stem + ".jpg").path)
+        let previewName = stem + ".jpg"
+        let stampName = stem + ".jpg.src"
+        let lock = lock(forPath: dir.url.appendingPathComponent(previewName).path)
         lock.lock()
         defer { lock.unlock() }
-        guard (try? String(contentsOf: stampURL, encoding: .utf8)) == SourceStamp(file).text,
+        guard (try? cachedPreview(in: dir, stem: stem, expectedStamp: SourceStamp(file).text)) != nil,
               actual.text != SourceStamp(file).text else { return }
-        try? Data(actual.text.utf8).write(to: stampURL, options: .atomic)
+        try? writeAtomic(Data(actual.text.utf8), name: stampName, in: dir)
     }
 
     /// Generate every missing/stale preview for `date` in the background: low
@@ -220,17 +262,18 @@ public enum PreviewStore {
     /// Cancel any `warm` task for `date` first, or it can recreate previews.
     public static func remove(cfg: PCConfig, date: String) throws {
         try validate(date, name: "date")
-        let folder = try directory(cfg: cfg, date: date)
-        guard FileManager.default.fileExists(atPath: folder.path) else { return }
-        try FileManager.default.removeItem(at: folder)
+        guard let dir = try existingCacheDirectory(cfg: cfg, date: date) else { return }
+        try dir.verifyVisible()
+        try FileManager.default.removeItem(at: dir.url)
     }
 
     // MARK: - Paths and validation
 
     /// `<parent of inbox>/.photocull-previews/<date>` — never inside the inbox.
     static func directory(cfg: PCConfig, date: String) throws -> URL {
+        try validate(date, name: "date")
         let inbox = PCConfig.expandHome(cfg.paths.inbox)
-        guard inbox.hasPrefix("/") else {
+        guard inbox.utf8.first == UInt8(ascii: "/") else {
             throw PreviewError.invalidComponent("inbox path is not absolute: \(cfg.paths.inbox)")
         }
         return URL(fileURLWithPath: inbox)
@@ -241,11 +284,133 @@ public enum PreviewStore {
 
     /// Reject anything that is not a single ordinary path component, so a
     /// hostile `date` or `stem` can never climb out of the cache folder.
+    /// Operates on UTF-8 bytes so a slash or dot followed by a combining mark
+    /// cannot hide inside one grapheme cluster.
     static func validate(_ value: String, name: String) throws {
-        guard !value.isEmpty, value != ".", value != "..", !value.hasPrefix("."),
-              !value.contains("/"), !value.contains("\\"), !value.utf8.contains(0) else {
+        let bytes = value.utf8
+        guard !bytes.isEmpty,
+              bytes.first != UInt8(ascii: "."),
+              !bytes.contains(UInt8(ascii: "/")),
+              !bytes.contains(UInt8(ascii: "\\")),
+              !bytes.contains(0) else {
             throw PreviewError.invalidComponent("\(name) \"\(value)\" is not a plain path component")
         }
+    }
+
+    /// Opens an existing real, non-symlink directory, or returns nil on ENOENT.
+    private static func openExistingDirectory(_ url: URL) throws -> FinalizeDirectory? {
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            if errno == ENOENT { return nil }
+            throw PreviewError.unsafePath("cannot stat \(url.lastPathComponent)")
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR else {
+            throw PreviewError.unsafePath("\(url.lastPathComponent) is not a real directory")
+        }
+        do { return try FinalizeDirectory(url) } catch {
+            throw PreviewError.unsafePath("\(url.lastPathComponent) is not a real directory")
+        }
+    }
+
+    /// Creates (if needed) and pins a real, non-symlink directory.
+    private static func ensureDirectory(_ url: URL) throws -> FinalizeDirectory {
+        if mkdir(url.path, 0o755) != 0, errno != EEXIST {
+            throw PreviewError.unsafePath("cannot create \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        do { return try FinalizeDirectory(url) } catch {
+            throw PreviewError.unsafePath("\(url.lastPathComponent) is not a real directory")
+        }
+    }
+
+    /// Pins `.photocull-previews/<date>` if it exists, refusing any symlink
+    /// at either level.
+    private static func existingCacheDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
+        let folder = try directory(cfg: cfg, date: date)
+        guard let root = try openExistingDirectory(folder.deletingLastPathComponent()) else { return nil }
+        return try openExistingDirectory(root.url.appendingPathComponent(date))
+    }
+
+    /// Creates (if needed) and pins `.photocull-previews/<date>`, refusing any
+    /// symlink at either level.
+    private static func ensureCacheDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
+        let folder = try directory(cfg: cfg, date: date)
+        let root = try ensureDirectory(folder.deletingLastPathComponent())
+        return try ensureDirectory(root.url.appendingPathComponent(date))
+    }
+
+    private static func requireNotSymlink(in dir: FinalizeDirectory, name: String) throws {
+        var st = stat()
+        if fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard st.st_mode & S_IFMT == S_IFREG else {
+                throw PreviewError.unsafePath("\(name) is not a regular file")
+            }
+        } else if errno != ENOENT {
+            throw PreviewError.unsafePath("cannot stat \(name)")
+        }
+    }
+
+    /// Returns the cached preview URL when both `<stem>.jpg` and `<stem>.jpg.src`
+    /// are real regular files inside `dir` and the recorded stamp matches.
+    private static func cachedPreview(in dir: FinalizeDirectory, stem: String,
+                                      expectedStamp: String) throws -> URL? {
+        let previewName = stem + ".jpg"
+        let stampName = stem + ".jpg.src"
+        var st = stat()
+        if fstatat(dir.fd, previewName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw PreviewError.unsafePath("cannot stat \(previewName)")
+        }
+        guard st.st_mode & S_IFMT == S_IFREG else {
+            throw PreviewError.unsafePath("\(previewName) is not a regular file")
+        }
+        let fd = openat(dir.fd, stampName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw PreviewError.unsafePath("\(stampName) is not readable as a regular file")
+        }
+        defer { close(fd) }
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            throw PreviewError.unsafePath("\(stampName) is not a regular file")
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 256)
+        while data.count <= 256 {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 { if errno == EINTR { continue }; return nil }
+            if n == 0 { break }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        guard let recorded = String(data: data, encoding: .utf8), recorded == expectedStamp else { return nil }
+        return dir.url.appendingPathComponent(previewName)
+    }
+
+    /// Writes `data` to a dot-prefixed temp file inside `dir` and renames it
+    /// into `name` relative to `dir.fd`.
+    private static func writeAtomic(_ data: Data, name: String, in dir: FinalizeDirectory) throws {
+        try requireNotSymlink(in: dir, name: name)
+        let tempName = ".\(name).\(UUID().uuidString).tmp"
+        let fd = openat(dir.fd, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            throw PreviewError.unsafePath("cannot create temp file for \(name)")
+        }
+        var written = false
+        defer {
+            close(fd)
+            if !written { _ = unlinkat(dir.fd, tempName, 0) }
+        }
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let n = write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                if n < 0 { if errno == EINTR { continue }; throw finalizePOSIX("write \(name)") }
+                guard n > 0 else { throw PreviewError.unsafePath("short write for \(name)") }
+                offset += n
+            }
+        }
+        guard renameat(dir.fd, tempName, dir.fd, name) == 0 else {
+            throw finalizePOSIX("rename \(name)")
+        }
+        written = true
     }
 
     // MARK: - Source stamp / ETag
@@ -299,26 +464,31 @@ public enum PreviewStore {
     #if canImport(ImageIO)
 
     /// Decode a 2048px orientation-corrected thumbnail, write it as sRGB JPEG to
-    /// a temp file, rename it into place, then record the source stamp.
-    static func generate(source: URL, to dst: URL, stamp: SourceStamp, stampURL: URL) throws {
+    /// a temp file inside the pinned cache directory, rename it into place, then
+    /// record the source stamp.
+    static func generate(source: URL, stem: String, in dir: FinalizeDirectory, stamp: SourceStamp) throws {
         guard let image = ImagePipeline.load(url: source, maxPixel: maxPixel) else {
             throw PreviewError.decodeFailed(source.path)
         }
-        let temp = dst.deletingLastPathComponent()
-            .appendingPathComponent(".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
+        let previewName = stem + ".jpg"
+        let stampName = stem + ".jpg.src"
+        try requireNotSymlink(in: dir, name: previewName)
+        try requireNotSymlink(in: dir, name: stampName)
+        let tempName = ".\(previewName).\(UUID().uuidString).tmp"
+        let temp = dir.url.appendingPathComponent(tempName)
         do {
+            try dir.verifyVisible()
             try ImagePipeline.writeJPEG(sRGB(image), to: temp, quality: quality)
-            if FileManager.default.fileExists(atPath: dst.path) {
-                _ = try FileManager.default.replaceItemAt(dst, withItemAt: temp)
-            } else {
-                try FileManager.default.moveItem(at: temp, to: dst)
+            try dir.verifyVisible()
+            guard renameat(dir.fd, tempName, dir.fd, previewName) == 0 else {
+                throw finalizePOSIX("rename \(previewName)")
             }
         } catch {
-            try? FileManager.default.removeItem(at: temp)
+            _ = unlinkat(dir.fd, tempName, 0)
             throw error
         }
         // Written after the JPEG: a crash here only costs one regeneration.
-        try Data(stamp.text.utf8).write(to: stampURL, options: .atomic)
+        try writeAtomic(Data(stamp.text.utf8), name: stampName, in: dir)
     }
 
     /// Re-render into sRGB when the source carries another profile (P3 camera

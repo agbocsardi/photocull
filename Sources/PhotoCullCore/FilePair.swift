@@ -41,7 +41,7 @@ public enum FilePairs {
 
         for name in names {
             guard let url = byName[name] else { continue }
-            if name.hasPrefix(".") { continue }
+            if name.utf8.first == UInt8(ascii: ".") { continue }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             if isDir { continue }
             let ext = url.pathExtension.uppercased()

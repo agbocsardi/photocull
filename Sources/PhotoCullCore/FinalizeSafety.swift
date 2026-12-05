@@ -115,7 +115,13 @@ final class FinalizeDirectory {
         }
     }
     static func basename(_ name: String) throws {
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"), !name.utf8.contains(0) else {
+        let bytes = name.utf8
+        guard !bytes.isEmpty,
+              !bytes.elementsEqual([UInt8(ascii: ".")]),
+              !bytes.elementsEqual([UInt8(ascii: "."), UInt8(ascii: ".")]),
+              !bytes.contains(UInt8(ascii: "/")),
+              !bytes.contains(UInt8(ascii: "\\")),
+              !bytes.contains(0) else {
             throw FinalizeSafetyError("Invalid filename component")
         }
     }

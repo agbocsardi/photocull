@@ -118,11 +118,13 @@ In PhotoCull on the Mac, open **Settings → Server sync** and enter:
   path or `#token=…` fragment)
 - **Server token**: the bearer token stored in `$PHOTOCULL_TOKEN`
 
-The Mac uploads previews first, then JPGs, then non-rejected RAWs
-([REMOTE-CULL.md §7](REMOTE-CULL.md#7-mac--server-upload)). Sessions appear in
-the phone PWA as soon as previews arrive, and culling (keep/reject/rotation)
-writes the session sidecar. Photos placed in `inbox/<YYYY-MM-DD>/` by hand
-still work, though Linux cannot decode previews on its own.
+The Mac uploads previews first, then JPGs, then non-rejected RAWs (including
+RAW-only photos) ([REMOTE-CULL.md §7](REMOTE-CULL.md#7-mac--server-upload)).
+Sessions appear in the phone PWA as soon as previews arrive, and culling
+(keep/reject/rotation) writes the session sidecar. Photos placed in
+`inbox/<YYYY-MM-DD>/` by hand still work, though Linux cannot decode previews
+on its own. Abandoned `.part` files under `.photocull-incoming/` are safe to
+delete when no upload is running.
 
 ## 8. Stop, update, and what does not work yet
 

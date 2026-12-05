@@ -490,7 +490,7 @@ private struct StaticFilesMiddleware: RouterMiddleware {
     /// FileMiddleware follows symlinked directories mid-path and truncates at
     /// a decoded NUL; keep every request inside the resolved root.
     private func contained(_ path: String) -> Bool {
-        guard let decoded = path.removingPercentEncoding, !decoded.contains("\0") else { return false }
+        guard let decoded = path.removingPercentEncoding, !decoded.utf8.contains(0) else { return false }
         let resolved = URL(fileURLWithPath: self.root + "/" + decoded)
             .standardized.resolvingSymlinksInPath().path
         return resolved == self.root || resolved.hasPrefix(self.root + "/")
