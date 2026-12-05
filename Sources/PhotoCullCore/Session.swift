@@ -357,6 +357,30 @@ public final class Session {
         return true
     }
 
+    /// Record the stamp a host reports for a change whose value this sidecar
+    /// already holds, without touching the value; returns true when a stamp
+    /// moved. Used after a push: the host clamps `at` to its own clock (§3), so
+    /// a client whose clock runs ahead would otherwise keep a higher stamp than
+    /// the host and send the same field on every pass. Only the two fields an
+    /// API client may write take part in that comparison.
+    @discardableResult
+    public func alignStamp(_ change: SessionChange) -> Bool {
+        guard change.at > 0, change.at != stamp(change.stem, change.field),
+              holdsValue(of: change) else { return false }
+        recordStamp(change.stem.uppercased(), change.field, change.at)
+        return true
+    }
+
+    /// True when this session already stores exactly `change`'s value.
+    private func holdsValue(of change: SessionChange) -> Bool {
+        switch (change.field, change.value) {
+        case (.decision, .decision(let decision)): return get(change.stem) == decision
+        case (.rotation, .rotation(let turns)):
+            return quarterTurns(for: change.stem) == ((turns % 4) + 4) % 4
+        default: return false
+        }
+    }
+
     /// Copy every field of `other` into this instance, keeping the object
     /// identity that undo edits and views capture.
     public func adopt(_ other: Session) {

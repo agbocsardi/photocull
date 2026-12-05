@@ -54,6 +54,25 @@ public enum SessionStore {
         }
     }
 
+    /// Adopt a host's stamps for changes whose value the sidecar already holds
+    /// (see `Session.alignStamp`). Writes only when a stamp actually moved, so
+    /// a pass with nothing to reconcile leaves the file — and the host's `rev`,
+    /// which hashes these bytes — untouched. Returns whether it wrote.
+    @discardableResult
+    public static func alignStamps(_ changes: [SessionChange], folder: URL) throws -> Bool {
+        let directory = try lock(folder, retryFor: lockRetryWindow)
+        defer { directory.releaseLock() }
+        let disk = try FinalizeSidecar.capture(directory).session()
+        let moved = changes.reduce(into: false) { changed, change in
+            if disk.alignStamp(change) { changed = true }
+        }
+        guard moved else { return false }
+        // The lock pins the original inode; refuse if the path now names another folder.
+        try directory.verifyVisible()
+        try disk.encodedData().write(to: directory.url.appendingPathComponent(Session.fileName), options: .atomic)
+        return true
+    }
+
     /// Read → merge → atomic write while holding the session folder lock.
     /// The sidecar is read through the pinned directory descriptor (never a
     /// swapped symlink), and a strictly unreadable one throws instead of
