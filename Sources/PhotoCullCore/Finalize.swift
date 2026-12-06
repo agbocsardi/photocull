@@ -266,8 +266,7 @@ public enum Finalize {
                 recoveryPlans.append(try recoveryPlan(src, claim: claims.url.appendingPathComponent(src.lastPathComponent),
                                                        destination: dst, dump: src == plan.jpg ? dumpDestination : nil,
                                                        action: action, identity: identities[src.lastPathComponent]!,
-                                                       edited: src == plan.jpg
-                                                           && (plan.editJob != nil || plan.hostRender != nil)))
+                                                       edited: src == plan.jpg && plan.archivesEdit(if: outcomes)))
             }
         }
         for (raw, dst) in orphanPlans {
@@ -281,10 +280,12 @@ public enum Finalize {
         catch { throw FinalizeSafetyError("Recovery preparation failed: \(error.localizedDescription); inspect \(input.currentPath)/\(FinalizeRecovery.name) and \(claims.currentPath). No source has been claimed.") }
         var archived = 0, trashed = 0, dumped = 0, cropped = 0, archivedEdits = 0, editFallbacks = 0
         var archivedNames: [String: String] = [:]
+        var recordRemoved = false
         do {
             // Phase 3 is serial. A failing pair can retain a completed dump/JPG prefix.
             for (index, plan) in plans.enumerated() {
-                // An unstarted job receives the original observed encode error, not a placeholder.
+                // A dump that never ran reports the failure that stopped it, not
+                // a placeholder; an edit that never ran is a fallback below.
                 if let i = plan.dumpJob, let error = outcomes[i].error { throw error }
                 try sidecar.verify(input)
                 try claim([plan.jpg] + (plan.raw.map { [$0] } ?? []), input: input, claims: claims,
@@ -324,9 +325,11 @@ public enum Finalize {
                 // renders say which keepers the Mac really edited (§7).
                 let jpgDst = plan.jpgDst!, jpgIdentity = identities[plan.jpg.lastPathComponent]!
                 var staged: (name: String, directory: FinalizeDirectory)?
-                var hostRenderFailed = false
                 if let i = plan.editJob {
-                    if outcomes[i].error == nil, let directory = editDirectory {
+                    // A failed or never-started render falls back to the original
+                    // JPG like an unusable host render: one photo's render must
+                    // not decide the fate of the others (review M1).
+                    if outcomes[i].error == nil, !outcomes[i].notRun, let directory = editDirectory {
                         staged = ("edit-\(i)", directory)
                     }
                 } else if let render = plan.hostRender {
@@ -341,7 +344,9 @@ public enum Finalize {
                         try copyRegularFile(render, to: editDirectory!.url.appendingPathComponent(name))
                         staged = (name, editDirectory!)
                     } catch {
-                        staged = nil; hostRenderFailed = true  // unreadable render: keep the original
+                        staged = nil  // unreadable render: keep the original
+                        hooks.log?("\(plan.jpg.lastPathComponent): keeping the original JPG: "
+                            + "\(render.lastPathComponent) cannot be read (\(error.localizedDescription))")
                     }
                 }
                 if let staged {
@@ -362,7 +367,7 @@ public enum Finalize {
                     trashed += 1
                     try record!.completed(plan.jpg, at: destination, action: "edited keeper original to Trash")
                 } else {
-                    if plan.editedKeeper || hostRenderFailed { editFallbacks += 1 }
+                    if plan.editedKeeper || plan.hostRender != nil { editFallbacks += 1 }
                     try hooks.boundary?("archiveJPG", jpgDst)
                     try archiveClaimed(plan.jpg, to: archive, destination: jpgDst, claims: claims, input: input,
                                        expected: jpgIdentity, hooks: hooks)
@@ -405,10 +410,12 @@ public enum Finalize {
             // here, before the session folder and its sidecar disappear (§7/§8).
             try hooks.allMoved?()
             try hooks.boundary?("recordRemoval", input.url.appendingPathComponent(FinalizeRecovery.name))
-            try record!.removeOwned()
-            // The edit staging folder is Finalize's own: it must be gone before
-            // the claims folder can be removed.
+            // Finalize's own staging folder must be gone before the record and
+            // the claims folder: otherwise a failed cleanup leaves a claims
+            // folder pointing at a record this run already deleted (review L2).
             if let editDirectory { emptyDirectory(editDirectory, in: claims) }
+            try record!.removeOwned()
+            recordRemoved = true
             try input.removeEmptyChild(claims)
             let removed = cleanupSessionFolder(input, expected: sidecar.identity.map { .sidecar($0) } ?? .empty)
             return FinalizeResult(sessions: 1, archived: archived, trashed: trashed, dumped: dumped,
@@ -417,7 +424,13 @@ public enum Finalize {
                                   retainedFolders: removed ? [] : [input.currentPath],
                                   archivedNames: [date: archivedNames])
         } catch {
-            throw FinalizeSafetyError("Finalize stopped: \(error.localizedDescription). Completed prefix may remain. Manual inspect/repair: record \(record!.currentPath); claims \(claims.currentPath); archive \(archive.currentPath); dump \(output?.currentPath ?? "disabled"). Do not retry before inspecting these locations.")
+            // With the record gone, a leftover claims folder is Finalize's own
+            // staging leftovers, not a half-moved photo: never send the owner to
+            // a record that no longer exists.
+            let where_ = recordRemoved
+                ? "Every photo has moved and the recovery record is gone; \(claims.currentPath) holds only Finalize's own staging leftovers (safe to delete)."
+                : "Manual inspect/repair: record \(record!.currentPath); claims \(claims.currentPath); archive \(archive.currentPath); dump \(output?.currentPath ?? "disabled"). Do not retry before inspecting these locations."
+            throw FinalizeSafetyError("Finalize stopped: \(error.localizedDescription). Completed prefix may remain. \(where_)")
         }
     }
 
@@ -428,10 +441,12 @@ public enum Finalize {
                                    "action": action,
                                    "identity": try JSONSerialization.jsonObject(with: JSONEncoder().encode(identity))]
         if edited {
-            // The archive copy is the render; the claimed original follows it to
-            // the trash. Say so where a manual recovery reads the plan.
-            plan["edited"] = true
-            plan["originalAfterArchive"] = "Trash"
+            // A plan, not an outcome: this run means to archive the render and
+            // send the original to the trash. The progress journal says what
+            // actually happened (`archive edited`, then `edited keeper original
+            // to Trash`; a plain `archive` means the render was not used).
+            plan["plannedEditedJPEG"] = true
+            plan["plannedOriginalAfterArchive"] = "Trash"
         }
         return plan
     }
@@ -449,10 +464,20 @@ public enum Finalize {
     }
 
     /// Keeps the original's modification time on its rendered replacement, so
-    /// the archive's stamps and ETags still describe the capture.
+    /// the archive's stamps and ETags still describe the capture. The staged
+    /// file's own access time is handed back unchanged: reading a photo must not
+    /// restamp it, and `UTIME_OMIT` is not portable to the Linux toolchain.
     private static func setModificationTime(_ identity: FinalizeIdentity, on url: URL) throws {
-        var times = [timespec(tv_sec: time_t(truncatingIfNeeded: identity.seconds),
-                              tv_nsec: Int(truncatingIfNeeded: identity.nanos)),
+        var current = stat()
+        guard lstat(url.path, &current) == 0 else {
+            throw finalizePOSIX("inspect \(url.lastPathComponent) to set its modification time")
+        }
+        #if canImport(Darwin)
+        let access = current.st_atimespec
+        #else
+        let access = current.st_atim
+        #endif
+        var times = [access,
                      timespec(tv_sec: time_t(truncatingIfNeeded: identity.seconds),
                               tv_nsec: Int(truncatingIfNeeded: identity.nanos))]
         guard utimensat(AT_FDCWD, url.path, &times, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -754,6 +779,15 @@ public enum Finalize {
         let editJob: Int?
         /// A host's stored, verified render to archive instead of the original.
         let hostRender: URL?
+        /// Whether this run means to archive a render instead of the original:
+        /// a render job that finished, or a host render it will try to stage. A
+        /// render job that failed or never ran keeps the original, and the
+        /// recovery record then plans no trash move for it (review M2).
+        func archivesEdit(if outcomes: [ExportOutcome]) -> Bool {
+            guard editedKeeper else { return false }
+            guard let editJob else { return hostRender != nil }
+            return outcomes[editJob].error == nil && !outcomes[editJob].notRun
+        }
     }
     private struct ExportJob: Sendable {
         let src: URL, dst: URL
@@ -769,15 +803,32 @@ public enum Finalize {
             case edit
         }
     }
-    private struct ExportOutcome { let error: Error? }
+    private struct ExportOutcome {
+        /// The job's own error; nil when it succeeded or never ran.
+        let error: Error?
+        /// The job never started: a fatal failure stopped admission. A dump job
+        /// then throws the error that stopped it; an edit job falls back to the
+        /// original like any other failed render, counted in `editFallbacks`.
+        let notRun: Bool
+    }
+    /// Runs export jobs on a fixed set of native workers.
+    ///
+    /// A `.dump` failure is fatal: it stops admitting new jobs, because a dump
+    /// is the owner's copy and a half-written dump run that reports success
+    /// would be worse than stopping. An `.edit` failure is not — the archive's
+    /// JPG has a fallback (the original), so one failed render must neither
+    /// stop the other edits nor stop any dump (review M1).
     private final class ExportWork: @unchecked Sendable {
         private let lock = NSLock()
+        private let fatal: [Bool]
         private var next = 0
         private var errors: [Int: Error] = [:]
         private var completed = Set<Int>()
+        init(fatal: [Bool]) { self.fatal = fatal }
         func admit(count: Int) -> Int? {
             lock.lock(); defer { lock.unlock() }
-            guard errors.isEmpty, next < count else { return nil }
+            let stopped = errors.contains { fatal[$0.key] }
+            guard !stopped, next < count else { return nil }
             let index = next; next += 1; return index
         }
         func finish(_ index: Int, error: Error?) {
@@ -787,8 +838,14 @@ public enum Finalize {
         }
         func outcomes(count: Int) -> [ExportOutcome] {
             lock.lock(); defer { lock.unlock() }
-            let first = errors.keys.min().flatMap { errors[$0] }
-            return (0..<count).map { ExportOutcome(error: errors[$0] ?? (completed.contains($0) ? nil : first)) }
+            // The error that stopped admission, so a dump job that never ran
+            // reports the failure that caused it rather than a placeholder.
+            let stopping = errors.filter { fatal[$0.key] }.keys.min().flatMap { errors[$0] }
+            return (0..<count).map { index in
+                if let error = errors[index] { return ExportOutcome(error: error, notRun: false) }
+                if completed.contains(index) { return ExportOutcome(error: nil, notRun: false) }
+                return ExportOutcome(error: fatal[index] ? stopping : nil, notRun: true)
+            }
         }
     }
     private static func exportAllParallel(jobs: [ExportJob], input: FinalizeDirectory,
@@ -796,7 +853,7 @@ public enum Finalize {
                                           stage: FinalizeDirectory?, editStage: FinalizeDirectory?,
                                           hooks: FinalizeHooks) -> [ExportOutcome] {
         guard !jobs.isEmpty else { return [] }
-        let work = ExportWork(), queue = OperationQueue()
+        let work = ExportWork(fatal: jobs.map { $0.target == .dump }), queue = OperationQueue()
         queue.qualityOfService = .userInitiated
         let width = max(1, min(2, ProcessInfo.processInfo.activeProcessorCount))
         queue.maxConcurrentOperationCount = width
@@ -810,13 +867,17 @@ public enum Finalize {
                         try input.verifyVisible()
                         switch job.target {
                         case .dump: try output?.verifyVisible(); try stage?.verifyVisible()
-                        case .edit: try editStage?.verifyVisible()
+                        // A separate seam for the archive copy: an edit failure
+                        // is not fatal, so a check (and a host) can inject one
+                        // without also failing the dump of the same photo.
+                        case .edit: try editStage?.verifyVisible(); try hooks.boundary?("editExport", job.src)
                         }
                         try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
                         #if canImport(ImageIO)
                         try ImagePipeline.export(src: job.src, crop: job.crop, to: job.stage!,
                                                  quality: ImagePipeline.exportQuality,
-                                                 tilt: job.tilt, quarterTurns: job.turns)
+                                                 tilt: job.tilt, quarterTurns: job.turns,
+                                                 requireMetadata: job.target == .edit)
                         try hooks.boundary?("exported", job.src)
                         try input.verifyVisible(); try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
                         #else

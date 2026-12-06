@@ -139,15 +139,26 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    render at `ImagePipeline.exportQuality`, written into Finalize's own staging
    folder inside the claims directory and then exclusive-renamed into the archive
    (never replacing a destination; its JPG and RAW share the existing `_2` suffix
-   on a collision). It keeps the original's EXIF/TIFF/GPS metadata — orientation
-   1, for the rendered pixels — and its file modification time, so archive stamps
-   and ETags still describe the capture. It counts in `archived` and
-   `archivedEdits`; its original counts in `trashed`. A render that cannot be
-   produced or read keeps the original JPG, counts in `editFallbacks`, and never
-   fails the run. **A JPG-only edited keeper is archived unchanged**: nothing
-   would back up a replacement. A host without ImageIO supplies the
-   Mac-rendered copy through `FinalizeHooks.archiveEdit`
-   (`docs/REMOTE-CULL.md` §8).
+   on a collision). It keeps the original's EXIF/TIFF/ExifAux/GPS/IPTC property
+   dictionaries — every orientation tag 1, for the rendered pixels, and the EXIF
+   pixel dimensions set to the render's — and its file modification time, while
+   the access time is left alone. XMP is **not** carried: a re-encoded JPEG keeps
+   the camera's metadata, not a Lightroom sidecar's (ImageIO would need
+   `CGImageDestinationAddImageAndMetadata` for that, which replaces the property
+   dictionaries this path writes). It counts in `archived` and `archivedEdits`;
+   its original counts in `trashed`.
+   A render that cannot be produced, cannot be read (source properties included:
+   a metadata-less re-encode must never replace the original), or has no stored
+   render on a host keeps the original JPG, counts in `editFallbacks`, and never
+   fails the run — including the jobs after it: only a failed **dump** export
+   stops admitting new exports, an edit failure is one photo's fallback.
+   **A JPG-only edited keeper is archived unchanged**: nothing would back up a
+   replacement. A host without ImageIO supplies the Mac-rendered copy through
+   `FinalizeHooks.archiveEdit` (`docs/REMOTE-CULL.md` §8).
+   The recovery record's per-source plan says `plannedEditedJPEG` /
+   `plannedOriginalAfterArchive: "Trash"` when this run means to archive the
+   render; it is a plan, so a fallback shows up in the journal (a plain `archive`
+   action) rather than in the record.
 4. Orphan RAWs → archive, whatever their decision. (A host may opt in to sending a
    RAW-only stem decided `reject` to its trash seam instead; the Mac never does.)
 5. `FinalizeHooks.allMoved` runs once every move succeeded, before the cleanup below;
@@ -195,12 +206,16 @@ sorted first date for one date, else `"<first> to <last>"`.
   plus an optional metadata dictionary written beside the pixels.
 - `preservedMetadata`: the source's EXIF/TIFF/GPS/IPTC/Aux properties with every
   orientation tag set to 1 and the EXIF pixel dimensions set to the render's, ready
-  for `writeJPEG`.
+  for `writeJPEG`. Returns nil when the source's properties cannot be read; XMP and
+  8BIM are not copied (see §7).
 - `export`: nil or full-frame crop → byte copy (`FileManager.copyItem`); else decode at
   full resolution, apply quarter turns, tilt and crop, then write JPEG at the given
   quality **with `preservedMetadata`**, so an exported edit keeps the original's
   capture date, camera, lens and GPS. (The owner's archive replaces the original with
   it, `Finalize` §7, and the dump is a copy of the photo, not a new one.)
+  `requireMetadata: true` — the archive copy, §7 — turns unreadable source properties
+  into a failure instead of writing a metadata-less re-encode; the dump and Immich
+  exports leave it off.
 - `ImageCache`: LRU, capacity-bounded, `NSLock`-protected.
 
 ## Test expectations

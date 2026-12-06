@@ -168,7 +168,8 @@ cropped, tilted or rotated it and uploaded its render under
 render under the original JPG's name, and its uncropped original JPG goes to
 `trash/<date>/` with the rejects — the RAW is the untouched copy. A render that
 is missing, unreadable or older than the session's last rotation is refused: the
-original JPG is archived instead and the server logs why. A JPG-only edited
+original JPG is archived instead, and the server logs the reason and how many
+keepers kept their original. A JPG-only edited
 keeper always keeps its original. The route is a 409
 while any photo is still undecided, while the date is still syncing (§7: every
 declared file it still requires must be `complete`; the RAW of a photo rejected

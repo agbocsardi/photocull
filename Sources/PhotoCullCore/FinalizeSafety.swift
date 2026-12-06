@@ -394,16 +394,20 @@ package struct FinalizeHooks {
     /// means Finalize renders the edit itself with `ImagePipeline.export`, which
     /// needs ImageIO; a headless host has none and passes this instead.
     package var archiveEdit: ((String) -> URL?)?
+    /// Opt-in: where a decision that is not an error goes — today, a render that
+    /// could not be used so the original JPG was archived. Never a failure path.
+    package var log: ((String) -> Void)?
     package init(boundary: ((String, URL) throws -> Void)? = nil,
                  trash: ((URL) throws -> URL?)? = nil,
                  prepare: ((FinalizePreparation) throws -> Void)? = nil,
                  strictDestinations: Bool = false,
                  allMoved: (() throws -> Void)? = nil,
                  rejectOrphanRAWs: Bool = false,
-                 archiveEdit: ((String) -> URL?)? = nil) {
+                 archiveEdit: ((String) -> URL?)? = nil,
+                 log: ((String) -> Void)? = nil) {
         self.boundary = boundary; self.trash = trash
         self.prepare = prepare; self.strictDestinations = strictDestinations
         self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
-        self.archiveEdit = archiveEdit
+        self.archiveEdit = archiveEdit; self.log = log
     }
 }

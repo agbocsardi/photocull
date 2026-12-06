@@ -159,10 +159,13 @@ public enum SyncStore {
     /// pixel limit is the JPEG format's own 16-bit SOF fields.
     public static let maxEditBytes = 64 << 20
     static let maxEditPixel = 65_535
-    /// Largest stem whose render name `<STEM>-edit.jpg` still fits one 255-byte
-    /// file-name component. A longer stem still syncs its originals; only its
-    /// derived edit cannot be stored (the Mac does not render it).
-    public static let maxEditStemBytes = 255 - "-edit.jpg".utf8.count
+    /// Largest stem whose derived names still fit one 255-byte file-name
+    /// component. Sized on the longest of them — `<STEM>-edit.json`, the render's
+    /// fingerprint, is one byte longer than `<STEM>-edit.jpg` — so a stem that
+    /// fits is never a name that fails on the host (review L1). A longer stem
+    /// still syncs its originals; only its derived edit cannot be stored (the
+    /// Mac does not render it).
+    public static let maxEditStemBytes = 255 - max(editSuffix.utf8.count, fingerprintSuffix.utf8.count)
     /// Largest manifest body.
     public static let maxManifestBytes = 8 << 20
     public static let maxPhotos = 20_000
@@ -1044,15 +1047,20 @@ public enum SyncStore {
             .appendingPathComponent(editsFolderName)
     }
 
+    /// The render and its fingerprint suffixes. Both are appended to the stem,
+    /// so the stem limit has to fit the longer one (`maxEditStemBytes`).
+    static let editSuffix = "-edit.jpg"
+    static let fingerprintSuffix = "-edit.json"
+
     /// The render's file name for `stem`. Renders are named for the inbox stem,
     /// like the Mac's own cache, so a collision-suffixed archive name (§10) can
     /// never attach an edit to another photo.
-    static func editName(_ stem: String) -> String { stem.uppercased() + "-edit.jpg" }
+    static func editName(_ stem: String) -> String { stem.uppercased() + editSuffix }
 
     /// The render's fingerprint file name: what the Mac rendered `stem` with,
     /// stored beside the JPEG so a server-side Finalize can refuse a render the
     /// session has moved past (§8).
-    static func editFingerprintName(_ stem: String) -> String { stem.uppercased() + "-edit.json" }
+    static func editFingerprintName(_ stem: String) -> String { stem.uppercased() + fingerprintSuffix }
 
     /// What a stored render describes (docs/REMOTE-CULL.md §7). The Mac sends
     /// `rotation` with the render; crop and tilt never leave it, so the host can
@@ -1081,7 +1089,7 @@ public enum SyncStore {
         } catch {
             throw SyncError.failure("cannot read the edits for \(date)")
         }
-        let suffix = "-edit.jpg"
+        let suffix = editSuffix
         var found: [SyncEdit] = []
         // Exact match, like the name `storeEdit` and `withdrawEdit` use: a
         // hand-placed `-edit.JPG` is not this host's render and is not listed.
@@ -1187,6 +1195,8 @@ public enum SyncStore {
         try folder.verifyVisible()
         // The render and the fingerprint that describes it go together: a
         // leftover fingerprint must never be read as describing a later render.
+        // A name too long to exist (the fingerprint of a stem at the boundary) is
+        // absent, not a failure (review L1).
         for name in [editName(stem), editFingerprintName(stem)] {
             var st = stat()
             if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -1196,7 +1206,7 @@ public enum SyncStore {
                 do { try folder.unlink(name) } catch {
                     throw SyncError.failure("cannot withdraw \(name)")
                 }
-            } else if errno != ENOENT {
+            } else if errno != ENOENT && errno != ENAMETOOLONG {
                 throw SyncError.failure("cannot inspect \(name)")
             }
         }
@@ -1252,7 +1262,11 @@ public enum SyncStore {
                                           rotation: Int) -> EditedKeeperRender {
         guard validDate(date), plainComponent(stem) else { return .unusable(.missing) }
         let stem = stem.uppercased()
-        guard editName(stem).utf8.count <= 255 else { return .unusable(.missing) }
+        // Both derived names must fit; a stem the host could never store a render
+        // for simply has none.
+        guard max(editName(stem).utf8.count, editFingerprintName(stem).utf8.count) <= 255 else {
+            return .unusable(.missing)
+        }
         let current = ((rotation % 4) + 4) % 4
         do {
             guard let root = try openExistingDirectory(try editsRoot(cfg: cfg)),
@@ -1298,9 +1312,10 @@ public enum SyncStore {
     public static func removeEdit(cfg: PCConfig, date: String, stem: String) throws {
         try requireDate(date)
         let stem = stem.uppercased()
-        // No render can exist under a name that is not one path component, or
-        // that does not fit the host's file-name limit (L2 of the sync API).
-        guard plainComponent(stem), stem.utf8.count <= maxEditStemBytes else { return }
+        // No render can exist under a name that is not one path component. A
+        // stem at the limit can still have its render (its fingerprint is the
+        // too-long name), so the loop treats that errno as absent (review L1).
+        guard plainComponent(stem), editName(stem).utf8.count <= 255 else { return }
         let rootURL = try editsRoot(cfg: cfg)
         guard let root = try openExistingDirectory(rootURL) else { return }
         let folder: FinalizeDirectory?
@@ -1311,15 +1326,18 @@ public enum SyncStore {
         }
         guard let folder else { return }
         try folder.verifyVisible()
-        let name = editName(stem)
-        var st = stat()
-        if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard st.st_mode & S_IFMT == S_IFREG else { return }
-            do { try folder.unlink(name) } catch {
-                throw SyncError.failure("cannot remove \(name)")
+        // The render and the fingerprint that describes it go together: a
+        // leftover fingerprint must never be read as describing a later render.
+        for name in [editName(stem), editFingerprintName(stem)] {
+            var st = stat()
+            if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard st.st_mode & S_IFMT == S_IFREG else { return }
+                do { try folder.unlink(name) } catch {
+                    throw SyncError.failure("cannot remove \(name)")
+                }
+            } else if errno != ENOENT && errno != ENAMETOOLONG {
+                throw SyncError.failure("cannot inspect \(name)")
             }
-        } else if errno != ENOENT {
-            throw SyncError.failure("cannot inspect \(name)")
         }
         if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
             throw SyncError.failure("cannot remove the edits for \(date)")
@@ -1365,8 +1383,9 @@ public enum SyncStore {
 
     /// The uppercased stem of a manifest JPG, so an edit is only stored for a
     /// photo this session declares. Anything else is a 404, like previews.
-    /// A stem too long for `<STEM>-edit.jpg` is a 400: the render name would not
-    /// fit a file-name component, so only the originals can be stored (L2).
+    /// A stem too long for the render's own and its fingerprint's names is a 400:
+    /// neither would fit a file-name component, so only the originals can be
+    /// stored (L1).
     private static func editStem(_ stem: String, cfg: PCConfig, date: String) throws -> String {
         guard plainComponent(stem) else {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
@@ -1378,7 +1397,7 @@ public enum SyncStore {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
         }
         guard wanted.utf8.count <= maxEditStemBytes else {
-            throw SyncError.badRequest("the stem is too long for an edit: <STEM>-edit.jpg "
+            throw SyncError.badRequest("the stem is too long for an edit: <STEM>\(fingerprintSuffix) "
                 + "may be at most 255 UTF-8 bytes, so stems may be at most \(maxEditStemBytes) bytes")
         }
         return wanted

@@ -151,7 +151,8 @@ public enum ImagePipeline {
         }
         if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             var copy = exif
-            copy[kCGImagePropertyOrientation] = 1
+            // Orientation is a top-level/TIFF key, not an EXIF-dictionary one:
+            // setting it here would be silently ignored.
             copy[kCGImagePropertyExifPixelXDimension] = pixelWidth
             copy[kCGImagePropertyExifPixelYDimension] = pixelHeight
             out[kCGImagePropertyExifDictionary] = copy
@@ -177,8 +178,15 @@ public enum ImagePipeline {
     /// set), write JPEG to `dst`. When nothing is set, copies the file bytes
     /// unchanged. This is the single edit pipeline the preview also renders,
     /// so what you see while culling is what gets exported.
+    ///
+    /// `requireMetadata` turns an unreadable source's property dictionary into a
+    /// failure instead of writing a metadata-less re-encode. Finalize's archive
+    /// copy sets it: that JPEG stands in for the original, so losing the capture
+    /// date, camera and GPS is a render failure, not a silent downgrade (review
+    /// L3). Dump and Immich exports keep the permissive behaviour.
     public static func export(src: URL, crop: CropRect?, to dst: URL, quality: Double,
-                              tilt: Double = 0, quarterTurns: Int = 0) throws {
+                              tilt: Double = 0, quarterTurns: Int = 0,
+                              requireMetadata: Bool = false) throws {
         let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
         guard edited else {
             try FileManager.default.copyItem(at: src, to: dst)
@@ -203,6 +211,9 @@ public enum ImagePipeline {
         // lens and GPS travel with the re-encoded pixels (Finalize archives
         // this JPEG in place of the original, docs/CORE-SPEC.md §7).
         let metadata = preservedMetadata(url: src, pixelWidth: image.width, pixelHeight: image.height)
+        if requireMetadata, metadata == nil {
+            throw pipelineError("could not read the metadata of \(src.path)")
+        }
         try writeJPEG(image, to: dst, quality: quality, metadata: metadata)
     }
 

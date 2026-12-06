@@ -109,7 +109,8 @@ public enum ServerFinalize {
             rejectOrphanRAWs: true,
             // Edits are derived data: nil keeps the original JPG and never
             // fails the move phase.
-            archiveEdit: { stem in renders[stem.uppercased()] })
+            archiveEdit: { stem in renders[stem.uppercased()] },
+            log: { message in log("\(date): \(message)") })
         let result: FinalizeResult
         do {
             // No dump: exports need ImageIO. Keepers keep their own bytes,
@@ -123,6 +124,11 @@ public enum ServerFinalize {
         }
         guard let counted else {
             throw FinalizeSafetyError("Finalize of \(date) planned nothing to count")
+        }
+        // A render that could not be used leaves the original JPG archived: say
+        // how many, so a keeper archived uncropped is never silent (review L5).
+        if result.editFallbacks > 0 {
+            log("\(date): \(result.editFallbacks) edited keeper(s) kept their original JPG")
         }
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
