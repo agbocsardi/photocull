@@ -7,7 +7,7 @@
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, PixelFormat, ScalingFactor, Subsamp};
 
-use crate::{Error, Probe, Result, MAX_PIXELS};
+use crate::{Edit, Error, Probe, Result, MAX_PIXELS};
 
 /// Largest data payload an APP2 ICC chunk can carry:
 /// 65535 (segment) - 2 (length field) - 12 (`ICC_PROFILE\0`, sequence, count).
@@ -76,6 +76,49 @@ pub(crate) fn preview(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>> {
     let (width, height) =
         crate::orient::oriented_size(target_width, target_height, header.orientation);
     encode_jpeg(&oriented, width, height, crate::PREVIEW_QUALITY, None, None)
+}
+
+/// The full-resolution edited export (`pc_render` in the header): decode at full
+/// size, then orientation, quarter turns, tilt and crop in one fused pass, then
+/// re-encode at export quality.
+///
+/// Metadata policy (docs §9, owner decision 2): the source ICC profile is copied
+/// unchanged, and the source EXIF is carried with Orientation = 1 and IFD1 (the
+/// embedded thumbnail) dropped. An identity edit is still re-encoded; callers
+/// that want a byte copy for an identity edit do that themselves.
+///
+/// Memory: the decoded source plus the output, nothing else.
+pub(crate) fn render(bytes: &[u8], edit: &Edit) -> Result<Vec<u8>> {
+    // Exports are made from the JPG only. A RAW's embedded JPEG is a downscale,
+    // so rendering from it would quietly export a smaller keeper than the user
+    // asked for; the caller has to fall back to its own path instead.
+    if !bytes.starts_with(&[0xFF, 0xD8]) && crate::raw::looks_like_raw(bytes) {
+        return Err(Error::Unsupported);
+    }
+    // Reject bad edit values before spending a full-size decode on them.
+    crate::geometry::validate(edit)?;
+    let header = parse(bytes)?;
+    // Full size, no DCT scaling: this is the keeper.
+    let (pixels, width, height) = decode_rgb(bytes, None)?;
+    let (edited, out_width, out_height) = crate::geometry::render_pixels(
+        &pixels,
+        width,
+        height,
+        width as usize * 3,
+        3,
+        header.orientation,
+        edit,
+    )?;
+    drop(pixels);
+    let exif = header.exif.as_deref().and_then(exported_exif);
+    encode_jpeg(
+        &edited,
+        out_width,
+        out_height,
+        crate::EXPORT_QUALITY,
+        exif.as_deref(),
+        header.icc.as_deref(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -350,8 +393,6 @@ impl<'a> Tiff<'a> {
 /// The EXIF APP1 payload for an export: the source EXIF with Orientation = 1
 /// and IFD0's next-IFD link cleared, which removes the embedded thumbnail
 /// (`IFD1`). `None` when the payload is not a TIFF this parser can walk.
-// Used by `render()` in the P2-render slice, which owns the export path.
-#[allow(dead_code)]
 pub(crate) fn exported_exif(source: &[u8]) -> Option<Vec<u8>> {
     const TIFF_OFFSET: usize = EXIF_PREFIX.len();
     let tiff_data = source.get(TIFF_OFFSET..)?;
