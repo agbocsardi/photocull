@@ -7,6 +7,7 @@
 
 pub mod color;
 pub mod ffi;
+pub mod geometry;
 pub mod raw;
 
 /// Bumped whenever a preview's or a render's bytes can change (docs §5).
@@ -69,9 +70,9 @@ pub fn render(_bytes: &[u8], _edit: &Edit) -> Result<Vec<u8>> {
 }
 
 /// Edit geometry on oriented RGBA8 pixels; returns (pixels, width, height), tightly packed.
-pub fn render_rgba(_pixels: &[u8], _width: u32, _height: u32, _stride: usize, _edit: &Edit)
+pub fn render_rgba(pixels: &[u8], width: u32, height: u32, stride: usize, edit: &Edit)
     -> Result<(Vec<u8>, u32, u32)> {
-    Err(Error::Unsupported)
+    crate::geometry::render_pixels(pixels, width, height, stride, 4, 1, edit)
 }
 
 /// Scale that keeps a `width` x `height` canvas covered when rotated by `degrees`.
@@ -83,6 +84,6 @@ pub fn cover_scale(width: f64, height: f64, degrees: f64) -> f64 {
 }
 
 /// Normalised crop -> integer pixel rect, with `ImagePipeline.crop`'s rounding.
-pub fn crop_rect(_width: u32, _height: u32, _x: f64, _y: f64, _w: f64, _h: f64) -> Result<[u32; 4]> {
-    Err(Error::Unsupported)
+pub fn crop_rect(width: u32, height: u32, x: f64, y: f64, w: f64, h: f64) -> Result<[u32; 4]> {
+    crate::geometry::crop_rect(width, height, x, y, w, h)
 }
