@@ -48,7 +48,7 @@ libraries only.
   must add those flags there (and `-I` for the C module).
 
 ## Phase 3 — phone edits
-- [ ] P3-api: REMOTE-CULL §3 `crop`/`tilt` changes with stamps, `DecisionSync` for all
+- [x] P3-api: REMOTE-CULL §3 `crop`/`tilt` changes with stamps, `DecisionSync` for all
   four fields, server Finalize renders edited keepers for the §9 hand-off, Mac
   `.photocull-edits` upload deprecated
 - [ ] P3-pwa: phone crop overlay and tilt slider (normalized geometry, `coverScale` in
@@ -122,3 +122,16 @@ libraries only.
   re-read unrenderable RAWs every poll), render failure after probe = pending/404 not 500,
   three render slots, canDecode removed. Linux photocull-serve + PhotoCullTests 312/312.
   Phase 2 done; P3-api next.
+- P3-api merged (`16be5d1`) after fresh DeepSeek review (`merge after fixes`). Fixed on
+  merge: (H1/M1/L1) edit rendering moved inside `Finalize`'s locked `beforeMoves` hook
+  (after all readiness, trash and strict-archive checks pass, using the locked sidecar and
+  pairs), removing `discardRenders` so concurrent/refused finalizes never wipe edits or
+  waste CPU; (M2) a failed server render preserves any existing Mac-uploaded render while
+  pruning identity/rejected stems; (M3) `DecisionSync` falls back to `decision`/`rotation`
+  on HTTP 400 from an older server; (L2/N1) crop/tilt normalized before push via shared
+  `Session.normalizedCrop`/`normalizedTilt`; (L3) fd-based `SyncStore.pruneEdits`; (L4)
+  `SessionStore.applyWithBytes` snapshots bytes before mutating so `changed` is accurate;
+  (N5/N6/N7) >255-byte render name guard, `@Sendable` log fix, doc touch-ups. Verified:
+  `scripts/test.sh` 21/0, `PhotoCullTests` 491/491 macOS + 312/312 Linux (`swift:6.2-noble`),
+  `/tmp` race/fallback/refusal/sync probe 0 failures, podman stopped, live-data find empty.
+  Launching P3-pwa next.
