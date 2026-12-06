@@ -177,6 +177,71 @@ public enum ImmichQueue {
 
     // MARK: - What to upload
 
+    /// One asset of a finalized date, in upload order (§9).
+    public struct UploadItem: Sendable, Equatable {
+        public enum Kind: Sendable, Equatable {
+            /// A JPG or RAW in `archive/<date>/`.
+            case original
+            /// A render from `.photocull-edits/<date>/` (§7).
+            case edit
+        }
+
+        public var file: URL
+        public var kind: Kind
+        /// PhotoCull's stable id for the asset: the uppercased stem, or
+        /// `<STEM>-EDIT` for a render.
+        public var deviceAssetId: String
+
+        public init(file: URL, kind: Kind, deviceAssetId: String) {
+            self.file = file; self.kind = kind; self.deviceAssetId = deviceAssetId
+        }
+    }
+
+    /// The upper-cased stem of a photo file, this host's stable photo id.
+    public static func stem(of file: URL) -> String {
+        file.deletingPathExtension().lastPathComponent.uppercased()
+    }
+
+    /// What to upload for one finalized date: its archived originals in §9's
+    /// order, with each capture's rendered edit (a keeper the owner had
+    /// cropped, tilted or rotated on the Mac) right after that capture's own
+    /// files.
+    ///
+    /// A render is only sent for a stem the archive holds as a keeper with
+    /// exactly one JPG: a server Finalize never renames a destination, but a
+    /// name placed by hand must not attach an edit to a different photo, and a
+    /// rejected stem has no archived original at all. Such a render is skipped
+    /// and logged, never uploaded alone; `trash/` is never read.
+    public static func uploads(cfg: PCConfig, date: String,
+                               log: (String) -> Void) throws -> [UploadItem] {
+        let originals = try originals(cfg: cfg, date: date)
+        let edits = Dictionary(((try? SyncStore.edits(cfg: cfg, date: date)) ?? []).map { ($0.stem, $0.url) },
+                               uniquingKeysWith: { first, _ in first })
+        guard !edits.isEmpty else {
+            return originals.map { UploadItem(file: $0, kind: .original, deviceAssetId: stem(of: $0)) }
+        }
+        let jpgExts = cfg.jpgExtSet
+        var jpgCounts: [String: Int] = [:]
+        for file in originals where jpgExts.contains(file.pathExtension.uppercased()) {
+            jpgCounts[stem(of: file), default: 0] += 1
+        }
+        var items: [UploadItem] = []
+        var attached = Set<String>()
+        for (index, file) in originals.enumerated() {
+            let photoStem = stem(of: file)
+            items.append(UploadItem(file: file, kind: .original, deviceAssetId: photoStem))
+            let lastOfStem = index + 1 == originals.count || stem(of: originals[index + 1]) != photoStem
+            guard lastOfStem, let edit = edits[photoStem] else { continue }
+            guard jpgCounts[photoStem] == 1 else { continue }
+            items.append(UploadItem(file: edit, kind: .edit, deviceAssetId: photoStem + "-EDIT"))
+            attached.insert(photoStem)
+        }
+        for stem in edits.keys.sorted() where !attached.contains(stem) {
+            log("immich: \(date): skipped the edit for \(stem): the archive holds no single JPG of that photo")
+        }
+        return items
+    }
+
     /// The archived originals of one date: top-level JPGs and RAWs in
     /// `<archive>/<date>/`, dotfiles, subfolders and symlinks skipped, sorted
     /// by stem, then a capture's JPG before its RAW, then by name — the order

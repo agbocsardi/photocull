@@ -83,7 +83,9 @@ func run(_ options: ServeOptions) async throws {
     }
 
     let server = CullServer()
-    let core = CoreFinalizer(cfg: library.cfg)
+    // Edits rendered on the Mac are the hand-off's to upload, so only a host
+    // without one deletes them as part of the finalize cleanup (§7/§9).
+    let core = CoreFinalizer(cfg: library.cfg, keepsEditsForImmich: handoff != nil)
     let finalizer: any SessionFinalizer = handoff.map { ImmichFinalizer(base: core, handoff: $0) } ?? core
     // Both once, at startup: the retention sweep and the listener.
     TrashRetention.sweep(cfg: library.cfg, days: options.trashRetentionDays, log: log)

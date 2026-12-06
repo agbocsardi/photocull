@@ -253,11 +253,14 @@ settings. The server is designed for one source library per data root.
   well, so a stem cannot be added between a server-side Finalize's in-lock check
   and its first move (§8).
 - **GET S** — status of the stored manifest. Both routes return 200 with
-  `{"date":"…","previews":["IMG1"],"files":[{"name":"IMG1.JPG","state":"partial","received":42}]}`.
+  `{"date":"…","previews":["IMG1"],"edits":["IMG2"],"files":[{"name":"IMG1.JPG","state":"partial","received":42}]}`.
   File states: `missing` (offset 0), `partial` (resume at `received`),
   `complete` (the declared SHA-256 was verified and no colliding same-stem file
   exists), and `present` (a same-name file exists, but has not been verified
   against this manifest or is shadowed by a same-stem collision; offset 0).
+  `edits` is additive (§7 "Edited keepers travel through the server"): a host
+  with no renders sends an empty list, and a client that ignores the key sees
+  the old body.
 - **PUT S/previews/{stem}** — a Mac-rendered `image/jpeg` (at most 16 MiB),
   structurally checked for SOI, EOI, a SOF marker with width and height in
   1…2048 px, and a framed SOS segment with scan data before EOI, as in §4.
@@ -270,6 +273,17 @@ settings. The server is designed for one source library per data root.
   Decisions already work via the usual sidecar API. Listing and detail show the
   union of the manifest and the files on disk (including RAW-only stems);
   `hasRaw` also reflects a declared but unreceived RAW.
+- **PUT S/edits/{stem}** — the Mac-rendered edited keeper of a manifest photo,
+  `image/jpeg`, at most 64 MiB and structurally checked like a preview but with
+  dimensions up to 65535 px (it is the full-resolution export, not a preview).
+  The stem must be a photo the manifest declares a `jpg` for; anything else is a
+  404. Returns 204, is refused with 409 `"finalized": true` once the date was
+  finalized, and replaces this stem's previous render atomically. Stored at
+  `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, outside the inbox.
+- **DELETE S/edits/{stem}** — withdraws that render: the photo's edit returned
+  to the identity, or it was decided `reject`. Returns 204, also when nothing
+  was stored; 409 `"finalized": true` once the date was finalized like every
+  other write here.
 - **PUT S/files/{name}?offset=N** — raw `application/octet-stream` bytes from
   byte offset `N` (default 0); a request may send just a prefix of the remaining
   bytes. A file is limited to 1 GiB and cannot exceed its declared size. The
@@ -440,12 +454,48 @@ by removing server-verified originals is deferred to server-side Finalize
 (Wave 4), which will move them to the macOS Trash once the server holds its own
 verified copy.
 
+### Edited keepers travel through the server
+
+A home-server owner finalizes on the server, which has no ImageIO and never
+receives crop or tilt (§3). So a cropped, tilted or rotated keeper is rendered
+on the Mac during the same sync pass, uploaded to the server, and uploaded from
+there to Immich after the server's Finalize (§9):
+
+- **What the Mac renders.** For every photo the manifest declares with a JPG,
+  whose local sidecar decision is not `reject` and whose edit is not the
+  identity (non-full-frame crop, non-zero tilt, non-zero rotation), the pass
+  renders `<parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg`
+  through the Mac's own `ImmichEdits`/`ImagePipeline.export` path at
+  `ImagePipeline.exportQuality` — the same render §10 uploads directly. A
+  RAW-only stem has no decodable source and is skipped, and a render for a
+  photo that is not a keeper is never made.
+- **Re-render only on a change.** The pass keeps a cheap fingerprint per date in
+  `<parent of inbox>/.photocull-sync/<digest>/<date>.edits.json`: the crop
+  values, tilt and quarter turns plus the source JPG's size and modification
+  time. A stem whose fingerprint is unchanged and that the host's `edits` list
+  still names is neither re-rendered nor re-sent, so an idle 30 s pass costs a
+  status read. Any other change (an edit, or a source file that changed) makes a
+  new render, which replaces the stored one atomically. A render whose stem is
+  no longer wanted is never uploaded; the date's render folder goes once it has
+  no edits left, and the next pass that needs one renders it again.
+- **Withdrawal.** A stem the host holds an edit for that the Mac no longer wants
+  — the edit returned to the identity, the photo was decided `reject` on either
+  device, or the photo left the manifest — is `DELETE`d. Rejecting after an
+  upload therefore always removes the render before the next Finalize, and a
+  `reject` can never reach Immich as an edited keeper.
+- **Derived data.** Edits are a render of the originals, exactly like previews:
+  a failed render or upload is reported in the pass's progress text, retried by
+  the next pass, and never fails the pass or withholds the safe-to-wipe badge.
+  The badge's required files are still the session's JPGs and RAWs only.
+
 The server stores manifests, per-file lock files, partials and verification
 records under `<parent of inbox>/.photocull-incoming/<date>/` on the same
 filesystem as the inbox. Only verified originals reach `inbox/<date>/`,
-alongside the regular sidecar. Previews use `.photocull-previews/` as before.
-Both reads and writes refuse symlinked `.photocull-incoming/` or
-`.photocull-previews/` directories (and their date subfolders or files).
+alongside the regular sidecar. Previews use `.photocull-previews/` as before,
+and rendered edits use `.photocull-edits/<date>/<STEM>-edit.jpg` (§7 above).
+Both reads and writes refuse symlinked `.photocull-incoming/`,
+`.photocull-previews/` or `.photocull-edits/` directories (and their date
+subfolders or files).
 Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` persist
 until a server-side Finalize (§8) empties that date's staging folder; they are
 safe to delete manually when no upload is running. Per-file `.lock` files are
@@ -553,12 +603,17 @@ What moves, where, and with what guarantees:
   partials go; its per-file `.lock` files stay, as §7 explains.
   `.photocull-previews/<date>/` is dropped too: previews are disposable. Both
   cleanups are best effort; a leftover folder is inert and safe to delete
-  manually.
+  manually. `.photocull-edits/<date>/` (the Mac's rendered edited keepers, §7)
+  is kept only while the §9 hand-off still has to upload it: the hand-off
+  removes it after every asset of the date was confirmed or the date was
+  dropped, and a host with no hand-off deletes it here. It is derived data
+  either way — losing it costs the edited copy, never a photo.
 - No crop, tilt or rotation is rendered, and no `dump`/exports are written: that
-  needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. A Mac renders edited
-  keepers before upload in a later phase. Nothing deletes or evicts Mac files
-  here, and nothing deletes `archive/<date>/` either: those keepers are the
-  durable second copy, and §9 only reads them.
+  needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. The Mac does render
+  edited keepers, but before upload — during its §7 sync pass, never here.
+  Nothing deletes or evicts Mac files here, and nothing deletes
+  `archive/<date>/` either: those keepers are the durable second copy, and §9
+  only reads them.
 
 ## 9. Immich upload (library and server hand-off)
 
@@ -623,8 +678,27 @@ name; dotfiles, subfolders and symlinks are skipped, and every entry is
 followed or uploaded. `fileCreatedAt` and
 `fileModifiedAt` are both the file's modification time: this host has no EXIF
 reader on Linux, and Immich re-reads the original's metadata anyway.
-`deviceAssetId` is the uppercased stem. An empty archive folder (a rejects-only
-date) has nothing to send and completes at once.
+`deviceAssetId` is the uppercased stem.
+
+A keeper the owner cropped, tilted or rotated on the Mac also carries a rendered
+edit, uploaded as one more asset right after that capture's own files (§7):
+`<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, `deviceAssetId`
+`<STEM>-EDIT`. Immich v3 has no `deviceAssetId` and no automatic stacking, so it
+arrives as a separate asset beside the JPG and RAW, exactly like §10. A render is
+sent only when `<archive>/<date>/` holds exactly one JPG with its stem — the
+keeper it was made for. A stem with no archived JPG (rejected), or with more
+than one, is skipped and logged instead of being attached to another photo: a
+server Finalize refuses a taken destination rather than renaming, so a name match
+is the same photo. The edit folder is never read for rejects, and `trash/` is
+never read at all. An empty archive folder (a rejects-only date) has nothing to
+send, completes at once and drops that date's edits.
+
+**Rendered-edit cleanup.** Edits are derived data (§7): a date's
+`.photocull-edits/<date>/` is removed once every asset of the session was
+confirmed (`created` or `duplicate`), and when a date is dropped as terminal —
+nothing will retry it. While a date is pending (a transport error, 5xx or a
+rejected key) its renders stay, because the retry uploads them. The archive copy
+is never touched.
 
 **Durable queue.** Pending dates are records under
 `<data root>/.photocull-immich/pending/<date>` (a tiny JSON with the queue
@@ -808,7 +882,11 @@ touched.
 the single owner of the Finalize → Immich hand-off (§9), so the Mac section is
 disabled with a one-line explanation and the upload path refuses — including for
 a pass that is already running, which stops before its next file. Configure the
-hand-off on the server (§6) and the Mac's section stays off.
+hand-off on the server (§6) and the Mac's section stays off. Edited keepers
+still reach Immich on that setup: the Server sync pass renders them on the Mac,
+uploads them to the server, and the server's Finalize hands them on with the
+originals (§7 "Edited keepers travel through the server"). The Mac's own render
+cache is used either way; only the uploader differs.
 
 **Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
 client does not return asset ids, so the Mac hand-off uploads a capture's JPG,

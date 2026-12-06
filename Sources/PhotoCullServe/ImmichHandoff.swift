@@ -163,51 +163,55 @@ final class ImmichHandoff: @unchecked Sendable {
         return .idle
     }
 
-    /// One date, one file at a time. Stops at the first retryable failure and
-    /// leaves the record pending; Immich's checksum dedupe makes re-sending the
-    /// files that already arrived a cheap `duplicate`.
+    /// One date, one file at a time — originals and, right after its capture's
+    /// files, that keeper's rendered edit (§7/§9). Stops at the first retryable
+    /// failure and leaves the record pending; Immich's checksum dedupe makes
+    /// re-sending the files that already arrived a cheap `duplicate`.
     private func upload(_ date: String) async -> UploadOutcome {
-        let files: [URL]
+        let items: [ImmichQueue.UploadItem]
         do {
-            files = try ImmichQueue.originals(cfg: cfg, date: date)
+            items = try ImmichQueue.uploads(cfg: cfg, date: date, log: log)
         } catch {
             return drop(date, reason: "cannot read archive/\(date): \(describe(error))",
                         sent: 0)
         }
-        guard !files.isEmpty else {
+        guard !items.isEmpty else {
             do { try ImmichQueue.complete(cfg: cfg, date: date) } catch {
                 log("immich: \(date): cannot clear the queue record: \(describe(error))")
                 return .retry
             }
+            // A rejects-only date: nothing will ever upload its renders.
+            try? SyncStore.removeEdits(cfg: cfg, date: date)
             log("immich: \(date): no archived originals to upload")
             return .done
         }
         var sent = 0
-        for file in files {
+        for item in items {
             if Task.isCancelled { return .cancelled }
             // The source is opened with O_NOFOLLOW right before the upload:
-            // a symlink planted in the archive is refused, and the same open
-            // proves the original itself is readable — the one local failure
-            // that can never succeed, as opposed to a spool that cannot be
-            // written (M2).
-            guard let modified = Self.sourceModified(file) else {
-                return drop(date, reason: "cannot read archive/\(date)/\(file.lastPathComponent) "
+            // a symlink planted in the archive or the edits folder is refused,
+            // and the same open proves the source itself is readable — the one
+            // local failure that can never succeed, as opposed to a spool that
+            // cannot be written (M2).
+            guard let modified = Self.sourceModified(item.file) else {
+                let folder = item.file.deletingLastPathComponent().lastPathComponent
+                return drop(date, reason: "cannot read \(folder)/\(item.file.lastPathComponent) "
                     + "(not a readable regular file)", sent: sent)
             }
             do {
                 // No EXIF reader on this host: the modification time is both
                 // timestamps (§9).
-                try await client.upload(fileAt: file, deviceAssetId: Self.stem(of: file),
+                try await client.upload(fileAt: item.file, deviceAssetId: item.deviceAssetId,
                                         fileCreatedAt: modified, fileModifiedAt: modified)
                 sent += 1
             } catch is CancellationError {
                 return .cancelled
             } catch {
                 let reason = describe(error)
-                if Self.isTerminal(error, source: file) {
+                if Self.isTerminal(error, source: item.file) {
                     return drop(date, reason: reason, sent: sent)
                 }
-                log("immich: \(date): stopping after \(sent)/\(files.count) file(s): \(reason)")
+                log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
                 return .retry
             }
         }
@@ -221,12 +225,15 @@ final class ImmichHandoff: @unchecked Sendable {
                 + describe(error))
             return .retry
         }
+        // Every asset of the date is Immich's: its renders are derived data.
+        try? SyncStore.removeEdits(cfg: cfg, date: date)
         log("immich: \(date): uploaded \(sent) file(s)")
         return .done
     }
 
     /// A date that cannot succeed by retrying: record it as failed, keep the
-    /// archive copy, and let the pass continue with the next date.
+    /// archive copy, drop its renders (nothing will retry them), and let the
+    /// pass continue with the next date.
     private func drop(_ date: String, reason: String, sent: Int) -> UploadOutcome {
         let note = sent > 0 ? "\(reason) (after \(sent) file(s))" : reason
         do {
@@ -234,6 +241,7 @@ final class ImmichHandoff: @unchecked Sendable {
         } catch {
             log("immich: \(date): cannot record the failure: \(describe(error))")
         }
+        try? SyncStore.removeEdits(cfg: cfg, date: date)
         log("immich: \(date): skipped: \(note)")
         return .done
     }
@@ -287,8 +295,8 @@ final class ImmichHandoff: @unchecked Sendable {
 
     /// The source's modification time, read through a descriptor opened with
     /// `O_NOFOLLOW`: a symlink (or anything but a regular file) is refused, and
-    /// the open proves the archive original is readable before the client
-    /// streams it. `nil` means the source can never be uploaded.
+    /// the open proves the archive original (or the render) is readable before
+    /// the client streams it. `nil` means the source can never be uploaded.
     private static func sourceModified(_ file: URL) -> Date? {
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
@@ -302,10 +310,5 @@ final class ImmichHandoff: @unchecked Sendable {
         return Date(timeIntervalSince1970: TimeInterval(info.st_mtim.tv_sec)
             + TimeInterval(info.st_mtim.tv_nsec) / 1_000_000_000)
         #endif
-    }
-
-    /// PhotoCull's stable per-photo id, like the Mac hand-off (§10).
-    private static func stem(of file: URL) -> String {
-        file.deletingPathExtension().lastPathComponent.uppercased()
     }
 }
