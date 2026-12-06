@@ -398,6 +398,18 @@ Validate: DEV e2e like the decision-sync harness (phone crop → Mac sees it →
 Finalize renders → fake loopback Immich receives the edit after the originals).
 
 **(e) Phone crop/tilt UI** (after the d contract).
+**Status:** implemented — the PWA has `crop.js` (the shared geometry: `coverScale`
+matched to `ImageCore.cover_scale`, `normalizeCrop`/`normalizeTilt` matching
+`CropRect.clamped(minSize: 0.02)`/`isFullFrame` and the Mac's 0.25° tilt grid,
+`resizedCrop` matching `CropOverlay`, and the frame layout that both the editor and the
+browsing view use), a crop editor with 8 handles, an aspect strip and a −45…+45 tilt
+slider, and the cull view draws saved crops/tilts as the render would. Both fields are
+committed through the existing outbox with independent stamps. A DEV-host run compared
+its display transform against `ImageCore.render_rgba` samples (1800 interior points per
+size across quarter turns 0–3, tilts ±3.5/±12.25/±45 and two asymmetric crops: agreement
+within 0.71 px, the 8-bit pattern's own resolution; a deliberately flipped tilt sign
+mismatches by up to 256 px). The server-rendered `GET …/preview?edit=1` was not added:
+the CSS preview is a standalone approximation, and Finalize renders the exact bytes.
 Scope: a PWA crop overlay and tilt slider on the 2048 preview using the same normalized
 geometry (`coverScale` ported to JS, checked against the core's values), plus an optional
 `GET …/preview?edit=1` for a server-rendered exact view.
