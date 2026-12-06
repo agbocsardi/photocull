@@ -1,0 +1,8 @@
+// Explicit (rather than SwiftPM-synthesised) so that scripts/lib/check-build.sh,
+// which compiles with raw swiftc, finds the same module. `link` makes any
+// importer autolink the Rust staticlib from .build/image-core/lib.
+module CPhotoCullImage {
+    header "photocull_image.h"
+    link "photocull_image"
+    export *
+}

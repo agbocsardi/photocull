@@ -18,6 +18,9 @@ set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/.build/image-core/target}
+# Same as build-image-core.sh: a different value in the shared target dir would
+# rebuild libjpeg-turbo for this OS and the next library build would link it.
+if [[ $(uname -s) == Darwin ]]; then export MACOSX_DEPLOYMENT_TARGET=14.0; fi
 
 exec cargo run --quiet --release --locked --manifest-path "$ROOT/image-core/Cargo.toml" \
   --example golden -- --check "$ROOT/image-core/golden.txt"

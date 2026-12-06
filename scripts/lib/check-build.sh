@@ -47,6 +47,13 @@ init_check_build() {
   export CLANG_MODULE_CACHE_PATH="$BUILD/module-cache"
   FLAGS=(-Onone -D DEBUG -swift-version 5 -target "$target" -sdk "$sdk"
     -package-name PhotoCull -module-cache-path "$BUILD/module-cache")
+  # Core imports PhotoCullImage (Swift wrapper) over CPhotoCullImage (the C ABI
+  # of image-core). Both autolink: the wrapper module by -module-link-name, the
+  # C module by its modulemap's `link`, so every check binary that imports Core
+  # picks up both archives from these search paths.
+  IMAGE="$BUILD/image"
+  FLAGS+=(-I "$ROOT/Sources/CPhotoCullImage/include" -I "$IMAGE"
+    -L "$IMAGE" -L "$ROOT/.build/image-core/lib")
   CORE="$BUILD/core"
   CORE_SOURCES=("$ROOT"/Sources/PhotoCullCore/*.swift)
   APP_SOURCES=()
@@ -108,8 +115,16 @@ build_check_module() {
     -emit-module -emit-module-path "$dir/$name.swiftmodule" -module-name "$name" "$@"
 }
 
+# The Swift wrapper over image-core, as a check module every Core build can
+# import. The Rust staticlib itself comes from scripts/build-image-core.sh.
+build_image_module() {
+  build_check_module "$IMAGE" PhotoCullImage -module-link-name PhotoCullImage \
+    "$ROOT"/Sources/PhotoCullImage/*.swift
+}
+
 build_regular_checks() {
   local check name app_built=false app="$BUILD/app" tests="$ROOT/Tests" harness="$ROOT/Sources/PhotoCullTests"
+  build_image_module
   build_check_module "$CORE" PhotoCullCore "${CORE_SOURCES[@]}"
   for check in "$@"; do
     case "$check" in
@@ -153,6 +168,7 @@ build_fixture_checks() {
   local fixture="$BUILD/fixture" test="$ROOT/Tests/App/FixtureStartupChecks.swift"
   local kind dest variant_core src
   local variant_app=()
+  build_image_module
   # The generator has no application sources.
   compile_check "$fixture/generator" -parse-as-library \
     "${CORE_SOURCES[@]}" "$ROOT/Tests/Manual/ManualFinalizeFixture.swift"
