@@ -1,13 +1,14 @@
 //! Golden-hash check for image-core (docs/IMAGE-PIPELINE.md §5, "Verification").
 //!
 //! Every input is generated here, in code: JPEGs at a few sizes (odd ones
-//! included) with each EXIF orientation, a Display P3 ICC source, an Adobe RGB
-//! (InteropIndex "R03") source, and three synthetic RAW containers. They go
-//! through `probe`, `preview`, `render`, `render_rgba`, `crop_rect` and
-//! `cover_scale`, and every result is hashed with SHA-256. The hashes are
-//! committed in `image-core/golden.txt`, so any byte-level change becomes a
-//! visible, deliberate event: bump `RENDER_VERSION`, regenerate the file, and
-//! say why in the commit.
+//! included, and two that hit the 1/8 and 1/2 DCT-scaling preview branches) with
+//! each EXIF orientation, an Orientation stored as a LONG, an EXIF that restates
+//! the image size, a Display P3 ICC source, an Adobe RGB (InteropIndex "R03")
+//! source, and three synthetic RAW containers. They go through `probe`,
+//! `preview`, `render`, `render_rgba`, `crop_rect` and `cover_scale`, and every
+//! result is hashed with SHA-256. The hashes are committed in
+//! `image-core/golden.txt`, so any byte-level change becomes a visible, deliberate
+//! event: bump `RENDER_VERSION`, regenerate the file, and say why in the commit.
 //!
 //! Usage (from the repository root):
 //!   cargo run --release --locked --example golden -- --check image-core/golden.txt
@@ -124,23 +125,61 @@ fn write_ifd(out: &mut Vec<u8>, entries: &[Entry], next: u32) {
 struct ExifSpec {
     /// EXIF Orientation, when the source has the tag at all.
     orientation: Option<u8>,
+    /// Store Orientation as a LONG count 1 rather than a SHORT (some cameras do).
+    orientation_long: bool,
     /// InteropIndex "R03" in the interoperability IFD (the Adobe RGB hint).
     adobe_rgb: bool,
-    /// An IFD1 entry, so the export's "drop the thumbnail" rewrite is exercised.
+    /// An IFD1 with a real thumbnail extent, so the export's "unlink and zero the
+    /// thumbnail" rewrite is exercised.
     thumbnail: bool,
+    /// IFD0 ImageWidth/ImageLength and the EXIF IFD's
+    /// PixelXDimension/PixelYDimension, as the source's own size: an export must
+    /// rewrite them to its own.
+    dimensions: Option<(u32, u32)>,
+}
+
+impl Default for ExifSpec {
+    fn default() -> ExifSpec {
+        ExifSpec {
+            orientation: None,
+            orientation_long: false,
+            adobe_rgb: false,
+            thumbnail: false,
+            dimensions: None,
+        }
+    }
 }
 
 /// The APP1 payload (`Exif\0\0` + a little-endian TIFF block) for `spec`.
 fn build_exif(spec: &ExifSpec) -> Vec<u8> {
     let mut ifd0 = vec![ascii_entry(0x010F, "PhotoCull Golden")];
     if let Some(orientation) = spec.orientation {
-        ifd0.push(short_entry(0x0112, u16::from(orientation)));
+        ifd0.push(if spec.orientation_long {
+            long_entry(0x0112, u32::from(orientation))
+        } else {
+            short_entry(0x0112, u16::from(orientation))
+        });
+    }
+    if let Some((width, height)) = spec.dimensions {
+        // SHORTs in IFD0, LONGs in the EXIF IFD: the two forms a rewrite must
+        // handle.
+        ifd0.push(short_entry(0x0100, width as u16));
+        ifd0.push(short_entry(0x0101, height as u16));
     }
     // EXIF IFD pointer; the value is patched once the layout is known.
     ifd0.push(long_entry(0x8769, 0));
-    let mut ifd1: Vec<Entry> =
-        if spec.thumbnail { vec![short_entry(0x0103, 6)] } else { Vec::new() };
+    let mut ifd1: Vec<Entry> = if spec.thumbnail {
+        // Compression, then the thumbnail extent, patched once the data area is
+        // laid out.
+        vec![short_entry(0x0103, 6), long_entry(0x0201, 0), long_entry(0x0202, 0)]
+    } else {
+        Vec::new()
+    };
     let mut exif_ifd = vec![ascii_entry(0x9003, "2026:12:06 10:00:00")];
+    if let Some((width, height)) = spec.dimensions {
+        exif_ifd.push(long_entry(0xA002, width));
+        exif_ifd.push(long_entry(0xA003, height));
+    }
     let mut interop: Vec<Entry> = Vec::new();
     if spec.adobe_rgb {
         exif_ifd.push(long_entry(0xA005, 0));
@@ -183,6 +222,21 @@ fn build_exif(spec: &ExifSpec) -> Vec<u8> {
         }
     }
 
+    // The thumbnail those extent tags point at: a blob at the end of the data
+    // area, so unlinking IFD1 has bytes to zero.
+    if spec.thumbnail {
+        let blob: Vec<u8> = (0..64u32).map(|i| (i * 37 + 11) as u8).collect();
+        for entry in ifd1.iter_mut() {
+            match entry.tag {
+                0x0201 => entry.value = cursor.to_le_bytes().to_vec(),
+                0x0202 => entry.value = (blob.len() as u32).to_le_bytes().to_vec(),
+                _ => {}
+            }
+        }
+        data.extend_from_slice(&blob);
+        cursor += blob.len() as u32;
+    }
+
     let mut tiff = Vec::with_capacity(cursor as usize);
     tiff.extend_from_slice(b"II");
     tiff.extend_from_slice(&42u16.to_le_bytes());
@@ -196,10 +250,29 @@ fn build_exif(spec: &ExifSpec) -> Vec<u8> {
         write_ifd(&mut tiff, &interop, 0);
     }
     tiff.extend_from_slice(&data);
-
     let mut payload = b"Exif\0\0".to_vec();
     payload.extend_from_slice(&tiff);
     payload
+}
+
+/// An EXIF whose Orientation is a LONG count 1, as some cameras write it.
+fn exif_long_orientation(orientation: u8) -> Vec<u8> {
+    build_exif(&ExifSpec {
+        orientation: Some(orientation),
+        orientation_long: true,
+        ..ExifSpec::default()
+    })
+}
+
+/// An EXIF that restates the source's own size and carries a thumbnail, so an
+/// export has to rewrite the size tags and zero the thumbnail.
+fn exif_with_dimensions(width: u32, height: u32, orientation: u8) -> Vec<u8> {
+    build_exif(&ExifSpec {
+        orientation: Some(orientation),
+        thumbnail: true,
+        dimensions: Some((width, height)),
+        ..ExifSpec::default()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +466,7 @@ fn encode(
 }
 
 fn exif_for(orientation: Option<u8>, adobe_rgb: bool, thumbnail: bool) -> Vec<u8> {
-    build_exif(&ExifSpec { orientation, adobe_rgb, thumbnail })
+    build_exif(&ExifSpec { orientation, adobe_rgb, thumbnail, ..ExifSpec::default() })
 }
 
 /// Every synthetic input, in a fixed order.
@@ -406,12 +479,23 @@ fn sources() -> Vec<(String, Vec<u8>)> {
     out.push(("wide".into(), encode(1229, 821, 2, 92, None, None)));
     out.push(("odd".into(), encode(41, 27, 3, 92, None, None)));
     out.push(("tiny".into(), encode(17, 11, 4, 92, None, None)));
+    // The other two DCT-scaling branches at max_edge 256: a long edge of exactly
+    // 2048 decodes at 1/8 (2048 / 8 == 256, the `>=` boundary), 512 at 1/2.
+    out.push(("big".into(), encode(2048, 341, 5, 92, None, None)));
+    out.push(("half".into(), encode(512, 341, 6, 92, None, None)));
     for orientation in 1..=8u8 {
         out.push((
             format!("orient{orientation}"),
             encode(64, 48, 10 + u32::from(orientation), 92, Some(&exif_for(Some(orientation), false, true)), None),
         ));
     }
+    // Orientation as a LONG count 1, and an EXIF that restates the source size:
+    // both must come out of an export as Orientation 1 and the export's own size.
+    out.push((
+        "orient-long6".into(),
+        encode(64, 48, 7, 92, Some(&exif_long_orientation(6)), None),
+    ));
+    out.push(("sized".into(), encode(64, 48, 8, 92, Some(&exif_with_dimensions(64, 48, 1)), None)));
     let p3 = display_p3_icc();
     out.push((
         "p3".into(),
@@ -548,7 +632,6 @@ fn collect() -> Recorder {
     };
 
     // Every source through probe and both preview sizes.
-    let is_raw = |name: &str| matches!(name, "raf" | "dng" | "rw2");
     for (name, bytes) in &sources {
         probe_case(&mut recorder, name, bytes);
         preview_case(&mut recorder, name, bytes, 256);
@@ -583,10 +666,41 @@ fn collect() -> Recorder {
             &edit(1, 2.5, Some((0.125, 0.25, 0.5, 0.5))),
         );
     }
-    for name in ["raf", "dng", "rw2"] {
+    // A RAW is refused (`PC_UNSUPPORTED`): exports are made from the JPG only, so
+    // the caller keeps its own path. All three containers give the same answer,
+    // so one case is enough.
+    render_case(&mut recorder, "raf/render", get("raf"), &edit(0, 0.0, None));
+
+    // The export metadata policy: the ICC source and the Adobe-RGB hint source
+    // through an identity and a crop + turn edit (the profile must survive byte
+    // for byte, and the hint must change nothing), and the two EXIF forms the
+    // rewrite has to handle.
+    for name in ["p3", "adobergb"] {
         render_case(&mut recorder, &format!("{name}/render"), get(name), &edit(0, 0.0, None));
     }
-    assert!(is_raw("raf"));
+    render_case(
+        &mut recorder,
+        "p3/render-crop-turn",
+        get("p3"),
+        &edit(1, -6.75, Some((0.25, 0.125, 0.5, 0.5))),
+    );
+    render_case(&mut recorder, "sized/render-identity", get("sized"), &edit(0, 0.0, None));
+    render_case(
+        &mut recorder,
+        "sized/render-crop-turn",
+        get("sized"),
+        &edit(3, 4.0, Some((0.125, 0.25, 0.5, 0.5))),
+    );
+    render_case(&mut recorder, "orient-long6/render", get("orient-long6"), &edit(0, 0.0, None));
+    render_case(
+        &mut recorder,
+        "orient-long6/render-crop-turn",
+        get("orient-long6"),
+        &edit(1, 3.5, Some((0.25, 0.25, 0.5, 0.5))),
+    );
+    // The version the preview caches fold in: a bump has to come with a
+    // regenerated golden file, and a regenerated file has to come with a reason.
+    recorder.text("core/render-version", &photocull_image::RENDER_VERSION.to_string());
 
     // render_rgba on a synthetic RGBA buffer.
     let rgba = pattern_rgba(97, 61, 5);
@@ -695,7 +809,10 @@ fn main() {
             eprintln!("malformed line in {path}: {line}");
             std::process::exit(2);
         };
-        expected.insert(name.to_string(), hash.trim().to_string());
+        if expected.insert(name.to_string(), hash.trim().to_string()).is_some() {
+            eprintln!("duplicate case {name} in {path}");
+            std::process::exit(2);
+        }
     }
 
     let mut mismatched: Vec<&String> = Vec::new();

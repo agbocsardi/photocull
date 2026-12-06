@@ -31,7 +31,7 @@ libraries only.
   release.yml, `docs/DEVELOPMENT.md`
 
 ## Phase 2 — glue and adoption
-- [ ] P2-render: `render()` (decode full-size → sampler → encode with the metadata
+- [x] P2-render: `render()` (decode full-size → sampler → encode with the metadata
   policy) and the golden-hash check (`image-core` check binary over synthetic inputs:
   8 orientations, turns, ±tilt, crop, P3, RAW containers) wired into `check-all.sh`;
   hashes equal on the Mac and in `swift:6.2-noble`
@@ -82,3 +82,20 @@ libraries only.
   oversize ICC/EXIF dropped not truncated. P2-render launched. Found by P1-plumbing:
   the runtime image lacks libcurl, so photocull-serve cannot start (pre-existing since the
   Immich hand-off); fix on the plumbing merge.
+- P2-render merged (`d337afe`, `ff2597d`): `render()` with the metadata policy,
+  `examples/golden.rs` + `golden.txt` (109 cases), `scripts/check-image-core.sh`.
+  Review fixes (this slice): exported EXIF must be *truthful* or it is dropped —
+  ImageWidth/ImageLength and PixelXDimension/PixelYDimension rewritten to the output
+  size, Orientation set to 1 (SHORT or LONG count 1, and `exif_facts` now reads the LONG
+  form so decode and export agree), an Orientation that cannot be made 1 drops the whole
+  EXIF, and unlinking IFD1 now also zeroes the thumbnail bytes it referenced (0x0201/
+  0x0202, or a single 0x0111/0x0117 strip) so a crop cannot leave the discarded region
+  recoverable. Golden gained the ⅛ and ½ DCT-scaling preview branches (long edges 2048
+  and 512), an Orientation-as-LONG-6 source, an EXIF that restates its own size plus a
+  real thumbnail extent, `p3/render` (identity and crop+turn) and `adobergb/render`, and
+  a `core/render-version` case; `--check` now rejects duplicate lines. The RAW
+  render-error case is single (all three containers hash the same string). The check runs
+  in `run_regular()` (`scripts/test.sh`) and shares `.build/image-core/target` with
+  `build-image-core.sh`; warm runtime 0.10 s. RENDER_VERSION stays 1 (nothing shipped).
+  Documented the accepted limitation in §5 rule 5: Adobe-RGB-hint sources export their
+  pixels unconverted with no profile, as the ImageIO export does.
