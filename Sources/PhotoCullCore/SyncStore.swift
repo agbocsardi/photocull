@@ -1049,6 +1049,19 @@ public enum SyncStore {
     /// never attach an edit to another photo.
     static func editName(_ stem: String) -> String { stem.uppercased() + "-edit.jpg" }
 
+    /// The render's fingerprint file name: what the Mac rendered `stem` with,
+    /// stored beside the JPEG so a server-side Finalize can refuse a render the
+    /// session has moved past (§8).
+    static func editFingerprintName(_ stem: String) -> String { stem.uppercased() + "-edit.json" }
+
+    /// What a stored render describes (docs/REMOTE-CULL.md §7). The Mac sends
+    /// `rotation` with the render; crop and tilt never leave it, so the host can
+    /// only check the field both sides share — see `editedKeeperRender`.
+    struct EditFingerprint: Codable, Sendable, Equatable {
+        /// Quarter turns (0…3) the render was made with.
+        var rotation: Int
+    }
+
     /// The edits this host holds for `date`, by ascending stem. Only regular,
     /// non-symlink `<STEM>-edit.jpg` entries inside a real date folder count.
     public static func edits(cfg: PCConfig, date: String) throws -> [SyncEdit] {
@@ -1087,9 +1100,17 @@ public enum SyncStore {
     /// host never renders: it has no ImageIO and never receives crop or tilt.
     ///
     /// The stem must be a JPG the manifest declares, so an edit can only ever
-    /// describe a photo this session really holds. Written atomically, like
-    /// every other derived file here; a symlinked folder or file is refused.
-    public static func storeEdit(_ jpeg: Data, cfg: PCConfig, date: String, stem: String) throws {
+    /// describe a photo this session really holds. `renderedRotation` is the
+    /// rotation the render was made with; it is stored beside the JPEG (after
+    /// it, so the pair never describes an older render) for the server-side
+    /// Finalize's staleness check. Without it the render is still stored — the
+    /// Immich hand-off can use it — but the archive keeps the original JPG
+    /// (`editedKeeperRender`).
+    ///
+    /// Written atomically, like every other derived file here; a symlinked
+    /// folder or file is refused.
+    public static func storeEdit(_ jpeg: Data, cfg: PCConfig, date: String, stem: String,
+                                 renderedRotation: Int? = nil) throws {
         try requireDate(date)
         // Ahead of every other validation so a finalized date always answers
         // 409 `finalized`, whatever the stem or body; re-checked under the
@@ -1110,6 +1131,23 @@ public enum SyncStore {
             defer { session?.releaseLock() }
             let folder = try ensureEditsDirectory(cfg: cfg, date: date)
             try writeAtomicFile(jpeg, name: editName(stem), in: folder)
+            let fingerprintName = editFingerprintName(stem)
+            if let renderedRotation {
+                let normalized = ((renderedRotation % 4) + 4) % 4
+                let data = try JSONEncoder().encode(EditFingerprint(rotation: normalized))
+                try writeAtomicFile(data, name: fingerprintName, in: folder)
+            } else {
+                // A render with no fingerprint must not inherit an older one.
+                var st = stat()
+                if fstatat(folder.fd, fingerprintName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                    guard st.st_mode & S_IFMT == S_IFREG else {
+                        throw SyncError.failure("\(fingerprintName) is not a regular file")
+                    }
+                    try folder.unlink(fingerprintName)
+                } else if errno != ENOENT {
+                    throw SyncError.failure("cannot inspect \(fingerprintName)")
+                }
+            }
             guard fsync(folder.fd) == 0 else {
                 throw SyncError.failure("cannot flush the edits for \(date)")
             }
@@ -1147,24 +1185,103 @@ public enum SyncStore {
         }
         guard let folder else { return }
         try folder.verifyVisible()
-        let name = editName(stem)
-        var st = stat()
-        if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard st.st_mode & S_IFMT == S_IFREG else {
-                throw SyncError.failure("\(name) is not a regular file")
+        // The render and the fingerprint that describes it go together: a
+        // leftover fingerprint must never be read as describing a later render.
+        for name in [editName(stem), editFingerprintName(stem)] {
+            var st = stat()
+            if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard st.st_mode & S_IFMT == S_IFREG else {
+                    throw SyncError.failure("\(name) is not a regular file")
+                }
+                do { try folder.unlink(name) } catch {
+                    throw SyncError.failure("cannot withdraw \(name)")
+                }
+            } else if errno != ENOENT {
+                throw SyncError.failure("cannot inspect \(name)")
             }
-            do { try folder.unlink(name) } catch {
-                throw SyncError.failure("cannot withdraw \(name)")
-            }
-        } else if errno != ENOENT {
-            throw SyncError.failure("cannot inspect \(name)")
         }
+
         // The folder is derived data: drop the date (and an empty root) once
         // its last edit went, so a date with no edits leaves nothing behind.
         if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
             throw SyncError.failure("cannot remove the edits for \(date)")
         }
         rmdir(rootURL.path)
+    }
+
+    /// Why a stored render cannot stand in for a stem's original JPG in the
+    /// archive (docs/REMOTE-CULL.md §8).
+    public enum EditRenderIssue: Error, CustomStringConvertible, Sendable, Equatable {
+        /// No render stored for this stem.
+        case missing
+        /// A render is there but is not a readable regular file.
+        case unreadable(String)
+        /// The render's recorded rotation (nil: stored before a fingerprint was
+        /// sent) is not the session's rotation. Crop and tilt never leave the
+        /// Mac, so a changed crop is not observable here (docs §7).
+        case stale(rendered: Int?, current: Int)
+
+        public var description: String {
+            switch self {
+            case .missing:
+                return "no rendered edit was uploaded"
+            case .unreadable(let detail):
+                return "the rendered edit is unreadable: \(detail)"
+            case .stale(let rendered, let current):
+                let was = rendered.map(String.init) ?? "unknown (stored without a fingerprint)"
+                return "the rendered edit was made with rotation \(was), the session says \(current)"
+            }
+        }
+    }
+
+    /// A stored rendered edited keeper as a server-side Finalize may use it.
+    public enum EditedKeeperRender: Sendable, Equatable {
+        /// The JPEG to archive under the original JPG's name.
+        case usable(URL)
+        case unusable(EditRenderIssue)
+    }
+
+    /// Whether `stem`'s stored render (§7) may replace its original JPG in the
+    /// archive (§8): it must exist as a regular non-symlink file, and the
+    /// rotation the Mac rendered it with must still be the session's rotation.
+    /// Anything else keeps the original: a server-hosted archived photo always
+    /// has a JPG, and a possibly stale render is never archived silently.
+    /// Crop and tilt are Mac-only, so a crop changed after the last sync pass
+    /// is not detectable here (docs §7/§8).
+    public static func editedKeeperRender(cfg: PCConfig, date: String, stem: String,
+                                          rotation: Int) -> EditedKeeperRender {
+        guard validDate(date), plainComponent(stem) else { return .unusable(.missing) }
+        let stem = stem.uppercased()
+        guard editName(stem).utf8.count <= 255 else { return .unusable(.missing) }
+        let current = ((rotation % 4) + 4) % 4
+        do {
+            guard let root = try openExistingDirectory(try editsRoot(cfg: cfg)),
+                  let folder = try root.openExistingChildDirectory(date) else {
+                return .unusable(.missing)
+            }
+            try folder.verifyVisible()
+            let name = editName(stem)
+            var st = stat()
+            guard fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { return .unusable(.missing) }
+                return .unusable(.unreadable("\(editsFolderName)/\(date)/\(name)"))
+            }
+            guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else {
+                return .unusable(.unreadable("\(editsFolderName)/\(date)/\(name) is not a regular file"))
+            }
+            guard let data = try readRegularFile(in: folder, name: editFingerprintName(stem), maxBytes: 4096),
+                  let fingerprint = try? JSONDecoder().decode(EditFingerprint.self, from: data) else {
+                return .unusable(.stale(rendered: nil, current: current))
+            }
+            guard ((fingerprint.rotation % 4) + 4) % 4 == current else {
+                return .unusable(.stale(rendered: fingerprint.rotation, current: current))
+            }
+            return .usable(folder.url.appendingPathComponent(name))
+        } catch let error as SyncError {
+            return .unusable(.unreadable(error.description))
+        } catch {
+            return .unusable(.unreadable("\(editsFolderName)/\(date)/"))
+        }
     }
 
     /// Drops one date's rendered edits — derived data, like previews. Called

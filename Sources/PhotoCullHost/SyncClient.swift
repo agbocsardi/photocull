@@ -414,7 +414,12 @@ public struct SyncClient: Sendable {
                     throw Issue("\(stem): the rendered edit is larger than \(SyncStore.maxEditBytes) bytes")
                 }
                 await progress("Sending edits · \(date)")
-                _ = try await request(route + [stem], body: jpeg, type: "image/jpeg")
+                // The render's rotation travels with it: the server cannot
+                // render, so its Finalize can only replace an original JPG with
+                // a render it can tell is not stale (docs/REMOTE-CULL.md §7/§8).
+                _ = try await request(route + [stem], body: jpeg, type: "image/jpeg",
+                                      extraHeaders: ["X-Photocull-Edit-Rotation":
+                                                     String(item.fingerprint.turns)])
                 saved[stem] = item.fingerprint
             } catch is CancellationError {
                 throw CancellationError()
@@ -465,13 +470,15 @@ public struct SyncClient: Sendable {
     }
 
     private func request(_ path: [String], body: Data?, type: String?, offset: Int64? = nil,
-                         method: String? = nil) async throws -> Data {
+                         method: String? = nil,
+                         extraHeaders: [String: String] = [:]) async throws -> Data {
         try Task.checkCancellation()
         let url = path.reduce(origin) { $0.appendingPathComponent($1) }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         if let offset { components.queryItems = [URLQueryItem(name: "offset", value: String(offset))] }
         var req = URLRequest(url: components.url!)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        for (name, value) in extraHeaders { req.setValue(value, forHTTPHeaderField: name) }
         let response: (Data, URLResponse)
         if let body {
             req.httpMethod = method ?? "PUT"

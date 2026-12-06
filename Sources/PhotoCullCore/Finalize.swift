@@ -29,6 +29,14 @@ public struct FinalizeResult: Sendable, Equatable {
     public var trashed: Int
     public var dumped: Int
     public var cropped: Int
+    /// Keeper JPGs archived as their sidecar edit — a crop, tilt or rotation —
+    /// instead of the original bytes. Only a keeper with a RAW takes this path:
+    /// its original JPG goes to the trash and the RAW keeps those pixels
+    /// (docs/CORE-SPEC.md §7).
+    public var archivedEdits: Int
+    /// Edited keepers whose render could not be produced or read: their
+    /// original JPG was archived instead. Reported, never a Finalize failure.
+    public var editFallbacks: Int
     public var dumpFolder: String
     public var retainedFolders: [String]
     /// `date` → source file name (as it was in the inbox) → the name the file
@@ -38,9 +46,11 @@ public struct FinalizeResult: Sendable, Equatable {
     /// different photo that shares its stem.
     public var archivedNames: [String: [String: String]]
     public init(sessions: Int, archived: Int, trashed: Int, dumped: Int, cropped: Int, dumpFolder: String,
+                archivedEdits: Int = 0, editFallbacks: Int = 0,
                 retainedFolders: [String] = [], archivedNames: [String: [String: String]] = [:]) {
         self.sessions = sessions; self.archived = archived; self.trashed = trashed
         self.dumped = dumped; self.cropped = cropped; self.dumpFolder = dumpFolder
+        self.archivedEdits = archivedEdits; self.editFallbacks = editFallbacks
         self.retainedFolders = retainedFolders; self.archivedNames = archivedNames
     }
 }
@@ -113,6 +123,15 @@ public enum Finalize {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
         try sidecar.verify(input)
+        // Keeper JPGs whose archive copy may be their edit, so a host can pick
+        // the stored renders it can trust and plan the matching trash
+        // destinations before anything moves. Every keeper with a RAW is listed:
+        // crop and tilt never reach a host (docs/REMOTE-CULL.md §7), so only the
+        // host's stored renders say which keepers were really edited.
+        let editedStems = Set(pairs.compactMap { pair -> String? in
+            guard pair.raw != nil, session.get(pair.stem) != .reject else { return nil }
+            return pair.stem
+        })
         // Opt-in host policy, under the session lock and before any destination
         // exists: a host that refuses undecided photos, half-arrived sessions or
         // taken destination names aborts here with nothing moved.
@@ -125,7 +144,9 @@ public enum Finalize {
             stems: pairs.map(\.stem) + orphans.map(stem(of:)),
             rejectedNames: pairs.filter { session.get($0.stem) == .reject }
                 .flatMap { [$0.jpg.lastPathComponent] + ($0.raw.map { [$0.lastPathComponent] } ?? []) }
-                + orphans.filter(rejectedOrphan).map { $0.lastPathComponent }))
+                + orphans.filter(rejectedOrphan).map { $0.lastPathComponent },
+            editedKeepers: pairs.filter { editedStems.contains($0.stem) }
+                .map { FinalizeEditedKeeper(stem: $0.stem, jpg: $0.jpg.lastPathComponent) }))
         let archiveURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)).appendingPathComponent(date))
         let dumpURL = canonical(dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date))
         try validateOutputs(input: input.url, outputs: dump ? [archiveURL, dumpURL] : [archiveURL])
@@ -143,29 +164,48 @@ public enum Finalize {
         }
         var plans: [Plan] = [], jobs: [ExportJob] = []
         for pair in pairs {
-            var kind = Plan.Kind.clone, dumpDst: URL?
-            if session.get(pair.stem) == .reject { kind = .reject }
-            else if dump {
-                let dst = try planDestination(for: pair.jpg, in: dumpURL, reservations: &reservations,
-                                              strict: hooks.strictDestinations)
-                let crop = cropMode == .applyCrop ? session.crop(for: pair.stem) : nil
-                let tilt = cropMode == .applyCrop ? session.tilt(for: pair.stem) : 0
-                let turns = cropMode == .applyCrop ? session.quarterTurns(for: pair.stem) : 0
-                if !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0 {
-                    kind = .export(jobs.count)
-                    jobs.append(ExportJob(src: pair.jpg, dst: dst, crop: crop, tilt: tilt, turns: turns))
-                } else { dumpDst = dst }
-            }
+            let rejected = session.get(pair.stem) == .reject
+            let pairEdit = rejected ? nil : edit(in: session, stem: pair.stem)
             var jpgDst: URL?, rawDst: URL?
-            if case .reject = kind {} else if let raw = pair.raw {
+            if !rejected, let raw = pair.raw {
                 let destinations = try planPair(jpg: pair.jpg, raw: raw, in: archiveURL,
                                                 reservations: &reservations, strict: hooks.strictDestinations)
                 jpgDst = destinations.jpg; rawDst = destinations.raw
-            } else {
+            } else if !rejected {
                 jpgDst = try planDestination(for: pair.jpg, in: archiveURL, reservations: &reservations,
                                              strict: hooks.strictDestinations)
             }
-            plans.append(Plan(kind: kind, jpg: pair.jpg, raw: pair.raw, dumpDst: dumpDst, jpgDst: jpgDst, rawDst: rawDst))
+            var dumpDst: URL?, dumpJob: Int?
+            if !rejected, dump {
+                let dst = try planDestination(for: pair.jpg, in: dumpURL, reservations: &reservations,
+                                              strict: hooks.strictDestinations)
+                if cropMode == .applyCrop, let pairEdit {
+                    dumpJob = jobs.count
+                    jobs.append(ExportJob(src: pair.jpg, dst: dst, crop: pairEdit.crop, tilt: pairEdit.tilt,
+                                          turns: pairEdit.turns, target: .dump))
+                } else { dumpDst = dst }
+            }
+            // An edited keeper is archived as the edit only where a RAW keeps
+            // the original pixels. A host that cannot render supplies the
+            // Mac-rendered copy through `archiveEdit` instead; it is asked here,
+            // before the recovery record, so the plan can say which JPGs are
+            // replaced. Only a host's stored renders say which keepers the Mac
+            // really edited — crop and tilt never reach it (§7 of REMOTE-CULL).
+            var editJob: Int?
+            var hostRender: URL?
+            if !rejected, pair.raw != nil {
+                if let pairEdit, hooks.archiveEdit == nil {
+                    editJob = jobs.count
+                    jobs.append(ExportJob(src: pair.jpg, dst: jpgDst!, crop: pairEdit.crop, tilt: pairEdit.tilt,
+                                          turns: pairEdit.turns, target: .edit))
+                } else if let hook = hooks.archiveEdit {
+                    hostRender = hook(pair.stem)
+                }
+            }
+            plans.append(Plan(rejected: rejected, jpg: pair.jpg, raw: pair.raw, dumpDst: dumpDst,
+                              dumpJob: dumpJob, jpgDst: jpgDst, rawDst: rawDst,
+                              editedKeeper: pairEdit != nil && pair.raw != nil, editJob: editJob,
+                              hostRender: hostRender))
         }
         // Raw-only stems are archived, except under the opt-in host policy that
         // moves a RAW-only stem decided `reject` to the trash seam too (§8). A
@@ -184,34 +224,50 @@ public enum Finalize {
         var record: FinalizeRecovery?
         // Never recursively clean claims. An empty-only attempt before a record exists is harmless.
         defer { if record == nil { try? input.removeEmptyChild(claims) } }
+        // Dump exports stage in the dump folder; an archive edit stages in the
+        // claims folder, so the bytes that replace the original never sit in the
+        // archive before the exclusive rename.
         var exportDirectory: FinalizeDirectory?
+        var editDirectory: FinalizeDirectory?
         defer {
             if let stage = exportDirectory {
                 // Only export outputs belong to this cleanup, never claimed originals.
-                for index in jobs.indices { try? stage.unlink(String(index)) }
+                for index in jobs.indices where jobs[index].target == .dump { try? stage.unlink(String(index)) }
                 try? output?.removeEmptyChild(stage, requireVisible: false)
             }
+            if let stage = editDirectory { emptyDirectory(stage, in: claims, requireVisible: false) }
         }
-        if !jobs.isEmpty {
+        if jobs.contains(where: { $0.target == .dump }) {
             let stage = try output!.privateDirectory(".photocull-stage-")
             exportDirectory = stage
-            for i in jobs.indices { jobs[i].stage = stage.url.appendingPathComponent(String(i)) }
+            for index in jobs.indices where jobs[index].target == .dump {
+                jobs[index].stage = stage.url.appendingPathComponent(String(index))
+            }
+        }
+        if jobs.contains(where: { $0.target == .edit }) {
+            let stage = try claims.privateDirectory(".photocull-edit-stage-")
+            editDirectory = stage
+            for index in jobs.indices where jobs[index].target == .edit {
+                jobs[index].stage = stage.url.appendingPathComponent("edit-\(index)")
+            }
         }
         try hooks.boundary?("planned", input.url)
         // Phase 2: fixed-width native workers; drain started jobs after failure.
         let outcomes = exportAllParallel(jobs: jobs, input: input, identities: identities, output: output,
-                                         stage: exportDirectory, hooks: hooks)
+                                         stage: exportDirectory, editStage: editDirectory, hooks: hooks)
         var recoveryPlans: [[String: Any]] = []
         for plan in plans {
             let dumpDestination: URL?
-            if case .export(let i) = plan.kind { dumpDestination = jobs[i].dst } else { dumpDestination = plan.dumpDst }
+            if let i = plan.dumpJob { dumpDestination = jobs[i].dst } else { dumpDestination = plan.dumpDst }
             for (src, dst) in [(Optional(plan.jpg), plan.jpgDst), (plan.raw, plan.rawDst)] {
                 guard let src else { continue }
                 let action: String
-                if case .reject = plan.kind { action = "native Trash" } else { action = "archive" }
+                if plan.rejected { action = "native Trash" } else { action = "archive" }
                 recoveryPlans.append(try recoveryPlan(src, claim: claims.url.appendingPathComponent(src.lastPathComponent),
                                                        destination: dst, dump: src == plan.jpg ? dumpDestination : nil,
-                                                       action: action, identity: identities[src.lastPathComponent]!))
+                                                       action: action, identity: identities[src.lastPathComponent]!,
+                                                       edited: src == plan.jpg
+                                                           && (plan.editJob != nil || plan.hostRender != nil)))
             }
         }
         for (raw, dst) in orphanPlans {
@@ -223,18 +279,17 @@ public enum Finalize {
         try sidecar.verify(input); try archive.verifyVisible(); try output?.verifyVisible()
         do { record = try FinalizeRecovery(directory: input, claims: claims, invocation: invocation, plans: recoveryPlans) }
         catch { throw FinalizeSafetyError("Recovery preparation failed: \(error.localizedDescription); inspect \(input.currentPath)/\(FinalizeRecovery.name) and \(claims.currentPath). No source has been claimed.") }
-        var archived = 0, trashed = 0, dumped = 0, cropped = 0
+        var archived = 0, trashed = 0, dumped = 0, cropped = 0, archivedEdits = 0, editFallbacks = 0
         var archivedNames: [String: String] = [:]
         do {
             // Phase 3 is serial. A failing pair can retain a completed dump/JPG prefix.
-            for plan in plans {
+            for (index, plan) in plans.enumerated() {
                 // An unstarted job receives the original observed encode error, not a placeholder.
-                if case .export(let i) = plan.kind, let error = outcomes[i].error { throw error }
+                if let i = plan.dumpJob, let error = outcomes[i].error { throw error }
                 try sidecar.verify(input)
                 try claim([plan.jpg] + (plan.raw.map { [$0] } ?? []), input: input, claims: claims,
                           identities: identities, sidecar: sidecar, hooks: hooks)
-                switch plan.kind {
-                case .reject:
+                if plan.rejected {
                     for src in [plan.jpg] + (plan.raw.map { [$0] } ?? []) {
                         try hooks.boundary?(src == plan.jpg ? "rejectJPG" : "rejectRAW", claims.url.appendingPathComponent(src.lastPathComponent))
                         try verifyOwned(src, claims: claims, input: input, expected: identities[src.lastPathComponent]!)
@@ -246,15 +301,15 @@ public enum Finalize {
                         try record!.completed(src, at: destination, action: "Trash")
                     }
                     continue
-                case .clone:
-                    if let dst = plan.dumpDst {
-                        try hooks.boundary?("dumpCopy", dst)
-                        try copyClaimed(plan.jpg, to: output!, destination: dst, claims: claims,
-                                        input: input, expected: identities[plan.jpg.lastPathComponent]!, hooks: hooks)
-                        dumped += 1
-                        try record!.completed(plan.jpg, at: dst, action: "dump copy")
-                    }
-                case .export(let i):
+                }
+                if let dst = plan.dumpDst {
+                    try hooks.boundary?("dumpCopy", dst)
+                    try copyClaimed(plan.jpg, to: output!, destination: dst, claims: claims,
+                                    input: input, expected: identities[plan.jpg.lastPathComponent]!, hooks: hooks)
+                    dumped += 1
+                    try record!.completed(plan.jpg, at: dst, action: "dump copy")
+                }
+                if let i = plan.dumpJob {
                     try hooks.boundary?("editedPromotion", jobs[i].dst)
                     try verifyOwned(plan.jpg, claims: claims, input: input, expected: identities[plan.jpg.lastPathComponent]!)
                     try output!.verifyVisible(); try exportDirectory!.verifyVisible()
@@ -262,14 +317,66 @@ public enum Finalize {
                     dumped += 1; cropped += 1
                     try record!.completed(plan.jpg, at: jobs[i].dst, action: "edited dump")
                 }
-                for (src, dst, phase) in [(Optional(plan.jpg), plan.jpgDst, "archiveJPG"), (plan.raw, plan.rawDst, "archiveRAW")] {
-                    guard let src, let dst else { continue }
-                    try hooks.boundary?(phase, dst)
-                    try archiveClaimed(src, to: archive, destination: dst, claims: claims, input: input,
-                                       expected: identities[src.lastPathComponent]!, hooks: hooks)
+                // The keeper JPG. An edited keeper with a RAW is archived as the
+                // edit itself and its original goes to the trash: the RAW is the
+                // only other copy of those pixels (docs/CORE-SPEC.md §7). A host
+                // is asked for every RAW-backed keeper, because only its stored
+                // renders say which keepers the Mac really edited (§7).
+                let jpgDst = plan.jpgDst!, jpgIdentity = identities[plan.jpg.lastPathComponent]!
+                var staged: (name: String, directory: FinalizeDirectory)?
+                var hostRenderFailed = false
+                if let i = plan.editJob {
+                    if outcomes[i].error == nil, let directory = editDirectory {
+                        staged = ("edit-\(i)", directory)
+                    }
+                } else if let render = plan.hostRender {
+                    // A host's stored render: copied into Finalize's own
+                    // staging area first, so the archive only ever receives a
+                    // complete file, and derived data is never consumed.
+                    let name = "render-\(index)"
+                    do {
+                        if editDirectory == nil {
+                            editDirectory = try claims.privateDirectory(".photocull-edit-stage-")
+                        }
+                        try copyRegularFile(render, to: editDirectory!.url.appendingPathComponent(name))
+                        staged = (name, editDirectory!)
+                    } catch {
+                        staged = nil; hostRenderFailed = true  // unreadable render: keep the original
+                    }
+                }
+                if let staged {
+                    try hooks.boundary?("archiveEdit", jpgDst)
+                    try verifyOwned(plan.jpg, claims: claims, input: input, expected: jpgIdentity)
+                    try archive.verifyVisible()
+                    try promoteEditedJPEG(staged.name, in: staged.directory, to: archive, destination: jpgDst,
+                                          modificationTime: jpgIdentity, hooks: hooks)
+                    archived += 1; archivedEdits += 1
+                    archivedNames[plan.jpg.lastPathComponent] = jpgDst.lastPathComponent
+                    try record!.completed(plan.jpg, at: jpgDst, action: "archive edited")
+                    try hooks.boundary?("editedOriginalTrash", claims.url.appendingPathComponent(plan.jpg.lastPathComponent))
+                    try verifyOwned(plan.jpg, claims: claims, input: input, expected: jpgIdentity)
+                    let owned = claims.url.appendingPathComponent(plan.jpg.lastPathComponent)
+                    let destination: URL?
+                    if let handler = hooks.trash { destination = try handler(owned) }
+                    else { destination = try trash(owned) }
+                    trashed += 1
+                    try record!.completed(plan.jpg, at: destination, action: "edited keeper original to Trash")
+                } else {
+                    if plan.editedKeeper || hostRenderFailed { editFallbacks += 1 }
+                    try hooks.boundary?("archiveJPG", jpgDst)
+                    try archiveClaimed(plan.jpg, to: archive, destination: jpgDst, claims: claims, input: input,
+                                       expected: jpgIdentity, hooks: hooks)
                     archived += 1
-                    archivedNames[src.lastPathComponent] = dst.lastPathComponent
-                    try record!.completed(src, at: dst, action: "archive")
+                    archivedNames[plan.jpg.lastPathComponent] = jpgDst.lastPathComponent
+                    try record!.completed(plan.jpg, at: jpgDst, action: "archive")
+                }
+                if let raw = plan.raw, let rawDst = plan.rawDst {
+                    try hooks.boundary?("archiveRAW", rawDst)
+                    try archiveClaimed(raw, to: archive, destination: rawDst, claims: claims, input: input,
+                                       expected: identities[raw.lastPathComponent]!, hooks: hooks)
+                    archived += 1
+                    archivedNames[raw.lastPathComponent] = rawDst.lastPathComponent
+                    try record!.completed(raw, at: rawDst, action: "archive")
                 }
             }
             for (raw, dst) in orphanPlans {
@@ -299,10 +406,14 @@ public enum Finalize {
             try hooks.allMoved?()
             try hooks.boundary?("recordRemoval", input.url.appendingPathComponent(FinalizeRecovery.name))
             try record!.removeOwned()
+            // The edit staging folder is Finalize's own: it must be gone before
+            // the claims folder can be removed.
+            if let editDirectory { emptyDirectory(editDirectory, in: claims) }
             try input.removeEmptyChild(claims)
             let removed = cleanupSessionFolder(input, expected: sidecar.identity.map { .sidecar($0) } ?? .empty)
             return FinalizeResult(sessions: 1, archived: archived, trashed: trashed, dumped: dumped,
                                   cropped: cropped, dumpFolder: dumpURL.path,
+                                  archivedEdits: archivedEdits, editFallbacks: editFallbacks,
                                   retainedFolders: removed ? [] : [input.currentPath],
                                   archivedNames: [date: archivedNames])
         } catch {
@@ -311,9 +422,109 @@ public enum Finalize {
     }
 
     private static func recoveryPlan(_ src: URL, claim: URL, destination: URL?, dump: URL?, action: String,
-                                     identity: FinalizeIdentity) throws -> [String: Any] {
-        ["original": src.path, "claim": claim.path, "archive": destination?.path ?? "", "dump": dump?.path ?? "",
-         "action": action, "identity": try JSONSerialization.jsonObject(with: JSONEncoder().encode(identity))]
+                                     identity: FinalizeIdentity, edited: Bool = false) throws -> [String: Any] {
+        var plan: [String: Any] = ["original": src.path, "claim": claim.path,
+                                   "archive": destination?.path ?? "", "dump": dump?.path ?? "",
+                                   "action": action,
+                                   "identity": try JSONSerialization.jsonObject(with: JSONEncoder().encode(identity))]
+        if edited {
+            // The archive copy is the render; the claimed original follows it to
+            // the trash. Say so where a manual recovery reads the plan.
+            plan["edited"] = true
+            plan["originalAfterArchive"] = "Trash"
+        }
+        return plan
+    }
+
+    /// The sidecar edit of one stem, or nil when it is the identity.
+    private struct Edit {
+        let crop: CropRect?
+        let tilt: Double
+        let turns: Int
+    }
+    private static func edit(in session: Session, stem: String) -> Edit? {
+        let crop = session.crop(for: stem), tilt = session.tilt(for: stem), turns = session.quarterTurns(for: stem)
+        guard !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0 else { return nil }
+        return Edit(crop: crop, tilt: tilt, turns: turns)
+    }
+
+    /// Keeps the original's modification time on its rendered replacement, so
+    /// the archive's stamps and ETags still describe the capture.
+    private static func setModificationTime(_ identity: FinalizeIdentity, on url: URL) throws {
+        var times = [timespec(tv_sec: time_t(truncatingIfNeeded: identity.seconds),
+                              tv_nsec: Int(truncatingIfNeeded: identity.nanos)),
+                     timespec(tv_sec: time_t(truncatingIfNeeded: identity.seconds),
+                              tv_nsec: Int(truncatingIfNeeded: identity.nanos))]
+        guard utimensat(AT_FDCWD, url.path, &times, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw finalizePOSIX("apply the original's modification time to \(url.lastPathComponent)")
+        }
+    }
+
+    /// Copies a regular, non-symlink file Finalize does not own into its own
+    /// staging area. Used for a host's stored render (`FinalizeHooks.archiveEdit`),
+    /// which is derived data and must never be moved out of its folder.
+    private static func copyRegularFile(_ source: URL, to destination: URL) throws {
+        var st = stat()
+        guard lstat(source.path, &st) == 0 else { throw finalizePOSIX("inspect \(source.path)") }
+        guard st.st_mode & S_IFMT == S_IFREG else { throw FinalizeSafetyError("Not a regular file: \(source.path)") }
+        let input = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard input >= 0 else { throw finalizePOSIX("open \(source.path)") }
+        defer { close(input) }
+        let output = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw finalizePOSIX("create \(destination.path)") }
+        var complete = false
+        defer {
+            close(output)
+            if !complete { _ = unlink(destination.path) }
+        }
+        var buffer = [UInt8](repeating: 0, count: 256 * 1024)
+        while true {
+            let n = read(input, &buffer, buffer.count)
+            if n < 0 { if errno == EINTR { continue }; throw finalizePOSIX("read \(source.path)") }
+            if n == 0 { break }
+            var offset = 0
+            while offset < n {
+                let written = buffer.withUnsafeBytes {
+                    write(output, $0.baseAddress!.advanced(by: offset), n - offset)
+                }
+                if written < 0 { if errno == EINTR { continue }; throw finalizePOSIX("write \(destination.path)") }
+                offset += written
+            }
+        }
+        guard fsync(output) == 0 else { throw finalizePOSIX("sync \(destination.path)") }
+        complete = true
+    }
+
+    /// Archives a staged edited JPEG under the original JPG's name. Same volume:
+    /// one exclusive rename, like every other archive move. Cross volume: a
+    /// private copy on the archive's volume, then the exclusive rename, then the
+    /// stage is dropped. The destination is never replaced either way.
+    private static func promoteEditedJPEG(_ name: String, in stage: FinalizeDirectory, to archive: FinalizeDirectory,
+                                          destination: URL, modificationTime: FinalizeIdentity,
+                                          hooks: FinalizeHooks) throws {
+        try setModificationTime(modificationTime, on: stage.url.appendingPathComponent(name))
+        do {
+            try stage.move(name, to: archive, name: destination.lastPathComponent)
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(EXDEV) {
+            let copy = try archive.privateDirectory(".photocull-stage-")
+            defer { try? copy.unlink("copy"); try? archive.removeEmptyChild(copy, requireVisible: false) }
+            try hooks.boundary?("archiveEditCopy", destination)
+            try FileManager.default.copyItem(at: stage.url.appendingPathComponent(name),
+                                             to: copy.url.appendingPathComponent("copy"))
+            try setModificationTime(modificationTime, on: copy.url.appendingPathComponent("copy"))
+            try copy.verifyVisible(); try archive.verifyVisible()
+            try copy.move("copy", to: archive, name: destination.lastPathComponent)
+            try stage.unlink(name)
+        }
+    }
+
+    /// Unlinks every entry of Finalize's own staging folder, then the folder.
+    private static func emptyDirectory(_ directory: FinalizeDirectory, in parent: FinalizeDirectory,
+                                       requireVisible: Bool = true) {
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: directory.url.path) {
+            for name in names { try? directory.unlink(name) }
+        }
+        try? parent.removeEmptyChild(directory, requireVisible: requireVisible)
     }
 
     private static func claim(_ sources: [URL], input: FinalizeDirectory, claims: FinalizeDirectory,
@@ -480,6 +691,7 @@ public enum Finalize {
             let result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil, hooks: hooks)
             total.sessions += result.sessions; total.archived += result.archived; total.trashed += result.trashed
             total.dumped += result.dumped; total.cropped += result.cropped; total.retainedFolders += result.retainedFolders
+            total.archivedEdits += result.archivedEdits; total.editFallbacks += result.editFallbacks
             total.archivedNames.merge(result.archivedNames) { _, new in new }
         }
         total.dumpFolder = folder.path
@@ -530,9 +742,18 @@ public enum Finalize {
         }
     }
     private struct Plan {
-        enum Kind { case reject, clone, export(Int) }
-        let kind: Kind
-        let jpg: URL, raw: URL?, dumpDst: URL?, jpgDst: URL?, rawDst: URL?
+        let rejected: Bool
+        let jpg: URL, raw: URL?
+        let dumpDst: URL?
+        let dumpJob: Int?
+        let jpgDst: URL?, rawDst: URL?
+        /// A non-identity crop/tilt/rotation on a keeper whose RAW keeps the
+        /// original pixels (docs/CORE-SPEC.md §7).
+        let editedKeeper: Bool
+        /// This run renders the edit (`ImagePipeline.export`).
+        let editJob: Int?
+        /// A host's stored, verified render to archive instead of the original.
+        let hostRender: URL?
     }
     private struct ExportJob: Sendable {
         let src: URL, dst: URL
@@ -540,6 +761,13 @@ public enum Finalize {
         let crop: CropRect?
         let tilt: Double
         let turns: Int
+        let target: Target
+        enum Target: Sendable, Equatable {
+            /// A `.applyCrop` dump export (fatal on failure, as always).
+            case dump
+            /// The archive copy of an edited keeper (falls back to the original).
+            case edit
+        }
     }
     private struct ExportOutcome { let error: Error? }
     private final class ExportWork: @unchecked Sendable {
@@ -565,7 +793,8 @@ public enum Finalize {
     }
     private static func exportAllParallel(jobs: [ExportJob], input: FinalizeDirectory,
                                           identities: [String: FinalizeIdentity], output: FinalizeDirectory?,
-                                          stage: FinalizeDirectory?, hooks: FinalizeHooks) -> [ExportOutcome] {
+                                          stage: FinalizeDirectory?, editStage: FinalizeDirectory?,
+                                          hooks: FinalizeHooks) -> [ExportOutcome] {
         guard !jobs.isEmpty else { return [] }
         let work = ExportWork(), queue = OperationQueue()
         queue.qualityOfService = .userInitiated
@@ -578,7 +807,11 @@ public enum Finalize {
                     let job = jobs[index]
                     let exportBody = {
                         try hooks.boundary?("export", job.src)
-                        try input.verifyVisible(); try output?.verifyVisible(); try stage?.verifyVisible()
+                        try input.verifyVisible()
+                        switch job.target {
+                        case .dump: try output?.verifyVisible(); try stage?.verifyVisible()
+                        case .edit: try editStage?.verifyVisible()
+                        }
                         try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
                         #if canImport(ImageIO)
                         try ImagePipeline.export(src: job.src, crop: job.crop, to: job.stage!,

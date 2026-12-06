@@ -287,7 +287,18 @@ func suiteFinalizeFailureChecks() throws {
         let claim = try claims(f)
         expect(error.localizedDescription.contains(claim.path), "error includes exact owned claims")
         bytes(f.input.appendingPathComponent(Session.fileName), metadata, "\(phase) retains sidecar")
-        bytes(f.archive.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) completed prefix JPG")
+        if phase == "editedPromotion" {
+            // A's archive JPG is its crop, and the uncropped original went to the
+            // synthetic Trash first (docs/CORE-SPEC.md §7: a RAW backs it up).
+            bytes(f.trash.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) trashed the uncropped original")
+            let archived = f.archive.appendingPathComponent("A.JPG")
+            let archivedBytes = try Data(contentsOf: archived)
+            expect(archivedBytes != markers["A.JPG"], "\(phase) archived JPG is the rendered edit")
+            let archivedSize = ImagePipeline.orientedPixelSize(url: archived)
+            expect(archivedSize.map { $0.width < 12 || $0.height < 8 } == true, "\(phase) archived edit is the 0.8 crop of 12x8")
+        } else {
+            bytes(f.archive.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) completed prefix JPG")
+        }
         bytes(f.archive.appendingPathComponent("A.RAF"), markers["A.RAF"]!, "\(phase) completed prefix RAW")
         if phase == "orphan" {
             bytes(claim.appendingPathComponent("D.RAF"), markers["D.RAF"]!, "orphan retained owned")
@@ -312,7 +323,12 @@ func suiteFinalizeFailureChecks() throws {
         let events = try Data(contentsOf: journal).split(separator: 10).map {
             try JSONSerialization.jsonObject(with: Data($0)) as! [String: String]
         }
-        expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive" }, "durable progress records precise completed archive path")
+        if phase == "editedPromotion" {
+            expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive edited" }, "durable progress records the archived edit")
+            expect(events.contains { $0["location"] == f.trash.appendingPathComponent("A.JPG").path && $0["action"] == "edited keeper original to Trash" }, "durable progress records the edited keeper's trashed original")
+        } else {
+            expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive" }, "durable progress records precise completed archive path")
+        }
         if phase == "rejectRAW" {
             expect(events.contains { $0["location"] == f.trash.appendingPathComponent("B.JPG").path && $0["action"] == "Trash" }, "native returned Trash path recorded")
         }
