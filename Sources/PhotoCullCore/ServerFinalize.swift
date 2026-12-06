@@ -96,7 +96,8 @@ public enum ServerFinalize {
             rejectOrphanRAWs: true)
         let result: FinalizeResult
         do {
-            // No dump: exports need ImageIO. Keepers keep their own bytes.
+            // No dump: the server Finalize writes no exports. Keepers keep
+            // their own bytes (rendering itself is portable now).
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
                                       dumpOverride: nil, hooks: hooks)
         } catch let error as FinalizeSafetyError where error.lockContention {

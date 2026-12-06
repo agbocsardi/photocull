@@ -144,13 +144,13 @@ func suiteImagePipeline() throws {
 
     // --- export: nil crop → byte-identical copy ---
     let copy1 = tmp.appendingPathComponent("copy-nil.jpg")
-    try ImagePipeline.export(src: srcURL, crop: nil, to: copy1, quality: 0.9)
+    try ImagePipeline.export(src: srcURL, crop: nil, to: copy1)
     checkEqual(try Data(contentsOf: srcURL), try Data(contentsOf: copy1),
                "export with nil crop copies bytes exactly")
 
     // --- export: full-frame crop → byte-identical copy ---
     let copy2 = tmp.appendingPathComponent("copy-full.jpg")
-    try ImagePipeline.export(src: srcURL, crop: .full, to: copy2, quality: 0.9)
+    try ImagePipeline.export(src: srcURL, crop: .full, to: copy2)
     checkEqual(try Data(contentsOf: srcURL), try Data(contentsOf: copy2),
                "export with full-frame crop copies bytes exactly")
 
@@ -158,7 +158,7 @@ func suiteImagePipeline() throws {
     let cropped = tmp.appendingPathComponent("cropped.jpg")
     try ImagePipeline.export(src: srcURL,
                              crop: CropRect(x: 0.25, y: 0.25, w: 0.5, h: 0.5),
-                             to: cropped, quality: 0.9)
+                             to: cropped)
     check(FileManager.default.fileExists(atPath: cropped.path), "cropped export written")
     if let croppedImg = ImagePipeline.load(url: cropped, maxPixel: 10000), let oriented {
         check(croppedImg.width < oriented.width && croppedImg.height < oriented.height,

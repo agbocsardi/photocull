@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotoCullCore
+import PhotoCullImage
 
 struct EditRenderKey: Equatable {
     let source: ObjectIdentifier
@@ -105,21 +106,38 @@ final class EditRenderer: ObservableObject {
                                            isCurrent: @escaping () async -> Bool,
                                            stageObserver: (@Sendable (String) -> Void)?) async -> CGImage? {
         guard await isCurrent() else { return nil }
-        var image = request.source
-        if request.key.quarterTurns != 0 {
-            stageObserver?("quarter")
-            image = ImagePipeline.rotateQuarter(image, turns: request.key.quarterTurns)
-        }
+        stageObserver?("render")
+        let source = request.source
+        // The core renders one fused pass over packed RGBA8, so the display
+        // preview takes the source pixels and the edit geometry only — the
+        // same sampler the export runs, at display resolution.
+        let space = source.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let width = source.width, height = source.height
+        guard width > 0, height > 0,
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: width * 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let buffer = ctx.data
+        else { return nil }
+        ctx.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let edit = Edit(quarterTurns: Int32(request.key.quarterTurns),
+                        tiltDegrees: request.key.cpuTilt,
+                        crop: request.key.crop.map {
+                            Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                        })
+        guard let pixels = try? ImageCore.renderRGBA(
+                Data(bytes: buffer, count: ctx.bytesPerRow * height),
+                width: UInt32(width), height: UInt32(height),
+                stride: ctx.bytesPerRow, edit: edit),
+              let provider = CGDataProvider(data: pixels.data as CFData),
+              let image = CGImage(width: Int(pixels.width), height: Int(pixels.height),
+                                  bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: Int(pixels.width) * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent)
+        else { return nil }
         guard await isCurrent() else { return nil }
-        if request.key.cpuTilt != 0 {
-            stageObserver?("tilt")
-            image = ImagePipeline.rotateToFill(image, degrees: request.key.cpuTilt)
-        }
-        guard await isCurrent() else { return nil }
-        if let crop = request.key.crop {
-            stageObserver?("crop")
-            image = ImagePipeline.crop(image, to: crop) ?? image
-        }
         return image
     }
 }

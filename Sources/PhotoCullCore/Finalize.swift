@@ -580,16 +580,10 @@ public enum Finalize {
                         try hooks.boundary?("export", job.src)
                         try input.verifyVisible(); try output?.verifyVisible(); try stage?.verifyVisible()
                         try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
-                        #if canImport(ImageIO)
                         try ImagePipeline.export(src: job.src, crop: job.crop, to: job.stage!,
-                                                 quality: ImagePipeline.exportQuality,
                                                  tilt: job.tilt, quarterTurns: job.turns)
                         try hooks.boundary?("exported", job.src)
                         try input.verifyVisible(); try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
-                        #else
-                        // Edited exports need ImageIO; no other decoder is assumed.
-                        throw FinalizeSafetyError("Editing crops, tilt and rotation is unsupported on this platform")
-                        #endif
                     }
                     do {
                         #if canImport(Darwin)
