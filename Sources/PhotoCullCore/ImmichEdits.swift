@@ -8,14 +8,18 @@ import Glibc
 import CoreGraphics
 #endif
 
-// ImmichEdits.swift — the rendered "edited keeper" copies the Mac app's Immich
-// hand-off uploads beside the archived originals (docs/REMOTE-CULL.md §10).
+// ImmichEdits.swift — the rendered "edited keeper" JPEGs the Mac app's Immich
+// hand-off uploads in place of the archived originals (docs/REMOTE-CULL.md §10).
 //
 // A session's cropped, tilted or rotated keepers are rendered to JPEG *before*
 // Finalize, while the inbox sidecar still exists, into a derived cache outside
 // the inbox, archive and dump:
 //
 //     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+//
+// The render is what reaches Immich as that photo's JPG, under the archived
+// JPG's own name, so the archive's original JPG stays the only full copy and
+// Immich gets one JPG per photo rather than a second edited one.
 //
 // The dot-folder is the same shape as `.photocull-previews/` and
 // `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and
@@ -218,6 +222,46 @@ public enum ImmichEdits {
         }
         guard st.st_mode & S_IFMT == S_IFDIR else { return }
         try FileManager.default.removeItem(at: folder)
+        rmdir(cacheRoot.path)
+    }
+
+    /// Drops one stem's render once its archived JPG reached Immich in its place
+    /// (§9/§10). The photo's JPG slot is filled, so a later pass must not upload
+    /// the edited frame beside it: Immich dedupes by checksum, not by name, so a
+    /// second upload of that name is a second asset for the same photo.
+    ///
+    /// A missing render is already the desired state, and a symlink is never
+    /// followed. The date's folder (and an empty cache root) goes with its last
+    /// render, like `remove`; a folder with other renders stays.
+    public static func remove(cfg: PCConfig, date: String, stem: String) throws {
+        try FinalizeDirectory.basename(date)
+        // No render can exist under a name that is not one path component, or
+        // that does not fit the host's file-name limit (L2 of the sync API).
+        let stem = stem.uppercased()
+        guard SyncStore.plainComponent(stem), stem.utf8.count <= SyncStore.maxEditStemBytes else {
+            return
+        }
+        let cacheRoot = try root(cfg: cfg)
+        let folder = cacheRoot.appendingPathComponent(date)
+        var st = stat()
+        guard lstat(folder.path, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw finalizePOSIX("inspect Immich edit cache \(folder.path)")
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR else { return }
+        let directory = try FinalizeDirectory(folder)
+        try directory.verifyVisible()
+        let name = SyncStore.editName(stem)
+        var entry = stat()
+        if fstatat(directory.fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard entry.st_mode & S_IFMT == S_IFREG else { return }
+            guard unlinkat(directory.fd, name, 0) == 0 else {
+                throw finalizePOSIX("remove Immich edit \(folder.path)/\(name)")
+            }
+        } else if errno != ENOENT {
+            throw finalizePOSIX("inspect Immich edit \(folder.path)/\(name)")
+        }
+        rmdir(folder.path)
         rmdir(cacheRoot.path)
     }
 

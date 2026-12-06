@@ -200,7 +200,8 @@ enum RemoteCullWiring {
                     try await client.upload(fileAt: item.file,
                                             deviceAssetId: item.deviceAssetId,
                                             fileCreatedAt: item.createdAt,
-                                            fileModifiedAt: item.modifiedAt)
+                                            fileModifiedAt: item.modifiedAt,
+                                            filename: item.filename)
                 })
         }
         RemoteCull.shared.hooks = .init(
