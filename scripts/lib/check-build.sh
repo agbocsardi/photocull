@@ -1,6 +1,10 @@
 # Sourced by run-checks.sh. All binaries, modules and compiler caches are local
 # to the checkout. No files in a run's disposable OUT are build inputs.
 build_package() {
+  # PhotoCullCore links image-core's Rust staticlib; build it first (a cargo
+  # no-op when nothing changed). A bare `swift build` on a fresh checkout fails
+  # at link time instead: "library 'photocull_image' not found".
+  "$ROOT/scripts/build-image-core.sh"
   # Swift Build in Swift 6.4's Command Line Tools rebuilt the app on the
   # second invocation after a clean build. Use SwiftPM's incremental native backend.
   local pm=(--package-path "$ROOT" -c debug --build-system native

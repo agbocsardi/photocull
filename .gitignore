@@ -1,4 +1,7 @@
 .build/
+# Cargo's own output, if someone runs cargo directly in image-core/.
+# scripts/build-image-core.sh builds into the ignored .build/ instead.
+image-core/target/
 *.o
 *.d
 *.dia

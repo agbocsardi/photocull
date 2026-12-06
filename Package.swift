@@ -15,6 +15,23 @@ let appProducts: [Product] = []
 let appTargets: [Target] = []
 #endif
 
+// image-core is a Rust staticlib (docs/IMAGE-PIPELINE.md §4). A fixed path
+// relative to the package root keeps the manifest free of absolute paths, so
+// the Mac app, the Linux server and the Docker build all link the same library.
+// scripts/build-image-core.sh produces it; a bare `swift build` on a fresh
+// checkout fails at link time with "library 'photocull_image' not found".
+let imageCoreDirectory = Context.packageDirectory + "/.build/image-core/lib"
+
+// Rust's std staticlib needs libpthread/dl/m on Linux; macOS gets -lSystem -lc
+// -lm, which Swift links anyway (cargo ... --print native-static-libs).
+#if os(Linux)
+let imageCoreLinuxLibraries: [LinkerSetting] = [
+    .linkedLibrary("pthread"), .linkedLibrary("dl"), .linkedLibrary("m"),
+]
+#else
+let imageCoreLinuxLibraries: [LinkerSetting] = []
+#endif
+
 let package = Package(
     name: "PhotoCull",
     platforms: [.macOS(.v14)],
@@ -40,8 +57,20 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"6.0.0"),
     ],
     targets: [
+        // The C ABI of image-core as a Swift module. Its header is a symlink to
+        // image-core/include/photocull_image.h, so there is one source of truth
+        // and no copy to keep in sync. Unsafe flags are allowed in a root package.
+        .target(name: "CPhotoCullImage",
+                linkerSettings: [
+                    .unsafeFlags(["-L", imageCoreDirectory]),
+                    .linkedLibrary("photocull_image"),
+                ] + imageCoreLinuxLibraries),
+        // Swift wrapper over the C ABI: Data in, Data out, typed errors.
+        .target(name: "PhotoCullImage", dependencies: ["CPhotoCullImage"],
+                swiftSettings: [.swiftLanguageMode(.v5)]),
         .target(name: "PhotoCullCore",
                 dependencies: [
+                    "PhotoCullImage",
                     .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
                 ],
                 swiftSettings: [.swiftLanguageMode(.v5)]),

@@ -127,7 +127,7 @@ larger files.
 image-core/            Rust workspace member (Cargo.lock committed, built with --locked)
   src/lib.rs           pure Rust API: probe, preview, render (bytes in, bytes out)
   src/ffi.rs           extern "C" layer, cbindgen → include/photocull_image.h (committed)
-Sources/CPhotoCullImage/   module.modulemap + header (system/binary target)
+Sources/CPhotoCullImage/   C target: include/photocull_image.h (symlink to image-core's) + empty .c
 Sources/PhotoCullImage/    Swift wrapper: Data in, Data out, typed errors
 Sources/PhotoCullCore/     PreviewStore / ImagePipeline.export call PhotoCullImage
 ```
@@ -144,7 +144,9 @@ directory fds, `O_NOFOLLOW`, identity re-checks) stays in Swift exactly as
 - `pc_free(buf)`. Every call is thread-safe. The Swift wrapper bounds concurrency
   (the server uses 2 render workers; preview warm-up keeps today's 3).
 
-**Linking options**, in order of preference:
+**Linking options** (shipped: option 2, `scripts/build-image-core.sh` into
+`.build/image-core/lib`, linked by the `CPhotoCullImage` C target; options 1 and 3 remain
+alternatives):
 
 1. **Static library + `binaryTarget(path:)` artifact bundle.** SE-0482 (Swift 6.2)
    added static-library artifact bundles on Linux. The Docker stage builds the crate, then

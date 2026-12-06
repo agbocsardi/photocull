@@ -25,7 +25,7 @@ libraries only.
 - [x] P1-raw: `src/raw.rs` — RAF header plus TIFF IFD walk (IFD0 chain, SubIFDs, EXIF
   IFD, 0x0201/0x0202, RW2 0x002E, Compression 6/7 strips), largest candidate, IFD0
   orientation, bounds-checked and capped
-- [ ] P1-plumbing: `scripts/build-image-core.sh` (host / universal macOS / Linux),
+- [x] P1-plumbing: `scripts/build-image-core.sh` (host / universal macOS / Linux),
   `Package.swift` C target + `PhotoCullImage` Swift wrapper (Data in, Data out, typed
   errors), test.sh/check-all.sh and build-app.sh hooks, Dockerfile Rust stage,
   release.yml, `docs/DEVELOPMENT.md`
@@ -41,6 +41,11 @@ libraries only.
 - [ ] P2-edits: `ImagePipeline.export` → `pc_render`; Finalize `.applyCrop` and
   `ImmichEdits.render` portable (Linux `unsupportedPlatform` paths gone); `EditRenderer`
   → `pc_render_rgba`; `coverScale` from the core; `renderVersion` in the C2 edit fingerprint
+
+- Note for P2-previews/P2-edits: `scripts/lib/check-build.sh` builds Core and the app
+  checks with raw `swiftc` and links `libPhotoCullCore.a` without
+  `-L .build/image-core/lib -lphotocull_image`; the first Swift import of `PhotoCullImage`
+  must add those flags there (and `-I` for the C module).
 
 ## Phase 3 — phone edits
 - [ ] P3-api: REMOTE-CULL §3 `crop`/`tilt` changes with stamps, `DecisionSync` for all
