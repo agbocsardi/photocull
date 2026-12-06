@@ -136,8 +136,10 @@ extension CullServer {
     private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend,
                                   upload: Bool, finalize: (any SessionFinalizer)?) {
         router.get("api/health") { _, _ in
-            try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
-                                            upload: upload))
+            // §9: only a host with the Immich hand-off answers with the field.
+            let immich = await finalize?.immichHealth()
+            return try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
+                                                   upload: upload, immich: immich))
         }
 
         router.get("api/sessions") { _, _ in

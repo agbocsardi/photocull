@@ -94,6 +94,14 @@ public protocol SessionFinalizer: Sendable {
     /// what moved (the folder itself is gone afterwards). Validates `date`
     /// itself, like every other backend call.
     func finalize(date: String) async throws -> SessionSummary
+
+    /// The Immich hand-off's queue depth, when this host has one (§9). A host
+    /// without one returns nil, and `GET /api/health` omits the field (§3).
+    func immichHealth() async -> ImmichHealth?
+}
+
+public extension SessionFinalizer {
+    func immichHealth() async -> ImmichHealth? { nil }
 }
 
 /// One upload request's destination. Owned by one request; blocking writes.
