@@ -46,8 +46,9 @@ struct ImmichSettingsSection: View {
     private var config: some View {
         VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
             Text("Immich").font(Typo.headline).foregroundStyle(Palette.label)
-            Text("After Finalize, send this session’s keepers (JPG and RAW originals, plus a rendered "
-                 + "copy of edited keepers) to your own Immich. Nothing is deleted or moved.")
+            Text("After Finalize, send this session’s keepers (JPG and RAW originals) to "
+                 + "your own Immich. A keeper you cropped, tilted or rotated goes as its edited "
+                 + "JPG instead of the original JPG. Nothing is deleted or moved.")
                 .font(Typo.caption)
                 .foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)

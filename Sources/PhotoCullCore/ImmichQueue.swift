@@ -180,20 +180,31 @@ public enum ImmichQueue {
     /// One asset of a finalized date, in upload order (§9).
     public struct UploadItem: Sendable, Equatable {
         public enum Kind: Sendable, Equatable {
-            /// A JPG or RAW in `archive/<date>/`.
+            /// A JPG or RAW in `archive/<date>/`, or the archived JPG a render
+            /// stands in for after a fallback.
             case original
-            /// A render from `.photocull-edits/<date>/` (§7).
+            /// A render from `.photocull-edits/<date>/` (§7), sent in the place
+            /// of the photo's JPG.
             case edit
         }
 
         public var file: URL
         public var kind: Kind
-        /// PhotoCull's stable id for the asset: the uppercased stem, or
-        /// `<STEM>-EDIT` for a render.
+        /// PhotoCull's stable id for the asset: the uppercased stem. An edited
+        /// keeper keeps its photo's id, because it *is* that photo's JPG here.
         public var deviceAssetId: String
+        /// The name Immich stores the asset under; nil keeps `file`'s own name.
+        /// An edited keeper is sent under its archived JPG's name, so it sits
+        /// next to the RAW as the photo's JPG instead of as a second copy.
+        public var filename: String?
+        /// The archived JPG a render replaces, sent instead when the render is
+        /// missing, unreadable or refused for good.
+        public var fallback: URL?
 
-        public init(file: URL, kind: Kind, deviceAssetId: String) {
+        public init(file: URL, kind: Kind, deviceAssetId: String,
+                    filename: String? = nil, fallback: URL? = nil) {
             self.file = file; self.kind = kind; self.deviceAssetId = deviceAssetId
+            self.filename = filename; self.fallback = fallback
         }
     }
 
@@ -203,15 +214,18 @@ public enum ImmichQueue {
     }
 
     /// What to upload for one finalized date: its archived originals in §9's
-    /// order, with each capture's rendered edit (a keeper the owner had
-    /// cropped, tilted or rotated on the Mac) right after that capture's own
-    /// files.
+    /// order, with an edited keeper's render in the place of that photo's JPG.
     ///
-    /// A render is only sent for a stem the archive holds as a keeper with
+    /// A render is only used for a stem the archive holds as a keeper with
     /// exactly one JPG: a server Finalize never renames a destination, but a
     /// name placed by hand must not attach an edit to a different photo, and a
-    /// rejected stem has no archived original at all. Such a render is skipped
-    /// and logged, never uploaded alone; `trash/` is never read.
+    /// rejected stem has no archived original at all. The render goes up under
+    /// that JPG's own name and id, so the photo reaches Immich as exactly two
+    /// assets — the edited JPG and the RAW. The archived JPG stays on the item as
+    /// `fallback`, so a render that cannot be uploaded is replaced by it: for a
+    /// keeper with a RAW that JPG is the render itself (`CORE-SPEC.md` §7), for a
+    /// JPG-only keeper the original frame. A render with no JPG of its stem
+    /// is skipped and logged, never uploaded alone; `trash/` is never read.
     public static func uploads(cfg: PCConfig, date: String,
                                log: (String) -> Void) throws -> [UploadItem] {
         let originals = try originals(cfg: cfg, date: date)
@@ -237,13 +251,15 @@ public enum ImmichQueue {
         }
         var items: [UploadItem] = []
         var attached = Set<String>()
-        for (index, file) in originals.enumerated() {
+        for file in originals {
             let photoStem = stem(of: file)
-            items.append(UploadItem(file: file, kind: .original, deviceAssetId: photoStem))
-            let lastOfStem = index + 1 == originals.count || stem(of: originals[index + 1]) != photoStem
-            guard lastOfStem, let edit = edits[photoStem] else { continue }
-            guard jpgCounts[photoStem] == 1 else { continue }
-            items.append(UploadItem(file: edit, kind: .edit, deviceAssetId: photoStem + "-EDIT"))
+            let isJPG = jpgExts.contains(file.pathExtension.uppercased())
+            guard isJPG, jpgCounts[photoStem] == 1, let edit = edits[photoStem] else {
+                items.append(UploadItem(file: file, kind: .original, deviceAssetId: photoStem))
+                continue
+            }
+            items.append(UploadItem(file: edit, kind: .edit, deviceAssetId: photoStem,
+                                    filename: file.lastPathComponent, fallback: file))
             attached.insert(photoStem)
         }
         for stem in edits.keys.sorted() where !attached.contains(stem) {

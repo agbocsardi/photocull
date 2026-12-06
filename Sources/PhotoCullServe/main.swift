@@ -86,7 +86,7 @@ func run(_ options: ServeOptions) async throws {
     let server = CullServer()
     // Edits rendered here are the hand-off's to upload, so only a host without
     // one deletes them as part of the finalize cleanup (§7/§9). A host with a
-    // hand-off renders them itself, from the sidecar it finalizes (§8).
+    // hand-off renders them itself, from the authoritative sidecar it finalizes (§8).
     let core = CoreFinalizer(cfg: library.cfg, keepsEditsForImmich: handoff != nil, log: log)
     let finalizer: any SessionFinalizer = handoff.map { ImmichFinalizer(base: core, handoff: $0) } ?? core
     // Both once, at startup: the retention sweep and the listener.

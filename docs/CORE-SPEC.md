@@ -131,6 +131,31 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    folder. With `.original` copy bytes; with `.applyCrop` and a non-full-frame crop,
    write a re-encoded cropped JPEG via `ImagePipeline.export` (image-core, so a Linux
    host renders the same bytes) and count it in `cropped`.
+   **Except an edited keeper that has a RAW** — a sidecar crop that is not
+   full-frame, a non-zero tilt, or a non-zero rotation. This is the archive rule,
+   independent of `dump`/`cropMode` (those decide the dump copy only). The archive
+   then gets the *edited* JPEG under the original JPG's name, and the **uncropped
+   original JPG goes to the trash**: the RAW keeps those pixels, so the owner asked for one
+   keeper, not the original twice. The edit is the same `ImagePipeline.export`
+   render (image-core q95, byte-identical on macOS and Linux), written into Finalize's own
+   staging folder inside the claims directory and then exclusive-renamed into the archive
+   (never replacing a destination; its JPG and RAW share the existing `_2` suffix
+   on a collision). It carries the original's EXIF (Orientation reset to 1,
+   ImageWidth/ImageLength/PixelXDimension/PixelYDimension set to the render's, thumbnail
+   dropped), its source ICC profile, and its file modification time, while the access time
+   is left alone. It counts in `archived` and `archivedEdits`; its original counts in `trashed`.
+   A render that cannot be produced, cannot preserve EXIF (`requireMetadata: true`:
+   if the source carried EXIF that image-core had to drop whole, fail rather than
+   replacing the original with a metadata-less re-encode), or has no usable stored
+   render when `FinalizeHooks.archiveEdit` is supplied keeps the original JPG, counts
+   in `editFallbacks`, and never fails the run — including the jobs after it: only a
+   failed **dump** export stops admitting new exports, an edit failure is one photo's fallback.
+   **A JPG-only edited keeper is archived unchanged**: nothing would back up a
+   replacement.
+   The recovery record's per-source plan says `plannedEditedJPEG` /
+   `plannedOriginalAfterArchive: "Trash"` when this run means to archive the
+   render; it is a plan, so a fallback shows up in the journal (a plain `archive`
+   action) rather than in the record.
 4. Orphan RAWs → archive, whatever their decision. (A host may opt in to sending a
    RAW-only stem decided `reject` to its trash seam instead; the Mac never does.)
 5. `FinalizeHooks.allMoved` runs once every move succeeded, before the cleanup below;
@@ -152,10 +177,10 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 run a **different policy** on the same machinery (undecided and still-arriving photos
 refused under the lock, destination collisions refused instead of `_2` in the trash as
 well as in the archive, rejected orphan RAWs trashed, a durable finalized marker
-written between the last move and the cleanup; `ServerFinalize.swift`,
-`docs/REMOTE-CULL.md` §8). Do not "simplify" that wrapper back to the Mac's behaviour:
-the defaults above are what the Mac needs and the hook-free path must keep them
-exactly.
+written between the last move and the cleanup, and `archiveEdit` supplying a stored
+render instead of rendering one; `ServerFinalize.swift`, `docs/REMOTE-CULL.md` §8).
+Do not "simplify" that wrapper back to the Mac's behaviour: the defaults above are
+what the Mac needs and the hook-free path must keep them exactly.
 
 `runMulti`: single dump folder named by `dumpFolderName(dates:)` =
 sorted first date for one date, else `"<first> to <last>"`.
@@ -167,15 +192,18 @@ on every host and calls image-core (`PhotoCullImage`, docs/IMAGE-PIPELINE.md §4
 rest is ImageIO/CoreGraphics display machinery, behind `#if canImport(ImageIO)` and
 macOS-only.
 
-- `export(src:crop:to:tilt:quarterTurns:)`: nil or full-frame crop and a zero tilt and
-  rotation → byte copy (`FileManager.copyItem`). Otherwise read the source bytes, hand
-  them with the edit to `ImageCore.render`, and write the returned JPEG to `dst`.
+- `export(src:crop:to:tilt:quarterTurns:requireMetadata:)`: nil or full-frame crop and a
+  zero tilt and rotation → byte copy (`FileManager.copyItem`). Otherwise read the source
+  bytes, hand them with the edit to `ImageCore.render`, and write the returned JPEG to `dst`.
   Order: quarter turns → tilt → crop. Quality and the metadata policy are the core's,
   not Swift's: exports are q95 4:2:0, EXIF is carried with Orientation reset to 1 and
   ImageWidth/ImageLength/PixelXDimension/PixelYDimension rewritten to the output size
   (a thumbnail is dropped, and an EXIF that cannot be made truthful is dropped whole),
-  and the source ICC profile is copied verbatim. Byte-identical on macOS and Linux,
-  and the same render `ImmichEdits.render` writes (the server's Finalize moves originals only).
+  and the source ICC profile is copied verbatim. With `requireMetadata: true` — Finalize's
+  archive copy, §7 — a source JPEG that carried EXIF whose EXIF was dropped whole fails
+  instead of replacing the original with a metadata-less re-encode; dump and Immich
+  exports leave it off. Byte-identical on macOS and Linux, and shared by Finalize's
+  archive edits, `.applyCrop` dumps and `ImmichEdits.render`.
 - `coverScale(width:height:degrees:)`: the core's `ImageCore.coverScale`. The GPU live
   tilt (`ImagePane.liveTiltImage`), the crop overlay and the exporter share it.
 - `load(url:maxPixel:)`: `CGImageSourceCreateThumbnailAtIndex` with

@@ -302,9 +302,10 @@ settings. The server is designed for one source library per data root.
   `image/jpeg`, at most 64 MiB and structurally checked like a preview but with
   dimensions up to 65535 px (it is the full-resolution export, not a preview).
   The stem must be a photo the manifest declares a `jpg` for; anything else is a
-  404. A stem longer than 246 UTF-8 bytes is a 400: `<STEM>-edit.jpg` would not
-  fit a 255-byte file-name component, so that photo can store only originals
-  (the Mac skips its edit; §7). Returns 204, is refused with 409
+  404. A stem longer than 245 UTF-8 bytes is a 400: `<STEM>-edit.json` (the
+  render's fingerprint, stored beside `<STEM>-edit.jpg`) would not fit a
+  255-byte file-name component, so that photo can store only originals (the Mac
+  skips its edit; §7). Returns 204, is refused with 409
   `"finalized": true` once the date was finalized, and replaces this stem's
   previous render atomically. Stored at
   `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, outside the inbox. The
@@ -312,13 +313,19 @@ settings. The server is designed for one source library per data root.
   cannot land after a server-side Finalize's in-lock check; another writer
   holding that lock is the existing 409 `locked`.
   This upload is compatibility-only: a server that renders its own edits at
-  Finalize (§8) overwrites the stem's render with its own at the authoritative
-  sidecar and drops the ones it does not reproduce, so a Mac-uploaded render
-  never decides what reaches Immich. Keep sending it — an older server that does
-  not render still needs it.
+  Finalize (§8) renders from its authoritative sidecar and drops renders it does
+  not reproduce, so a Mac-uploaded render never overrides a newer edit or clear.
+  Keep sending it — an older server that does not render still needs it.
+  **Render fingerprint.** `X-Photocull-Edit-Rotation: 0…3` is the quarter-turn
+  count the Mac rendered the photo with; anything else is a 400. It is stored
+  beside the JPEG, after it, as `<STEM>-edit.json` (`{"rotation":n}`), and
+  replaces an older fingerprint atomically; a PUT without the header drops any
+  existing fingerprint rather than let it describe a newer render. Older servers
+  that cannot render themselves check it against the session rotation before
+  archiving a stored render.
 - **DELETE S/edits/{stem}** — withdraws that render: the photo's edit returned
   to the identity, or it was decided `reject`. Returns 204, also when nothing
-  was stored — including a stem longer than 246 bytes, whose render name could
+  was stored — including a stem longer than 245 bytes, whose render name could
   never exist; 409 `"finalized": true` once the date was finalized like every
   other write here, and 409 `locked` while another writer holds the session
   folder lock, which it takes like the PUT.
@@ -506,24 +513,29 @@ verified copy.
 
 ### Edited keepers travel through the server
 
-A home-server owner finalizes on the server, which renders the edited keepers
-itself from its own sidecar at Finalize time (§8) and hands them on to Immich
-with the originals (§9). Crop, tilt and rotation reach it through the same
-`POST …/changes` reconcile below (§3), so the sidecar the server finalizes is
+A home-server owner finalizes on the server, which renders edited keepers
+itself from its own sidecar at Finalize time (§8) using the portable image core
+(`image-core`). Crop, tilt and rotation reach it through the same
+`POST …/changes` reconcile above (§3), so the sidecar the server finalizes is
 the authoritative edit set — a phone edit made after the last Mac pass is
-rendered too.
+rendered too. In the archive, a RAW-backed edited keeper's JPG is replaced by
+that render and its uncropped original goes to `trash/<date>/` (§8), while a
+JPG-only keeper keeps its original in the archive because nothing backs up a
+replacement. In Immich (§9), the edited JPEG goes up in place of that photo's
+JPG under the original JPG's name, so the photo is exactly two assets (edited
+JPG + RAW) and never a second JPG.
 
 The Mac's own render pass is **compatibility only** now: an older server that
 does not render stores the Mac's upload and uses it, so the pass keeps working
-for one release. A server that renders its own edits ignores the Mac's uploads
-and overwrites them at Finalize (§8); the Mac does not have to stop sending
-them. The pass also does not need the server to hold the same crop: when the two
-agree on stamps the server already has it, and when the phone edited a keeper
-the Mac pulled that edit before this pass (§7 "Decisions travel both ways").
+for one release. A server that renders its own edits renders from its
+authoritative sidecar at Finalize (§8) and supersedes whatever the Mac uploaded;
+the Mac does not have to stop sending them. The pass also does not need the
+server to hold the same crop: when the two agree on stamps the server already
+has it, and when the phone edited a keeper the Mac pulled that edit before this
+pass (§7 "Decisions travel both ways").
 
-So a cropped, tilted or rotated keeper is rendered on the Mac during the same
-sync pass, uploaded to the server, and — on a server that does not render
-itself — uploaded from there to Immich after the server's Finalize (§9):
+So a cropped, tilted or rotated keeper is still rendered on the Mac during the
+same sync pass and uploaded to the server for compatibility with older servers:
 
 - **What the Mac renders.** For every photo the manifest declares with a JPG,
   whose local sidecar decision is not `reject` and whose edit is not the
@@ -532,8 +544,8 @@ itself — uploaded from there to Immich after the server's Finalize (§9):
   through `ImmichEdits`/`ImagePipeline.export` — image-core's q95 export, the
   same bytes the server would write and the same render §10 uploads directly. A
   RAW-only stem has no decodable source and is skipped, a render for a photo
-  that is not a keeper is never made, and a stem longer than 246 UTF-8 bytes is
-  skipped because `<STEM>-edit.jpg` would exceed the host's 255-byte file-name
+  that is not a keeper is never made, and a stem longer than 245 UTF-8 bytes is
+  skipped because `<STEM>-edit.json` would exceed the host's 255-byte file-name
   limit (§3) — that photo syncs only its originals.
 - **Re-render only on a change.** The pass keeps a cheap fingerprint per date in
   `<parent of inbox>/.photocull-sync/<digest>/<date>.edits.json`: the crop
@@ -559,7 +571,10 @@ itself — uploaded from there to Immich after the server's Finalize (§9):
 - **Derived data.** Edits are a render of the originals, exactly like previews:
   a failed render or upload is reported in the pass's progress text, retried by
   the next pass, and never fails the pass or withholds the safe-to-wipe badge.
-  The badge's required files are still the session's JPGs and RAWs only.
+  The badge's required files are still the session's JPGs and RAWs only. The
+  server's Finalize archives a RAW-backed edited keeper's render under the
+  original JPG's name (§8); the fingerprint stored with it is what lets that
+  Finalize tell a current render from a stale one.
 
 The server stores manifests, per-file lock files, partials and verification
 records under `<parent of inbox>/.photocull-incoming/<date>/` on the same
@@ -629,7 +644,8 @@ nothing:
   treats undecided as keep: a phone-driven Finalize must not archive photos the
   owner never looked at.
 - 409 `collision`: a destination name is already taken in `archive/<date>/`, or
-  a name this run would put in `trash/<date>/` is already there. The Mac
+  a name this run would put in `trash/<date>/` is already there — rejects, and
+  the original JPG of a keeper whose stored render this run verified. The Mac
   suffixes `_2` while the owner watches; a host has nobody to ask, so it refuses
   — silently renaming an archived photo would be worse.
 - 409 `locked`: another Finalize owns the session lock. Retry later.
@@ -669,7 +685,8 @@ resumable session; the date stays finalized for uploads either way.
 What moves, where, and with what guarantees:
 
 - Keepers — whole JPG+RAW pairs, and kept orphan RAWs — →
-  `<data root>/archive/<date>/`, byte for byte. Rejects, their RAWs and rejected
+  `<data root>/archive/<date>/`, byte for byte, except the JPG of an edited
+  keeper with a RAW (next bullet). Rejects, their RAWs and rejected
   orphan RAWs → `<data root>/trash/<date>/`; Linux has no Trash, so the server
   owns one, and `--trash-retention-days` (§6) decides how long it lives. The two
   policies differ on RAW-only stems: the Mac archives an orphan RAW whatever its
@@ -678,6 +695,19 @@ What moves, where, and with what guarantees:
   leaves an empty `archive/<date>/` behind. `<data root>` is the inbox's parent,
   exactly like `.photocull-incoming/` and `.photocull-previews/`, so DEV writes
   under the dev root.
+- **An edited keeper's JPG (with a RAW)** is rendered by the server's Finalize
+  itself from the authoritative sidecar (crop, tilt and rotation shared through
+  §3/§7) using the portable image core (`ImagePipeline.export`, `requireMetadata:
+  true`, byte-identical to the Mac — `CORE-SPEC.md` §7/§8). The render is staged
+  inside Finalize's claims folder, exclusive-renamed into `archive/<date>/`
+  under the original JPG's name with the original's EXIF (Orientation 1, updated
+  dimensions) and file modification time, and the uncropped original JPG joins
+  this run's trash moves (`trash/<date>/`, pre-checked for collisions before
+  anything moves). A render that fails or cannot preserve EXIF leaves the
+  original JPG in the archive, logs the reason and fallback count, and never
+  fails the Finalize — a hosted archive always has a JPG. JPG-only edited
+  keepers keep their original JPG in `archive/<date>/` exactly as they do on the
+  Mac, because no RAW backs up those pixels.
 - The moves are the Mac's: the same session lock (`flock`), claims directory,
   per-file identity checks, exclusive renames that never replace a destination,
   recovery record and progress journal, plus one destination inventory per run.
@@ -693,31 +723,26 @@ What moves, where, and with what guarantees:
   has to upload it: the hand-off removes it after every asset of the date was
   confirmed or the date was dropped, and a host with no hand-off deletes it here.
   It is derived data either way — losing it costs the edited copy, never a photo.
-- **Edited keepers.** A host with the §9 hand-off configured renders them itself,
-  from the same authoritative sidecar it finalizes (a phone crop or tilt is in
-  it through §3/§7). Every non-rejected JPG whose crop is not full-frame, tilt
-  is non-zero or rotation is non-zero (`ImmichEdits.plan`, the Mac's own rule)
-  is rendered under the session lock, after every refusal check has passed and
-  before any photo moves — from the exact locked sidecar and inbox JPG —
-  straight into `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg` through
-  `ImagePipeline.export` — image-core's q95 export, byte-identical on
-  every host (§8 of `CORE-SPEC.md`). After the moves it prunes renders for
-  stems that no longer carry an edit and re-keys the surviving ones to the
-  archive names Finalize reported (`ImmichEdits.rekey`), so a `_2` collision
-  suffix cannot attach an edit to another photo: the server's own render
-  supersedes whatever the Mac uploaded for the same stem, and a keeper that no
-  longer has an edit leaves none behind. A render that fails — an unreadable
-  JPG keeper, a stem longer than 246 UTF-8 bytes, a folder it cannot write — is
-  logged and skipped as derived data: if a Mac-uploaded render for that stem is
-  already there it is kept; otherwise the originals upload without it, and the
-  finalize always goes on. A date whose finalize is refused never renders and
-  never touches `.photocull-edits/<date>/`. Without a hand-off nothing is
-  rendered at all.
-- No crop, tilt or rotation is applied to the archived bytes, and no
-  `dump`/exports are written. Keepers keep their own bytes; the rendered edit is
-  a separate asset beside them (§9), never a replacement. Nothing deletes or
-  evicts Mac files here, and nothing deletes `archive/<date>/` either: those
-  keepers are the durable second copy, and §9 only reads them.
+- **Edited keepers for Immich.** A host with the §9 hand-off configured renders
+  edited keepers into `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`
+  under the session lock, after every refusal check has passed and before any
+  photo moves — from the exact locked sidecar and inbox JPG — through
+  `ImagePipeline.export` (image-core's q95 export, byte-identical on every host,
+  §8 of `CORE-SPEC.md`). After the moves it prunes renders (and any Mac
+  fingerprints) for stems that no longer carry an edit and re-keys the surviving
+  ones to the archive names Finalize reported (`ImmichEdits.rekey`), so a `_2`
+  collision suffix cannot attach an edit to another photo: the server's own
+  render supersedes whatever the Mac uploaded for the same stem, and a keeper
+  that no longer has an edit leaves none behind. A render that fails — an
+  unreadable JPG keeper, a stem longer than 246 UTF-8 bytes, a folder it cannot
+  write — is logged and skipped as derived data: if a Mac-uploaded render for
+  that stem is already there it is kept; otherwise the archived JPG uploads
+  without an edit, and the finalize always goes on. A date whose finalize is
+  refused never renders and never touches `.photocull-edits/<date>/`. Without a
+  hand-off nothing is rendered into `.photocull-edits/`.
+- No `dump`/exports are written. Nothing deletes or evicts Mac files here, and
+  nothing deletes `archive/<date>/` either: those keepers are the durable second
+  copy, and §9 only reads them.
 
 ## 9. Immich upload (library and server hand-off)
 
@@ -749,11 +774,12 @@ when the user already has those bytes. `created` (201) and `duplicate` are both
 success, so repeating an upload is safe. The client does no decoding and no
 metadata edits.
 
-Uploads arrive as **separate assets**: JPG and RAW go up with the same capture
-timestamps, but Immich v3 has no automatic RAW+JPG stacking — only the manual
-`/api/stacks` CRUD. Grouping a capture is a documented follow-up, deliberately
-not in the client (and not in the server hand-off below, which has no asset ids
-to group by).
+Uploads arrive as **separate assets**: a capture's JPG and RAW go up with the
+same capture timestamps, but Immich v3 has no automatic RAW+JPG stacking — only
+the manual `/api/stacks` CRUD. An edited keeper's JPG asset is its render, not
+the archived original (§9, §10). Grouping a capture is a documented follow-up,
+deliberately not in the client (and not in the server hand-off below, which has
+no asset ids to group by).
 
 An upload follows its caller's task. Cancelling it aborts the HTTP transfer,
 deletes the spool file and frees its slot at once, and throws
@@ -784,30 +810,47 @@ followed or uploaded. `fileCreatedAt` and
 reader on Linux, and Immich re-reads the original's metadata anyway.
 `deviceAssetId` is the uppercased stem.
 
-A keeper the owner cropped, tilted or rotated also carries a rendered edit,
-uploaded as one more asset right after that capture's own files (§7):
-`<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, `deviceAssetId`
-`<STEM>-EDIT`. The server's Finalize renders and names it itself (§8), so the
-render describes the sidecar the date was finalized from and is already on its
-archive name; a Mac-uploaded render for the same stem is overwritten by the
-server's, and any Mac render the server did not reproduce is gone — the server's
-edit set is the authoritative one. Immich v3 has no `deviceAssetId` and no automatic stacking, so it
-arrives as a separate asset beside the JPG and RAW, exactly like §10. A render is
-sent only when `<archive>/<date>/` holds exactly one JPG with its stem — the
-keeper it was made for. A stem with no archived JPG (rejected), or with more
-than one, is skipped and logged instead of being attached to another photo: a
-server Finalize refuses a taken destination rather than renaming, so a name match
-is the same photo. The edit folder is never read for rejects, and `trash/` is
+A keeper the owner cropped, tilted or rotated (on the Mac or on the phone)
+carries a rendered edit, and that render is uploaded **in the place of the
+keeper's JPG** (§7/§8):
+`<data root>/.photocull-edits/<date>/<STEM>-edit.jpg` — rendered and named by
+the server's Finalize from its authoritative sidecar, superseding any Mac upload
+— goes up under the archived JPG's own name (`IMG_0001.JPG`), with the photo's
+stem as `deviceAssetId`, its `fileCreatedAt` from the archived JPG's
+modification time and its `fileModifiedAt` from the render's. This host has no
+EXIF reader, so the JPG's own time is the photo's date — the edited frame sorts
+with its RAW instead of to the day it was rendered — and the render's time says
+when PhotoCull made it, where §10 has the capture date. The RAW follows as
+today, so an edited keeper is exactly two assets — the edited JPG and the RAW —
+and never a second JPG beside its own. What the archive keeps under that name
+differs: a keeper with a RAW is already archived as the render (§8 above), so
+the archived JPG and the render are the same bytes; a JPG-only edited keeper's
+archive keeps its original, PhotoCull's only full copy, and Immich takes the
+render from the edits folder instead. A render is used
+only when `<archive>/<date>/` holds exactly one JPG with its stem — the keeper
+it was made for. A stem with no archived JPG (rejected),
+or with more than one, is skipped and logged instead of being attached to
+another photo: a server Finalize refuses a taken destination rather than
+renaming, so a name match is the same photo. A render that can never be read
+(gone, a symlink loop, not a regular file), or that Immich refuses for good, is
+replaced by that archived JPG instead — one line per substituted photo — so the
+photo never reaches Immich without a JPG. A render that merely cannot be opened
+*now* (`EMFILE`, `EIO`, `EACCES`…) keeps the date pending instead: derived data,
+expected to be readable on the next pass, never a reason to substitute a frame
+the owner edited away. The edit folder is never read for rejects, and `trash/` is
 never read at all. An empty archive folder (a rejects-only date) has nothing to
 send, completes at once and drops that date's edits.
 
 **Rendered-edit cleanup.** Edits are derived data (§7): a date's
 `.photocull-edits/<date>/` is removed once every asset of the session was
 confirmed (`created` or `duplicate`), and when a date is dropped as terminal —
-nothing will retry it. A render that cannot be read is skipped and logged (its
-folder is dropped with the date's renders), so the rest of the date still goes.
-While a date is pending (a transport error, 5xx or a rejected key) its renders
-stay, because the retry uploads them. The archive copy is never touched.
+nothing will retry it. A photo whose render was replaced by its archived JPG has
+that render deleted as soon as the JPG is confirmed `created` or `duplicate`,
+not only at the end of the date: the JPG slot is filled, and a later pass (the
+date can still be pending on another file) would otherwise upload the edited
+frame as a second JPG asset for the same photo, because Immich dedupes by
+checksum, not by name. The rest of the date's renders stay while it is pending,
+because the retry still has to upload them. The archive copy is never touched.
 
 **Durable queue.** Pending dates are records under
 `<data root>/.photocull-immich/pending/<date>` (a tiny JSON with the queue
@@ -828,12 +871,14 @@ never uploaded. Re-queue it by hand — create an empty regular
 contents are not read) and restart the host, or finalize another date to wake
 the worker. Only dates that are already finalized belong there.
 
-**Failure classification**, the same rule as the Mac hand-off (§10): a missing
-or unreadable archive folder or file, and a permanent rejection — any 4xx except
-401, 403, 408 and 429 — can never succeed by retrying. The date's record moves
-to `<data root>/.photocull-immich/failed/<date>` with the reason, that outcome is
-logged, and the pass continues with the next date. Transport errors, 5xx, 401,
-403, 408 and 429 keep the date pending: the pass stops at that date — a server
+**Failure classification**, the same rule as the Mac hand-off (§10): a source
+that can never be read (gone, a symlink loop, not under a directory, not a
+regular file), a missing archive folder, and a permanent rejection — any 4xx
+except 401, 403, 408 and 429 — can never succeed by retrying. The date's record
+moves to `<data root>/.photocull-immich/failed/<date>` with the reason, that
+outcome is logged, and the pass continues with the next date. Transport errors,
+5xx, 401, 403, 408, 429 and a source that merely cannot be opened now (`EMFILE`,
+`EIO`, `EACCES`) keep the date pending: the pass stops at that date — a server
 that is down or a key that was rejected is not worth hammering — and retries
 after a backoff that starts at 1 minute and doubles to 30 minutes. There is no
 per-file ledger and no byte-offset resume: Immich's checksum dedupe makes
@@ -843,21 +888,29 @@ retries at once.
 
 A render never makes a date terminal: an unreadable `.photocull-edits/<date>/`
 is logged and the date uploads its archive originals without edits; a render
-that cannot be read, or that fails in a way that can never succeed (a
-local-file failure or a permanent rejection), is logged and skipped while the
-rest of the date continues. A transient render failure (transport, 5xx, 401,
-403, 408, 429) keeps the date pending like an original's, so the render gets
-another pass; only a terminal *original* moves the date to `failed/`. Every log
-line and failed reason names its folder — `archive/<date>/…` for an original,
-`.photocull-edits/<date>/…` for a render — so one is never mistaken for the
-other.
+that can never be read, or that fails in a way that can never succeed (a
+permanent rejection), is logged and replaced by that photo's archived JPG, while
+the rest of the date continues. A transient render failure (transport, 5xx, 401,
+403, 408, 429, or a spool that cannot be written) keeps the date pending like an
+original's, so the render gets another pass; only a terminal *original* moves
+the date to `failed/`. Every log line and failed reason names its folder —
+`archive/<date>/…` for an original, `.photocull-edits/<date>/…` for a render —
+so one is never mistaken for the other; a failed *substituted original* names
+`archive/<date>/…`, the file actually sent.
 
 The client reports both an archive copy it cannot read and a spool it cannot
 write (a full disk, a missing `tmp/`) as one local-file failure, so the hand-off
-re-opens each source with `O_NOFOLLOW` before the upload: a local-file failure
-for an original that is still readable is a spool problem and keeps the date
-pending, and only an unreadable original is terminal. A render's local-file
-failure is skipped either way — it is derived data.
+tells them apart in two places. Before each upload it re-opens the source with
+`O_NOFOLLOW`: a source that can never be read — `ENOENT`, `ELOOP`, `ENOTDIR`, or
+an entry that is not a regular file — is terminal, and on a render it means the
+archived JPG goes instead; a source that fails to open for any other reason
+(`EMFILE`, `EIO`, `EACCES`…) keeps the date pending, because the next pass may
+read it. After a failed upload it re-checks the source
+again, so a local-file failure on a source that is still readable is a spool
+problem and keeps the date pending, and only an archive original that can never
+be read is terminal. A render's local-file failure is replaced by the archived
+JPG only when the render itself can never be read; otherwise the date stays
+pending — the render is derived data, the photo's JPG is not.
 
 Every occurrence of the API key is scrubbed from what is logged and from a
 record's reason (`••••`), so an Immich error body that echoes the rejected key
@@ -891,10 +944,14 @@ ids, so a capture goes up as two assets.
 
 Owners without a home server finalize on the Mac. When they configure an
 Immich server, each successful Mac Finalize sends that session's keepers to it:
-the archived originals and, for a keeper the owner cropped, tilted or rotated,
-a rendered edited JPEG. Everything else stays as before: the Mac keeps its
-accepted copy, nothing is deleted or moved, and no route or phone flow exposes
-an upload.
+the archived originals, with a keeper the owner cropped, tilted or rotated going
+up as its edited JPEG in its JPG's place — under that JPG's own name, beside the
+RAW, so the photo is exactly two assets. A keeper with a RAW is archived as its
+render, so its archived JPG is the edit and its uncropped original is in the
+Trash (`CORE-SPEC.md` §7); a JPG-only keeper's archive keeps the original JPG,
+and the render is the only copy of its edit. Everything else stays as before:
+the upload itself moves and trashes nothing, and no route or phone flow exposes
+it.
 
 **Settings.** Settings ▸ Finalize ▸ Immich holds the server address and API
 key. The address is stored in the mode-scoped preferences (`AppDefaults`), the
@@ -905,14 +962,15 @@ key is valid (a wrong key surfaces as a 401 on upload). Fixture runs show the
 section as unavailable and persist nothing.
 
 **What is sent.** The finalized session's originals in `<archive>/<date>/` —
-each JPG and each RAW as a separate asset — plus one rendered JPEG for every
-keeper whose sidecar edit is not the identity (see the next section). The order
-is stem, a capture's JPG before its RAW, then that capture's edited copy.
-Finalize's dump/export copies are not read. For an original, `fileCreatedAt` is
-EXIF `DateTimeOriginal` when the file has one, otherwise the file's modification
-date; `fileModifiedAt` is the modification date. The upload runs in the
-background, off the main actor, through one shared `ImmichClient`, whose own cap
-keeps at most two transfers in flight. Sessions are uploaded one at a time.
+each JPG and each RAW as a separate asset — and, for every keeper whose sidecar
+edit is not the identity, the rendered JPEG in place of that keeper's JPG (see
+the next section). The order is stem, a capture's JPG or its edited replacement
+before its RAW. Finalize's dump/export copies are not read. For an original,
+`fileCreatedAt` is EXIF `DateTimeOriginal` when the file has one, otherwise the
+file's modification date; `fileModifiedAt` is the modification date. The upload
+runs in the background, off the main actor, through one shared `ImmichClient`,
+whose own cap keeps at most two transfers in flight. Sessions are uploaded one
+at a time.
 
 **Edited keepers: rendered before Finalize.** A crop, tilt or rotation lives
 only in the inbox sidecar, and Finalize deletes the sidecar with the session, so
@@ -951,17 +1009,33 @@ the Mac renames each render from `<INBOX STEM>-edit.jpg` to
 `<ARCHIVE STEM>-edit.jpg`. A render whose source was not archived is removed: an
 edit is never attached to another photo's group, and never uploaded alone.
 
-On upload the edit follows its stem's originals as a separate asset
-(`deviceAssetId` `<STEM>-EDIT`, the archive stem). Its `fileCreatedAt` is the
-capture's — the JPG original's EXIF date, else the first original's — and its
-`fileModifiedAt` is the render file's own modification time, i.e. when PhotoCull
-made it. A retried date whose renders are missing simply uploads its originals.
+On upload the render takes its stem's JPG place: it is sent under the original
+JPG's filename (`IMG_0001.JPG`, not `IMG_0001-edit.jpg`) and the photo's stem as
+`deviceAssetId` (no `-EDIT`), so Immich shows one JPG beside `IMG_0001.RAW`
+rather than a second copy. Its `fileCreatedAt` is the capture's — the original
+JPG's EXIF date, else its modification date — and its `fileModifiedAt` is the
+render file's own modification time, i.e. when PhotoCull made it. A render that
+can never be read (gone, a symlink loop, not a regular file), or that Immich
+refuses for good (a 4xx that is not worth retrying), falls back to the archived
+JPG: the photo still reaches Immich with a JPG, and the section's status line
+reports each substitution in one line at the end of the pass. That render is
+then deleted, so a later pass for the same date cannot upload the edited frame
+beside the archive's JPG — Immich dedupes by checksum, not by name, so a second
+upload would stay as a second JPG asset for the same photo. A failure
+that may clear — a transport error, a 5xx, a spool that cannot be written —
+keeps the date queued instead of substituting, and an `EMFILE`, `EIO` or
+`EACCES` on the render is not treated as "the render is gone". A retried date
+whose renders are gone simply uploads what the archive holds: for a keeper with
+a RAW that JPG is the render itself, for a JPG-only keeper the original frame.
 
 **Rendered-copy cleanup.** Renders are PhotoCull's own derived data. A date's
 render folder is removed only after every asset of that session was confirmed
 (`created` or `duplicate`), and when a date is dropped as terminal — nothing will
-retry it, so its renders would otherwise stay forever. Disconnecting removes the
-whole render cache. Archive, dump, inbox and trash are never touched.
+retry it, so its renders would otherwise stay forever. A stem whose render fell
+back to the archived JPG loses that one render as soon as the JPG is confirmed,
+while the rest of a still-queued date's renders stay for its retry.
+Disconnecting removes the whole render cache. Archive, dump, inbox and trash are
+never touched.
 
 A date that is still queued for a retry keeps its renders through the next
 render pass, because they belong to the session waiting to upload and its retry
@@ -973,6 +1047,12 @@ left drops the folder. A cancelled or failed Finalize never queues a date, so
 renders it made are replaced by the next run for that date and otherwise stay
 until disconnect; because no result exists, those renders keep their inbox
 stems and are re-keyed by the next successful run.
+
+**Edited keepers on older uploads.** An Immich asset uploaded before this
+change sits beside the photo as a separate `<STEM>-edit.jpg` copy. Nothing
+deletes or re-uploads it: future passes describe only the archive and the
+current render cache, and the owner can remove an old copy in Immich if they
+want the photo's JPG to be the edited frame alone.
 
 **Safety gate (DEV and fixture builds).** A development build may only upload
 to an Immich whose URL host is loopback — `127.0.0.1`, `::1` or `localhost` —
@@ -1010,6 +1090,6 @@ originals (§7 "Edited keepers travel through the server"). The Mac's own render
 cache is used either way; only the uploader differs.
 
 **Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
-client does not return asset ids, so the Mac hand-off uploads a capture's JPG,
-RAW and rendered edit as separate assets. Creating one stack per capture through
+client does not return asset ids, so the Mac hand-off uploads a capture's JPG
+and RAW as separate assets. Creating one stack per capture through
 `/api/stacks` is a deliberate follow-up, not part of this pass.

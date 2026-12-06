@@ -37,6 +37,15 @@ AI agents develop this app on the owner's machine. The owner's real photo librar
   to `scripts/check-all.sh`. It prepares a disposable candidate but never launches it.
 - The release workflow runs only `swift run PhotoCullTests`.
 
+## Build disk use
+
+- Build with the native backend only: `scripts/test.sh` (it already does), or
+  `swift build --build-system native` for a one-off build. A plain `swift build`
+  uses the second backend (`.build/out`) and doubles each checkout's build output.
+- Linux builds run in the `swift:6.2-noble` container with
+  `--build-path /tmp/build`, so nothing lands in the mounted checkout.
+- Remove a worktree after its branch is merged.
+
 ## Why
 
 Dev runs must never be able to reach real data. The library-mode gate enforces

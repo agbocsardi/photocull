@@ -221,8 +221,9 @@ extension CullServer {
         router.put("api/sync/sessions/:date/edits/:stem") { request, context in
             let date = try requiredParameter("date", context)
             let stem = try requiredParameter("stem", context)
+            let rotation = try editRenderedRotation(request)
             let body = try await collectBody(request, maxBytes: sync.maxEditBytes, overflow: .contentTooLarge)
-            try await sync.storeEdit(date: date, stem: stem, jpeg: body)
+            try await sync.storeEdit(date: date, stem: stem, jpeg: body, renderedRotation: rotation)
             return Response(status: .noContent)
         }
 
@@ -267,6 +268,21 @@ private func requiredParameter(_ name: String, _ context: BasicRequestContext) t
         throw HTTPError(.badRequest, message: "invalid path parameter '\(name)'")
     }
     return value
+}
+
+/// `X-Photocull-Edit-Rotation`: the quarter turns the Mac rendered a stored
+/// edited keeper with (`docs/REMOTE-CULL.md` §7). Optional — a client that never
+/// sends it still stores its render — but a host's Finalize then keeps the
+/// original JPG, because it cannot tell a stale render from a current one (§8).
+private func editRenderedRotation(_ request: Request) throws -> Int? {
+    // Scanned rather than subscripted: the field name type lives in
+    // swift-http-types, which this target does not depend on directly.
+    guard let raw = request.headers.first(where: { $0.name.canonicalName == "x-photocull-edit-rotation" })?.value
+    else { return nil }
+    guard let turns = Int(raw), (0...3).contains(turns) else {
+        throw HTTPError(.badRequest, message: "X-Photocull-Edit-Rotation must be an integer 0…3")
+    }
+    return turns
 }
 
 private func jsonResponse<T: Encodable>(_ value: T,

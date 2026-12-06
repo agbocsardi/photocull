@@ -263,11 +263,28 @@ and refuses to finalize the session again until you resolve them:
 1. Open the session folder in Finder (right-click the session, or *Reveal in Finder*).
 2. Read `.photocull-recovery.json`: it lists every planned move. The claims folder's
    `.progress.jsonl` records which steps completed.
+   A `plannedEditedJPEG` entry is a **plan**, not an outcome: that keeper's JPG was to
+   be archived as its crop/tilt/rotation and its original sent to the Trash. The
+   journal says what actually happened — `archive edited` then `edited keeper original
+   to Trash`, or a plain `archive` when the render was unusable and the original was
+   kept. An edited keeper's archive JPG is therefore sometimes the rendered edit, not
+   the camera's JPEG, while the original is in the Trash (recoverable until the Trash
+   is emptied).
 3. Move any photo files found inside the claims folder back into the session folder
    (they were claimed but not yet archived or trashed). Check the archive and Trash for
-   pairs that already moved.
+   pairs that already moved. If the journal says `archive edited` for a claimed JPG,
+   the archive already holds its replacement — move only the RAW back (the claimed JPG
+   is the uncropped original; trash it or keep it aside).
+   A `.photocull-edit-stage-…` folder in the claims folder is Finalize's own scratch
+   space for the rendered edit: derived data, **delete it, never move it into the
+   session folder**. A crash in the move phase can also leave one behind with the
+   recovery record still present; the record's plans are what count, the stage never is.
    Check the exports folder too. Do not overwrite a file to reunite a pair; account for both originals first.
 4. Only after reconciling all planned moves, delete `.photocull-recovery.json` and the (now file-free) claims folder, then finalize again.
+   If the record is already gone and only the claims folder is left, no photo needs it:
+   the record is written before the first move, so that folder holds only Finalize's own
+   leftovers — staging files, or an `.photocull-edit-stage-…` folder from a crash while
+   the renders were still being made. Delete it.
 
 ## Development notes
 

@@ -5,15 +5,17 @@ import Darwin
 import Glibc
 #endif
 
-// ServerFinalize.swift — Finalize on a host that owns the photos but has none of
-// the Mac's frameworks (docs/REMOTE-CULL.md §8).
+// ServerFinalize.swift — Finalize on a host that owns the photos but has no
+// macOS Trash (docs/REMOTE-CULL.md §8).
 //
-// The Mac app's Finalize moves rejects to the macOS Trash and can render edited
-// keepers with ImageIO. A headless host has neither: it keeps rejects in its own
-// `<parent of inbox>/trash/<date>/` folder and archives keepers byte for byte.
-// Everything else is the Mac's own code: the session lock, the claims directory,
-// the recovery record and progress journal, exclusive renames that never replace
-// a file, and the emptied-session cleanup.
+// The Mac app's Finalize moves rejects to the macOS Trash. A headless host
+// keeps rejects in its own `<parent of inbox>/trash/<date>/` folder and
+// renders edited RAW-backed keepers with the same portable image-core pipeline
+// (`ImagePipeline.export`), archiving the edited JPEG under the original JPG's
+// name and sending the uncropped original JPG to `trash/<date>/`. Everything
+// else is the Mac's own code: the session lock, the claims directory, the
+// recovery record and progress journal, exclusive renames that never replace a
+// file, and the emptied-session cleanup.
 //
 // What differs is the policy, and it is opt-in through `FinalizeHooks` so the
 // Mac keeps its own behaviour (undecided → keep, `_2` suffix on collision):
@@ -86,8 +88,13 @@ public enum ServerFinalize {
     /// refusal check (readiness, trash destinations and strict archive
     /// destinations) has passed and before any photo moves, with the exact
     /// sidecar and pairs Finalize is about to move.
+    ///
+    /// `log` reports decisions that are not errors — such as an edited keeper
+    /// whose render failed or could not preserve EXIF, so its original JPG
+    /// stayed in the archive (docs/REMOTE-CULL.md §8).
     public static func run(cfg: PCConfig, date: String,
-                           beforeMoves: ((_ session: Session, _ jpgPairs: [(stem: String, jpg: URL)]) -> Void)? = nil) throws -> ServerFinalizeResult {
+                           beforeMoves: ((_ session: Session, _ jpgPairs: [(stem: String, jpg: URL)]) -> Void)? = nil,
+                           log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
         try FinalizeDirectory.basename(date)
         let mover = TrashMover(root: try trashRoot(cfg: cfg), date: date)
         // Filled by the in-lock policy check below; a finalize that moves
@@ -100,19 +107,28 @@ public enum ServerFinalize {
                 // The trash side is a destination set too: a symlinked trash
                 // folder or a taken reject name is refused here, under the lock
                 // and before anything moves, instead of failing the move phase
-                // with photos already parked in the claims folder.
-                try mover.verifyDestinations(preparation.rejectedNames)
+                // with photos already parked in the claims folder. An edited
+                // RAW-backed keeper's original JPG joins that set because
+                // Finalize archives its render and trashes the original.
+                var names = preparation.rejectedNames
+                names += preparation.editedKeepers
+                    .filter { ImmichEdits.isEdited(session: preparation.session, stem: $0.stem) }
+                    .map(\.jpg)
+                try mover.verifyDestinations(names)
             },
             beforeMoves: beforeMoves.map { callback in
                 { preparation in callback(preparation.session, preparation.jpgPairs) }
             },
             strictDestinations: true,
             allMoved: { try recordFinalized(cfg: cfg, date: date) },
-            rejectOrphanRAWs: true)
+            rejectOrphanRAWs: true,
+            log: { message in log("\(date): \(message)") })
         let result: FinalizeResult
         do {
-            // No dump: the server Finalize writes no exports. Keepers keep
-            // their own bytes (rendering itself is portable now).
+            // No dump: the server Finalize writes no dump folder. RAW-backed
+            // edited keepers are rendered natively via image-core (`archiveEdit`
+            // is nil) from the authoritative sidecar, and JPG-only keepers keep
+            // their original bytes.
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
                                       dumpOverride: nil, hooks: hooks)
         } catch let error as FinalizeSafetyError where error.lockContention {
@@ -122,6 +138,11 @@ public enum ServerFinalize {
         }
         guard let counted else {
             throw FinalizeSafetyError("Finalize of \(date) planned nothing to count")
+        }
+        // A render that could not be used leaves the original JPG archived: say
+        // how many, so a keeper archived uncropped is never silent (review L5).
+        if result.editFallbacks > 0 {
+            log("\(date): \(result.editFallbacks) edited keeper(s) kept their original JPG")
         }
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,

@@ -287,7 +287,18 @@ func suiteFinalizeFailureChecks() throws {
         let claim = try claims(f)
         expect(error.localizedDescription.contains(claim.path), "error includes exact owned claims")
         bytes(f.input.appendingPathComponent(Session.fileName), metadata, "\(phase) retains sidecar")
-        bytes(f.archive.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) completed prefix JPG")
+        if phase == "editedPromotion" {
+            // A's archive JPG is its crop, and the uncropped original went to the
+            // synthetic Trash first (docs/CORE-SPEC.md §7: a RAW backs it up).
+            bytes(f.trash.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) trashed the uncropped original")
+            let archived = f.archive.appendingPathComponent("A.JPG")
+            let archivedBytes = try Data(contentsOf: archived)
+            expect(archivedBytes != markers["A.JPG"], "\(phase) archived JPG is the rendered edit")
+            let archivedSize = ImagePipeline.orientedPixelSize(url: archived)
+            expect(archivedSize.map { $0.width < 12 && $0.height < 8 } == true, "\(phase) archived edit is the 0.8 crop of 12x8")
+        } else {
+            bytes(f.archive.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) completed prefix JPG")
+        }
         bytes(f.archive.appendingPathComponent("A.RAF"), markers["A.RAF"]!, "\(phase) completed prefix RAW")
         if phase == "orphan" {
             bytes(claim.appendingPathComponent("D.RAF"), markers["D.RAF"]!, "orphan retained owned")
@@ -312,7 +323,12 @@ func suiteFinalizeFailureChecks() throws {
         let events = try Data(contentsOf: journal).split(separator: 10).map {
             try JSONSerialization.jsonObject(with: Data($0)) as! [String: String]
         }
-        expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive" }, "durable progress records precise completed archive path")
+        if phase == "editedPromotion" {
+            expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive edited" }, "durable progress records the archived edit")
+            expect(events.contains { $0["location"] == f.trash.appendingPathComponent("A.JPG").path && $0["action"] == "edited keeper original to Trash" }, "durable progress records the edited keeper's trashed original")
+        } else {
+            expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive" }, "durable progress records precise completed archive path")
+        }
         if phase == "rejectRAW" {
             expect(events.contains { $0["location"] == f.trash.appendingPathComponent("B.JPG").path && $0["action"] == "Trash" }, "native returned Trash path recorded")
         }
@@ -711,6 +727,184 @@ func suiteFinalizeFailureChecks() throws {
         guard finished.wait(timeout: .now() + 15) == .success else { fatalError("contention finish timeout") }
         expect(outcome.change { $0 } == nil, "first run drains successfully")
         expect(!fm.fileExists(atPath: f.input.path), "contended success removes the sidecar-only folder")
+    }
+
+    /// A synthetic Trash: the checks must never reach the real macOS Trash.
+    func syntheticTrash(_ f: Fixture) -> (URL) throws -> URL? {
+        { owned in
+            let destination = f.trash.appendingPathComponent(owned.lastPathComponent)
+            guard renameatx_np(AT_FDCWD, owned.path, AT_FDCWD, destination.path,
+                               UInt32(RENAME_EXCL)) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return destination
+        }
+    }
+    func journal(_ f: Fixture) throws -> [[String: String]] {
+        let record = try Data(contentsOf: f.input.appendingPathComponent(".photocull-recovery.json"))
+        let document = try JSONSerialization.jsonObject(with: record) as! [String: Any]
+        let url = URL(fileURLWithPath: document["progress"] as! String)
+        return try Data(contentsOf: url).split(separator: 10).map {
+            try JSONSerialization.jsonObject(with: Data($0)) as! [String: String]
+        }
+    }
+
+    // A render that fell back must not leave a plan claiming its original went to
+    // the Trash: the record is written from what this run will do (M2), and the
+    // journal's plain `archive` is the outcome.
+    do {
+        let f = try setup()
+        try jpeg(f.input.appendingPathComponent("A.JPG"), red: 0.35)
+        try jpeg(f.input.appendingPathComponent("B.JPG"), red: 0.65)
+        try write(f.input, "A.RAF", Data([71])); try write(f.input, "B.RAF", Data([72]))
+        let aOriginal = try Data(contentsOf: f.input.appendingPathComponent("A.JPG"))
+        let bOriginal = try Data(contentsOf: f.input.appendingPathComponent("B.JPG"))
+        let s = Session.fresh()
+        // A is an edited keeper whose render will fail; B is unedited, so it is
+        // the pair whose archive move stops the run after A's fallback landed.
+        s.setCrop("A", CropRect(x: 0.1, y: 0.1, w: 0.8, h: 0.8))
+        try s.save(folder: f.input)
+        let hooks = FinalizeHooks(boundary: { event, url in
+            if event == "editExport", url.lastPathComponent == "A.JPG" {
+                throw NSError(domain: "check", code: 3)
+            }
+            if event == "archiveJPG", url.lastPathComponent == "B.JPG" {
+                try fm.createSymbolicLink(atPath: url.path,
+                                          withDestinationPath: f.root.appendingPathComponent("absent").path)
+            }
+        }, trash: syntheticTrash(f))
+        _ = failure { _ = try run(f, edited: true, hooks: hooks) }
+        bytes(f.archive.appendingPathComponent("A.JPG"), aOriginal, "the fallback photo's original is archived")
+        // B is the pair whose archive move stopped the run: it stays claimed.
+        bytes(try claims(f).appendingPathComponent("B.JPG"), bOriginal, "the stopping pair retains its original")
+        expect((try? fm.contentsOfDirectory(atPath: f.trash.path))?.isEmpty == true,
+               "a fallback never trashes the original")
+        let record = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: f.input.appendingPathComponent(".photocull-recovery.json"))) as! [String: Any]
+        let plans = record["sources"] as! [[String: Any]]
+        let planForA = plans.first { ($0["original"] as? String)?.hasSuffix("/A.JPG") == true }!
+        expect(planForA["plannedEditedJPEG"] == nil, "the record plans no edited JPEG for a fallback photo")
+        expect(planForA["plannedOriginalAfterArchive"] == nil, "and no Trash move for its original")
+        let events = try journal(f)
+        expect(events.contains { $0["location"] == f.archive.appendingPathComponent("A.JPG").path && $0["action"] == "archive" },
+               "the journal records the plain archive the fallback really did")
+        expect(!events.contains { $0["action"] == "edited keeper original to Trash" || $0["action"] == "archive edited" },
+               "the journal records no edit action for a fallback photo")
+        expect(!fm.fileExists(atPath: f.input.appendingPathComponent("A.JPG").path),
+               "the fallback photo's original left the session")
+        try noStages(f); try retryBlocked(f)
+    }
+
+    // A failure after the render is archived and before the original's Trash move
+    // leaves exactly that state — and the record says what it planned, the journal
+    // what happened (CORE-SPEC §7; review findings M2 and the promotion seam).
+    do {
+        let f = try setup()
+        try jpeg(f.input.appendingPathComponent("A.JPG"), red: 0.5)
+        try write(f.input, "A.RAF", Data([41, 42]))
+        let original = try Data(contentsOf: f.input.appendingPathComponent("A.JPG"))
+        let s = Session.fresh(); s.setCrop("A", CropRect(x: 0.1, y: 0.1, w: 0.8, h: 0.8)); try s.save(folder: f.input)
+        let fired = Locked(false)
+        let hooks = FinalizeHooks(boundary: { event, _ in
+            if event == "editedOriginalTrash" {
+                fired.change { $0 = true }
+                throw NSError(domain: "check", code: 1)
+            }
+        }, trash: syntheticTrash(f))
+        let err = failure { _ = try run(f, edited: true, hooks: hooks) }
+        expect(fired.change { $0 }, "promotion failure injection fired")
+        let claim = try claims(f)
+        expect(err.localizedDescription.contains(claim.path), "promotion failure explains the owned claims")
+        let archived = try Data(contentsOf: f.archive.appendingPathComponent("A.JPG"))
+        expect(archived != original, "promotion failure archived the rendered edit")
+        bytes(claim.appendingPathComponent("A.JPG"), original, "promotion failure retains the original claimed")
+        expect(!fm.fileExists(atPath: f.trash.appendingPathComponent("A.JPG").path),
+               "promotion failure never trashed the original")
+        let record = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: f.input.appendingPathComponent(".photocull-recovery.json"))) as! [String: Any]
+        let plans = record["sources"] as! [[String: Any]]
+        let plan = plans.first { ($0["original"] as? String)?.hasSuffix("/A.JPG") == true }!
+        expect(plan["plannedEditedJPEG"] as? Bool == true, "record plans the edited JPEG")
+        expect(plan["plannedOriginalAfterArchive"] as? String == "Trash", "record plans the original's Trash move")
+        expect(plan["edited"] == nil && plan["originalAfterArchive"] == nil, "plan keys are named as a plan")
+        let events = try journal(f)
+        expect(events.contains { $0["action"] == "archive edited" }, "journal records the archived edit")
+        expect(!events.contains { $0["action"] == "edited keeper original to Trash" },
+               "journal records no Trash move that never happened")
+        try noStages(f); try retryBlocked(f)
+    }
+
+    // One keeper's failed render is that photo's fallback, never the run's failure:
+    // the other edit and every dump still run, and nothing claims/recovery is left
+    // behind (review M1 — one fatal `.dump` error must not abort the run).
+    do {
+        let f = try setup()
+        try jpeg(f.input.appendingPathComponent("A.JPG"), red: 0.25)
+        try jpeg(f.input.appendingPathComponent("B.JPG"), red: 0.75)
+        try write(f.input, "A.RAF", Data([51])); try write(f.input, "B.RAF", Data([52]))
+        let aOriginal = try Data(contentsOf: f.input.appendingPathComponent("A.JPG"))
+        let bOriginal = try Data(contentsOf: f.input.appendingPathComponent("B.JPG"))
+        let s = Session.fresh()
+        for stem in ["A", "B"] { s.setCrop(stem, CropRect(x: 0.1, y: 0.1, w: 0.8, h: 0.8)) }
+        try s.save(folder: f.input)
+        let injected = Locked(false)
+        let hooks = FinalizeHooks(boundary: { event, url in
+            if event == "editExport", url.lastPathComponent == "A.JPG" {
+                injected.change { $0 = true }
+                throw NSError(domain: "check", code: 2)
+            }
+        }, trash: syntheticTrash(f))
+        let result = try run(f, edited: true, hooks: hooks)
+        expect(injected.change { $0 }, "archive-edit render failure injection fired")
+        expect(result.editFallbacks == 1, "one render fell back to the original")
+        expect(result.archivedEdits == 1, "the other keeper's edit was archived")
+        expect(result.cropped == 2, "both dumps were still written after the edit failure")
+        expect(result.trashed == 1, "only the archived edit's original was trashed")
+        bytes(f.archive.appendingPathComponent("A.JPG"), aOriginal, "the failed render kept A's original JPG")
+        expect((try? Data(contentsOf: f.archive.appendingPathComponent("B.JPG"))) != bOriginal,
+               "B's archive JPG is its rendered edit")
+        bytes(f.trash.appendingPathComponent("B.JPG"), bOriginal, "B's original went to the trash")
+        expect(!fm.fileExists(atPath: f.input.path), "no claims folder or record survived a successful run")
+        expect(!(try fm.contentsOfDirectory(atPath: f.archive.path)).contains { $0.hasPrefix(".photocull") },
+               "no staging left in the archive")
+    }
+
+    // A host supplies stored renders (`archiveEdit`) with no dump, as the server
+    // does: a usable one is archived and its original trashed, an unreadable one
+    // keeps the original and is counted and logged. Crop and tilt never reach the
+    // host, so it asks about every RAW-backed keeper (REMOTE-CULL §8).
+    do {
+        let f = try setup()
+        try jpeg(f.input.appendingPathComponent("A.JPG"), red: 0.3)
+        try jpeg(f.input.appendingPathComponent("C.JPG"), red: 0.6)
+        try write(f.input, "A.RAF", Data([61])); try write(f.input, "C.RAF", Data([62]))
+        let aOriginal = try Data(contentsOf: f.input.appendingPathComponent("A.JPG"))
+        let cOriginal = try Data(contentsOf: f.input.appendingPathComponent("C.JPG"))
+        let s = Session.fresh()
+        for stem in ["A", "C"] { s.setCrop(stem, CropRect(x: 0.1, y: 0.1, w: 0.8, h: 0.8)) }
+        try s.save(folder: f.input)
+        let render = f.root.appendingPathComponent("stored-render.jpg")
+        try jpeg(render, red: 0.9)
+        let rendered = try Data(contentsOf: render)
+        let logged = Locked<[String]>([])
+        let hooks = FinalizeHooks(trash: syntheticTrash(f), archiveEdit: { stem in
+            switch stem {
+            case "A": return render
+            case "C": return f.root.appendingPathComponent("absent-render.jpg")
+            default: return nil
+            }
+        }, log: { message in logged.change { $0.append(message) } })
+        let result = try Finalize.run(cfg: f.cfg, date: "date", dump: false, cropMode: .original,
+                                     dumpOverride: nil, hooks: hooks)
+        expect(logged.change { $0 }.contains { $0.contains("C.JPG") && $0.contains("cannot be read") },
+               "the unusable render is logged, never silent")
+        expect(result.archivedEdits == 1, "a host render was archived")
+        expect(result.editFallbacks == 1, "an unreadable host render kept the original")
+        expect(result.dumped == 0 && result.cropped == 0, "no dump was written without one")
+        bytes(f.archive.appendingPathComponent("A.JPG"), rendered, "the host render is A's archive JPG")
+        bytes(f.trash.appendingPathComponent("A.JPG"), aOriginal, "A's original went to the trash")
+        bytes(f.archive.appendingPathComponent("C.JPG"), cOriginal, "C kept its original JPG")
+        expect(!fm.fileExists(atPath: f.input.path), "host renders leave no claims folder")
     }
     print("FinalizeFailureChecks: \(checks) checks passed; artifacts: \(root.path)")
 }

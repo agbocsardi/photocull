@@ -13,8 +13,15 @@ public enum ImagePipeline {
     /// set), and write the core's JPEG to `dst`. When nothing is set, the file
     /// bytes are copied unchanged. This is the single edit pipeline the editor
     /// preview also renders, so what you see while culling is what gets exported.
+    ///
+    /// `requireMetadata` turns an unpreservable source EXIF into a failure
+    /// instead of writing a metadata-less re-encode: if the source JPEG carried
+    /// an EXIF segment and `image-core` had to drop it whole, throw. Finalize's
+    /// archive copy sets it because that JPEG replaces the original in the
+    /// archive; dump and Immich exports keep the permissive behaviour.
     public static func export(src: URL, crop: CropRect?, to dst: URL,
-                              tilt: Double = 0, quarterTurns: Int = 0) throws {
+                              tilt: Double = 0, quarterTurns: Int = 0,
+                              requireMetadata: Bool = false) throws {
         let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
         guard edited else {
             try FileManager.default.copyItem(at: src, to: dst)
@@ -31,10 +38,45 @@ public enum ImagePipeline {
         let rendered: Data
         do { rendered = try ImageCore.render(source, edit: edit) }
         catch { throw pipelineError("could not render \(src.path): \(error)") }
+        if requireMetadata, hasExifAPP1(source), !hasExifAPP1(rendered) {
+            throw pipelineError("could not preserve EXIF metadata of \(src.path)")
+        }
         // Atomic = temp file + rename in the destination folder: a symlink
         // planted at `dst` is replaced, never written through, and a failed
         // write leaves no partial file (the old ImageIO writer behaved the same).
         try rendered.write(to: dst, options: .atomic)
+    }
+
+    /// True when a JPEG stream carries an APP1 Exif segment (`FF E1` with the
+    /// `"Exif\0\0"` header) before SOS/EOI.
+    static func hasExifAPP1(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            guard count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            var i = 2
+            while i < count {
+                guard bytes[i] == 0xFF else { return false }
+                while i < count && bytes[i] == 0xFF { i += 1 }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                if marker == 0xD9 || marker == 0xDA { return false }
+                if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) { continue }
+                guard i + 2 <= count else { return false }
+                let segLen = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                guard segLen >= 2, i + segLen <= count else { return false }
+                if marker == 0xE1 && segLen >= 8 {
+                    let p = i + 2
+                    if bytes[p] == 0x45 && bytes[p + 1] == 0x78 && bytes[p + 2] == 0x69
+                        && bytes[p + 3] == 0x66 && bytes[p + 4] == 0x00 && bytes[p + 5] == 0x00 {
+                        return true
+                    }
+                }
+                i += segLen
+            }
+            return false
+        }
     }
 
     /// The scale factor that keeps a `width` × `height` canvas covered when
@@ -151,7 +193,6 @@ extension ImagePipeline {
             throw pipelineError("could not finalize JPEG at \(url.path)")
         }
     }
-
     /// Rotate `image` by quarter turns (1 = 90° clockwise on screen).
     /// Reuses the EXIF orientation machinery: rotating an upright image 90°
     /// CW on screen is the same pixel rearrangement as applying EXIF 6, etc.

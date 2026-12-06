@@ -15,8 +15,8 @@ public struct CoreFinalizer: SessionFinalizer {
     /// rendered edits after the finalize, so the server renders them itself
     /// (from the authoritative sidecar) and they must survive the cleanup.
     private let keepsEditsForImmich: Bool
-    /// Where a skipped render is reported. Renders are derived data, so a
-    /// failure is logged and the finalize goes on (§8).
+    /// Where a skipped render or archive-edit fallback is reported. Renders are
+    /// derived data, so a failure is logged and the finalize goes on (§8).
     private let log: @Sendable (String) -> Void
 
     public init(cfg: PCConfig, keepsEditsForImmich: Bool = false,
@@ -44,7 +44,8 @@ public struct CoreFinalizer: SessionFinalizer {
                 date: date,
                 beforeMoves: keepsEditsForImmich ? { session, jpgPairs in
                     rendered = renderEdits(session: session, jpgPairs: jpgPairs, date: date)
-                } : nil)
+                } : nil,
+                log: log)
         } catch let error as ServerFinalizeRefusal {
             switch error {
             case .locked(let message):
