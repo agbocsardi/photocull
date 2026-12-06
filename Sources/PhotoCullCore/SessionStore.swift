@@ -47,11 +47,32 @@ public enum SessionStore {
 
     /// Apply remote changes and return both the merged session and the exact
     /// JSON bytes written, so callers can hash the exact state they return.
-    public static func applyWithBytes(_ changes: [SessionChange], folder: URL) throws -> (session: Session, bytes: Data) {
+    /// `changed` is false when the result equals what was already on disk (a
+    /// replayed or racing batch), so a caller can skip announcing a non-change.
+    public static func applyWithBytes(_ changes: [SessionChange], folder: URL) throws
+        -> (session: Session, bytes: Data, changed: Bool) {
         try updateWithBytes(folder, retryFor: lockRetryWindow) { disk in
             for change in changes { disk.apply(change) }
             return disk
         }
+    }
+
+    /// Adopt a host's stamps for fields the sidecar still holds at the stamp that
+    /// was pushed (see `Session.alignStamp`), returning the ones adopted. Writes
+    /// only when a stamp actually moved, so a pass with nothing to adopt leaves
+    /// the file — and the host's `rev`, which hashes these bytes — untouched.
+    @discardableResult
+    public static func alignStamps(_ alignments: [SessionStampAlignment],
+                                   folder: URL) throws -> [SessionStampAlignment] {
+        let directory = try lock(folder, retryFor: lockRetryWindow)
+        defer { directory.releaseLock() }
+        let disk = try FinalizeSidecar.capture(directory).session()
+        let adopted = alignments.filter { disk.alignStamp($0) }
+        guard !adopted.isEmpty else { return [] }
+        // The lock pins the original inode; refuse if the path now names another folder.
+        try directory.verifyVisible()
+        try disk.encodedData().write(to: directory.url.appendingPathComponent(Session.fileName), options: .atomic)
+        return adopted
     }
 
     /// Read → merge → atomic write while holding the session folder lock.
@@ -64,16 +85,18 @@ public enum SessionStore {
     }
 
     private static func updateWithBytes(_ folder: URL, retryFor window: TimeInterval,
-                                        _ merge: (Session) throws -> Session) throws -> (session: Session, bytes: Data) {
+                                        _ merge: (Session) throws -> Session) throws
+        -> (session: Session, bytes: Data, changed: Bool) {
         let directory = try lock(folder, retryFor: window)
         defer { directory.releaseLock() }
         let disk = try FinalizeSidecar.capture(directory).session()
         let merged = try merge(disk)
         let bytes = merged.encodedData()
+        let changed = !disk.hasSameContent(as: merged)
         // The lock pins the original inode; refuse if the path now names another folder.
         try directory.verifyVisible()
         try bytes.write(to: directory.url.appendingPathComponent(Session.fileName), options: .atomic)
-        return (merged, bytes)
+        return (merged, bytes, changed)
     }
 
     /// Take the session folder lock, retrying briefly while another writer
@@ -98,4 +121,9 @@ public enum RemoteSessionNotice {
     public static let applied = Notification.Name("PhotoCull.remoteSessionChangesApplied")
     /// `userInfo` key carrying the session `date`.
     public static let dateKey = "date"
+    /// `userInfo` key carrying `[SessionStampAlignment]` when a pass adopted a
+    /// host's stamps (§7). The values did not change, but an open session has to
+    /// lower the same stamps: otherwise its next save writes the pre-clamp stamp
+    /// back to disk and the next pass sends that field again.
+    public static let alignedStampsKey = "alignedStamps"
 }

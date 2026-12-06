@@ -71,6 +71,21 @@ public struct SessionChange: Sendable, Equatable {
     }
 }
 
+/// A host's stamp for a field this Mac pushed (docs/REMOTE-CULL.md §7).
+/// `change` carries the value and the stamp the host reports it stored;
+/// `pushedAt` is the stamp the push itself carried. A sidecar adopts the host's
+/// stamp only while that field still holds `change`'s value at `pushedAt`, so a
+/// local edit made in between is never regressed.
+public struct SessionStampAlignment: Sendable, Equatable {
+    public var change: SessionChange
+    public var pushedAt: Int64
+
+    public init(change: SessionChange, pushedAt: Int64) {
+        self.change = change
+        self.pushedAt = pushedAt
+    }
+}
+
 public enum FolderStatus: String, Sendable {
     case empty
     case unstarted
@@ -355,6 +370,33 @@ public final class Session {
         default: return false
         }
         return true
+    }
+
+    /// Record a host's stamp for a field this sidecar last changed at
+    /// `alignment.pushedAt` — and only then. Used after a push: the host clamps
+    /// `at` to its own now + 60 s (§3, §7), so a client whose clock runs ahead
+    /// would otherwise keep a higher stamp than the host and send the same
+    /// field on every pass. A local edit that landed between the push and this
+    /// call moved the stamp past `pushedAt` and is left alone, so adoption never
+    /// regresses a newer local stamp; the next pass pushes that one instead.
+    @discardableResult
+    public func alignStamp(_ alignment: SessionStampAlignment) -> Bool {
+        let change = alignment.change
+        guard change.at > 0, alignment.pushedAt > 0, change.at != alignment.pushedAt,
+              stamp(change.stem, change.field) == alignment.pushedAt,
+              holdsValue(of: change) else { return false }
+        recordStamp(change.stem.uppercased(), change.field, change.at)
+        return true
+    }
+
+    /// True when this session already stores exactly `change`'s value.
+    private func holdsValue(of change: SessionChange) -> Bool {
+        switch (change.field, change.value) {
+        case (.decision, .decision(let decision)): return get(change.stem) == decision
+        case (.rotation, .rotation(let turns)):
+            return quarterTurns(for: change.stem) == ((turns % 4) + 4) % 4
+        default: return false
+        }
     }
 
     /// Copy every field of `other` into this instance, keeping the object

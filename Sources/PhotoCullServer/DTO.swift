@@ -110,6 +110,24 @@ public struct CropRect: Codable, Sendable, Equatable {
     }
 }
 
+/// Per-field sidecar stamps of the two fields API v1 can change
+/// (docs/REMOTE-CULL.md §2, §3): a client that knows them can tell which side
+/// of a shared session last wrote a decision or a rotation. Additive — a
+/// client that ignores the key loses nothing — and an absent field means the
+/// sidecar never stamped it.
+public struct SessionStamps: Codable, Sendable, Equatable {
+    public var decision: Int64?
+    public var rotation: Int64?
+
+    /// Nil (no key at all) when neither field carries a stamp; a field without
+    /// one is omitted, not sent as 0.
+    public init?(decision: Int64, rotation: Int64) {
+        guard decision > 0 || rotation > 0 else { return nil }
+        self.decision = decision > 0 ? decision : nil
+        self.rotation = rotation > 0 ? rotation : nil
+    }
+}
+
 /// One photo inside `GET /api/sessions/{date}`.
 ///
 /// `crop` is encoded as an explicit `null` when unset, as the contract requires.
@@ -123,9 +141,11 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
     public var crop: CropRect?
     /// Preview URL including the `?v=<etag>` cache buster.
     public var preview: String
+    /// Stamps for `decision` and `rotation`; absent when neither has one.
+    public var stamps: SessionStamps?
 
     public init(stem: String, hasRaw: Bool, decision: DecisionValue, rotation: Int,
-                tilt: Double, crop: CropRect?, preview: String) {
+                tilt: Double, crop: CropRect?, preview: String, stamps: SessionStamps? = nil) {
         self.stem = stem
         self.hasRaw = hasRaw
         self.decision = decision
@@ -133,10 +153,11 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         self.tilt = tilt
         self.crop = crop
         self.preview = preview
+        self.stamps = stamps
     }
 
     private enum CodingKeys: String, CodingKey {
-        case stem, hasRaw, decision, rotation, tilt, crop, preview
+        case stem, hasRaw, decision, rotation, tilt, crop, preview, stamps
     }
 
     public init(from decoder: any Decoder) throws {
@@ -148,6 +169,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         self.tilt = try container.decodeIfPresent(Double.self, forKey: .tilt) ?? 0
         self.crop = try container.decodeIfPresent(CropRect.self, forKey: .crop)
         self.preview = try container.decode(String.self, forKey: .preview)
+        self.stamps = try container.decodeIfPresent(SessionStamps.self, forKey: .stamps)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -163,6 +185,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
             try container.encodeNil(forKey: .crop)
         }
         try container.encode(self.preview, forKey: .preview)
+        try container.encodeIfPresent(self.stamps, forKey: .stamps)
     }
 }
 

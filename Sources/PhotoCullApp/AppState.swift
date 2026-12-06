@@ -262,8 +262,23 @@ final class AppState: ObservableObject {
         remoteNotice = NotificationCenter.default.addObserver(
             forName: RemoteSessionNotice.applied, object: nil, queue: .main) { [weak self] note in
             guard let date = note.userInfo?[RemoteSessionNotice.dateKey] as? String else { return }
-            Task { @MainActor in self?.scheduleRemoteRow(date) }
+            let aligned = note.userInfo?[RemoteSessionNotice.alignedStampsKey] as? [SessionStampAlignment] ?? []
+            Task { @MainActor in
+                self?.adoptRemoteStamps(aligned, date: date)
+                self?.scheduleRemoteRow(date)
+            }
         }
+    }
+
+    /// A pass adopted a host's stamps for `date` (§7 clamp). The pass lowered
+    /// them on disk; the open session has to follow, or its next save writes the
+    /// pre-clamp stamp back and the next pass re-sends that field. Values do not
+    /// change here, and `Session.alignStamp` refuses a field the session no
+    /// longer holds at the stamp that was pushed, so a newer local edit keeps its
+    /// own stamp and is pushed by the next pass.
+    private func adoptRemoteStamps(_ aligned: [SessionStampAlignment], date: String) {
+        guard !aligned.isEmpty, bulkOperation == nil, date == activeDate, let session else { return }
+        for alignment in aligned { session.alignStamp(alignment) }
     }
 
     /// One-time Getting Started guide on the very first launch. Called from

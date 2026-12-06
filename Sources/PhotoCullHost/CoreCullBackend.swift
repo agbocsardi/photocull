@@ -141,7 +141,7 @@ public struct CoreCullBackend: CullBackend {
                               items: items, manifestBytes: manifestBytes)
         }
 
-        let applied: (session: Session, bytes: Data)
+        let applied: (session: Session, bytes: Data, changed: Bool)
         do {
             applied = try SessionStore.applyWithBytes(incoming, folder: folder)
         } catch is SessionLockedError {
@@ -153,9 +153,12 @@ public struct CoreCullBackend: CullBackend {
         }
 
         // Lets the Mac's sidebar catch up on a session it does not have open;
-        // the open session is merged by its own ~1 s sidecar poll.
-        NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
-                                        userInfo: [RemoteSessionNotice.dateKey: date])
+        // the open session is merged by its own ~1 s sidecar poll. A batch that
+        // lost every field to an equal or larger stamp wrote nothing to merge.
+        if applied.changed {
+            NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
+                                            userInfo: [RemoteSessionNotice.dateKey: date])
+        }
         return try detail(date: date, session: applied.session, sidecarBytes: applied.bytes,
                           items: items, manifestBytes: manifestBytes)
     }
@@ -226,7 +229,14 @@ public struct CoreCullBackend: CullBackend {
                                 rotation: session.quarterTurns(for: item.stem),
                                 tilt: session.tilt(for: item.stem),
                                 crop: crop,
-                                preview: previewPath(date: date, stem: item.stem, etag: etag))
+                                preview: previewPath(date: date, stem: item.stem, etag: etag),
+                                // The two fields a client may write (§3):
+                                // the uploading Mac compares these with its
+                                // own sidecar's stamps instead of guessing
+                                // which side changed a field last (§7).
+                                stamps: PhotoCullServer.SessionStamps(
+                                    decision: session.stamp(item.stem, .decision),
+                                    rotation: session.stamp(item.stem, .rotation)))
         }
         let rev = Self.revision(sidecarBytes: sidecarBytes,
                                 manifestBytes: manifestBytes, photos: photos)
