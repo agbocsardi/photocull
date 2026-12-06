@@ -22,11 +22,13 @@ enum ImmichMultipart {
         let sha1Base64: String
     }
 
-    /// Writes `<tmp>/photocull-immich-<uuid>/body`: the form fields, the file's
-    /// bytes, then the closing boundary.
+    /// Writes `<dir>/photocull-immich-<uuid>/body`: the form fields, the file's
+    /// bytes, then the closing boundary. `dir` is the client's spool directory:
+    /// the system temp directory unless the caller passed a disk-backed one.
     static func spool(fileAt source: URL, boundary: String,
-                      createdAt: String, modifiedAt: String) throws -> Body {
-        let folder = FileManager.default.temporaryDirectory
+                      createdAt: String, modifiedAt: String,
+                      in dir: URL = FileManager.default.temporaryDirectory) throws -> Body {
+        let folder = dir
             .appendingPathComponent("photocull-immich-\(UUID().uuidString)", isDirectory: true)
         do {
             // 0700: the body holds photo bytes until the request has read it.

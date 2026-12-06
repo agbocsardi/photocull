@@ -21,6 +21,10 @@ services:
       # Absolute host paths, no defaults: compose refuses to start without them.
       - "${PHOTOCULL_DATA:?set PHOTOCULL_DATA to the server's data root}:/data"
       - "${PHOTOCULL_TOKEN:?set PHOTOCULL_TOKEN to the token file}:/run/photocull/token:ro"
+      # Immich hand-off (docs/HOME-SERVER.md §10): uncomment this mount and the
+      # two flags below together. The key file is read-only and never lives in
+      # this repository; compose refuses to start when the path is unset.
+      # - "${PHOTOCULL_IMMICH_KEY:?set PHOTOCULL_IMMICH_KEY to the Immich key file}:/run/photocull/immich-key:ro"
     command:
       - --real
       - --data-root
@@ -31,3 +35,9 @@ services:
       - /app/pwa
       - --port
       - "${PORT:-8723}"
+      # Immich hand-off (docs/HOME-SERVER.md §10): uncomment together with the
+      # mount above, or not at all (both flags or neither).
+      # - --immich-url
+      # - "${IMMICH_URL:?set IMMICH_URL to Immich's origin}"
+      # - --immich-key-file
+      # - /run/photocull/immich-key

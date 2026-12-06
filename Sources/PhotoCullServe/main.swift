@@ -13,7 +13,8 @@ import PhotoCullServer
 // One library, one listener on loopback, the same CullServer + CoreCullBackend
 // the Mac app's embedded API uses. The mode gate runs first: DEV (default, the
 // throwaway dev library) or an explicit, owner-marked REAL data root. Nothing
-// here creates a library folder, and the token is never logged.
+// here creates a library folder, and neither the token nor the Immich key is
+// ever logged.
 
 func log(_ message: String) {
     FileHandle.standardError.write(Data("photocull-serve: \(message)\n".utf8))
@@ -54,6 +55,9 @@ func run(_ options: ServeOptions) async throws {
     let library = try ServeGate.resolve(options)
     let token = try ServeGate.readToken(at: options.tokenFile ?? "")
     let pwa = try ServeGate.pwaRoot(options)
+    // Both-or-neither was checked by the parser; a refused origin or key file
+    // is a startup refusal (exit 1) like the token file.
+    let immich = try ServeGate.immichTarget(options, mode: library.mode)
     let termination = TerminationSignal()
 
     log("mode \(library.mode == .real ? "REAL" : "DEV")")
@@ -66,7 +70,21 @@ func run(_ options: ServeOptions) async throws {
         log("inbox \(library.cfg.paths.inbox) does not exist; serving an empty session list")
     }
 
+    // §9: the hand-off is opt-in. Without the flags nothing is queued, no health
+    // field appears, and the finalize route is the plain §8 one.
+    let handoff: ImmichHandoff?
+    if let immich {
+        handoff = try ImmichHandoff(cfg: library.cfg, target: immich, log: log)
+        log("immich uploads to \(immich.origin.absoluteString)")
+        let counts = ImmichQueue.counts(cfg: library.cfg)
+        log("immich queue: \(counts.pending) pending, \(counts.failed) failed")
+    } else {
+        handoff = nil
+    }
+
     let server = CullServer()
+    let core = CoreFinalizer(cfg: library.cfg)
+    let finalizer: any SessionFinalizer = handoff.map { ImmichFinalizer(base: core, handoff: $0) } ?? core
     // Both once, at startup: the retention sweep and the listener.
     TrashRetention.sweep(cfg: library.cfg, days: options.trashRetentionDays, log: log)
     do {
@@ -81,10 +99,12 @@ func run(_ options: ServeOptions) async throws {
                                // finalizes sessions where they live (§8); the
                                // app's API does neither.
                                sync: CoreSyncReceiver(cfg: library.cfg),
-                               finalize: CoreFinalizer(cfg: library.cfg))
+                               finalize: finalizer)
     } catch {
         throw StartupError("could not start the server: \(error)")
     }
+    // Resume whatever the last run left queued, then keep watching for more.
+    handoff?.start()
 
     let boundPort = await server.boundPort ?? options.port
     log("listening on http://\(CullServer.defaultHost):\(boundPort)")
@@ -96,6 +116,8 @@ func run(_ options: ServeOptions) async throws {
 
     await termination.wait()
     log("stopping")
+    // Stop uploading first: a running transfer must not outlive the host.
+    handoff?.stop()
     await server.stop()
 }
 

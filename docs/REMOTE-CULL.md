@@ -73,6 +73,11 @@ is a 404; never build file paths from unvalidated input.
 ### GET /api/health
 `{"ok": true, "api": 1, "name": "<host display name>", "mode": "dev", "upload": false}`. Used to check a token. `mode` is `dev`, `real` or `fixture`; `upload` advertises §7.
 
+A host with the Immich hand-off configured (§9) adds
+`"immich": {"pending": N, "failed": M}` — dates still queued and dates dropped
+for good. The field is absent everywhere else, so a client that ignores it sees
+the same body as before.
+
 ### GET /api/sessions
 ```json
 {"sessions": [{"date": "2026-11-20", "total": 120, "keep": 30, "reject": 12,
@@ -156,6 +161,7 @@ root instead of reading the app's config.
 ```
 photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
                 [--trash-retention-days N]
+                [--immich-url URL --immich-key-file PATH]
 ```
 
 - **DEV is the default.** Without `--real` the host serves the throwaway dev
@@ -184,11 +190,24 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
 - `--trash-retention-days N` (default 30, `0` = keep forever) is how long
   `trash/<date>/` folders from §8 Finalize survive. Checked once at startup,
   never by a timer.
+- `--immich-url URL` and `--immich-key-file PATH` are the opt-in §9 Immich
+  hand-off, and must be given together or not at all. URL is an http(s) origin
+  without credentials, query, fragment or path (a trailing `/api` is accepted,
+  as in §9). The key file is validated exactly like `--token-file`: a regular
+  file (not a symlink), not accessible by group or others (`chmod 600`), at
+  least 32 characters after trimming. Neither the key nor the key file's
+  contents are ever logged; startup prints only the Immich origin. DEV may only
+  reach a loopback Immich (`127.0.0.1`, `::1`, `localhost`), so a development
+  run cannot push the owner's test photos into a real Immich; REAL has no host
+  restriction. Without the two flags nothing changes — no queue, no health
+  field, no upload.
 - Startup prints the mode, data root, `127.0.0.1:<port>` and the PWA folder (or
-  "API only") to stderr. SIGINT/SIGTERM stop the listener cleanly.
+  "API only") to stderr, plus the Immich origin and queue depth when §9 is
+  configured. SIGINT/SIGTERM stop the listener cleanly.
 - Exit codes: 2 for a usage error (unknown flag, missing value, bad `--port`,
-  `--pwa` not a directory, `--data-root` without `--real`), 1 for a refused data
-  root or unacceptable token file.
+  `--pwa` not a directory, `--data-root` without `--real`, only one of the
+  Immich flags), 1 for a refused data root, an unacceptable token or key file,
+  an invalid `--immich-url`, or a non-loopback Immich in DEV.
 
 ## 7. Mac → server upload
 
@@ -459,16 +478,16 @@ What moves, where, and with what guarantees:
   manually.
 - No crop, tilt or rotation is rendered, and no `dump`/exports are written: that
   needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. A Mac renders edited
-  keepers before upload in a later phase. There is no Immich upload and no eviction
-  of Mac files here.
+  keepers before upload in a later phase. Nothing deletes or evicts Mac files
+  here, and nothing deletes `archive/<date>/` either: those keepers are the
+  durable second copy, and §9 only reads them.
 
-## 9. Immich upload (library only)
+## 9. Immich upload (library and server hand-off)
 
-The server's Finalize will end by handing keepers to the owner's own Immich
-instance. That hand-off is a later phase: nothing starts an upload today, and no
-route or flag exposes one. `PhotoCullImmich` is the piece that exists now — a
-library that talks to Immich's upload API and nothing else. It targets Immich
-v3's OpenAPI spec (`open-api/immich-openapi-specs.json`, v3.4.2):
+The server's Finalize hands a finalized date's keepers to the owner's own
+Immich instance. `PhotoCullImmich` is the piece both hosts share: a library that
+talks to Immich's upload API and nothing else. It targets Immich v3's OpenAPI
+spec (`open-api/immich-openapi-specs.json`, v3.4.2):
 
 - `ImmichClient(baseURL:apiKey:)` takes the server origin (`http://<host>:2283`;
 a trailing `/api` is accepted). The key is always a parameter — never read from
@@ -479,12 +498,12 @@ key surfaces as a 401 from an upload.
 - `upload(fileAt:deviceAssetId:fileCreatedAt:fileModifiedAt:)` is one
 `POST /api/assets` multipart upload with `assetData`, `filename`,
 `fileCreatedAt` and `fileModifiedAt`. The body is written to a private
-folder under the system temp directory (1 MiB reads) and streamed from disk by
-`URLSession`, so the client never holds a RAW in memory; at most two uploads run
-at once **per client** (a second client has its own two). The spool needs
-temporary space about the size of the largest file, so a host whose `TMPDIR` is
-RAM-backed must point it at a disk
-([HOME-SERVER.md §10](HOME-SERVER.md#10-immich-upload-later-phase)).
+folder (1 MiB reads) and streamed from disk by `URLSession`, so the client
+never holds a RAW in memory; at most two uploads run at once **per client** (a
+second client has its own two). The folder is created in the client's spool
+directory — the system temp directory unless the caller passes one, which the
+server hand-off does (§9 "Server hand-off") — so a host whose `TMPDIR` is
+RAM-backed never spools a RAW into RAM.
 
 Dedupe is Immich's, not a second index of our own: the client sends
 `x-immich-checksum`, the base64 SHA-1 of the file (streamed while the body is
@@ -495,9 +514,9 @@ metadata edits.
 
 Uploads arrive as **separate assets**: JPG and RAW go up with the same capture
 timestamps, but Immich v3 has no automatic RAW+JPG stacking — only the manual
-`/api/stacks` CRUD. If the owner wants each capture as one stack, the future
-Finalize → Immich hand-off has to create those stacks itself; that is a
-follow-up, deliberately not in the client.
+`/api/stacks` CRUD. Grouping a capture is a documented follow-up, deliberately
+not in the client (and not in the server hand-off below, which has no asset ids
+to group by).
 
 An upload follows its caller's task. Cancelling it aborts the HTTP transfer,
 deletes the spool file and frees its slot at once, and throws
@@ -510,9 +529,57 @@ accepted for the agreed signature and not sent — Immich v3 has no such field
 (v3.0 removed `deviceId`/`deviceAssetId`; dedupe is by checksum) — so the
 parameter stays for the Finalize pass's retry bookkeeping.
 
-Still missing, by design: deleting PhotoCull's copy only after Immich
-confirmed the asset, and wiring the client into `photocull-serve`. The Mac app
-links it for the single-machine hand-off (§10); the server does not yet.
+### Server hand-off (`photocull-serve`)
+
+Opt in with `--immich-url` and `--immich-key-file` (§6). After a successful
+`POST /api/sessions/{date}/finalize` the date is queued and a single background
+worker uploads that date's archived originals through one shared client. The
+finalize response does not wait: it returns as soon as the queue record is
+written (one small file under the data root). Rejects in `trash/` are never
+read, and nothing is deleted — the archive copy stays as the second copy.
+
+**What is sent.** Top-level JPGs and RAWs in `<data root>/archive/<date>/`, each
+as a separate asset, sorted by stem with a capture's JPG before its RAW, then by
+name; dotfiles and subfolders are skipped. `fileCreatedAt` and
+`fileModifiedAt` are both the file's modification time: this host has no EXIF
+reader on Linux, and Immich re-reads the original's metadata anyway.
+`deviceAssetId` is the uppercased stem. An empty archive folder (a rejects-only
+date) has nothing to send and completes at once.
+
+**Durable queue.** Pending dates are records under
+`<data root>/.photocull-immich/pending/<date>` (a tiny JSON with the queue
+time), written atomically and refusing a symlinked folder, like
+`.photocull-finalized/`. A record is removed when every file of that date was
+confirmed `created` or `duplicate`. Pending dates are resumed once at startup,
+so a restart or a container stop never loses a date.
+
+**Failure classification**, the same rule as the Mac hand-off (§10): a missing
+or unreadable archive folder or file, and a permanent rejection — any 4xx except
+401, 403, 408 and 429 — can never succeed by retrying. The date's record moves
+to `<data root>/.photocull-immich/failed/<date>` with the reason, that outcome is
+logged (counts, never the key), and the pass continues with the next date.
+Transport errors, 5xx, 401, 403, 408 and 429 keep the date pending: the pass
+stops at that date — a server that is down or a key that was rejected is not
+worth hammering — and retries after a backoff that starts at 1 minute and
+doubles to 30 minutes. There is no per-file ledger and no byte-offset resume:
+Immich's checksum dedupe makes re-sending a finished file a cheap `duplicate`,
+so a date is retried whole. The backoff is an in-process timer and lives only
+while the server runs; a restart retries at once.
+
+**Spool.** The worker gives the client its own spool directory,
+`<data root>/.photocull-immich/tmp/` (mode 700, on the data disk), so the
+multipart body never lands in a RAM-backed `TMPDIR`. Stale
+`photocull-immich-*` folders left by a killed process are swept once at startup.
+
+**Visibility.** `GET /api/health` carries `"immich": {"pending": N,
+"failed": M}` while the hand-off is configured (§3), and each date's outcome is
+logged with its counts.
+
+Still missing, by design: deleting PhotoCull's archived copy after Immich
+confirmed the asset (that destroys data, so it is a later, owner-approved,
+opt-in step; the archive stays the durable second copy), and creating RAW+JPG
+stacks — Immich v3 has no automatic stacking and the client returns no asset
+ids, so a capture goes up as two assets.
 
 ## 10. Immich from the Mac app (single-machine)
 
@@ -564,11 +631,10 @@ disconnected), the pass moves on to the next date, and the archive copy is not
 touched.
 
 **Home-server owners.** Once Server sync is configured, the server's Finalize is
-meant to be the single owner of the Finalize → Immich hand-off, so the Mac
-section is disabled with a one-line explanation and the upload path refuses —
-including for a pass that is already running, which stops before its next file.
-The home server has no Immich upload yet, so until it gets one, Immich uploads
-are off while Server sync is configured.
+the single owner of the Finalize → Immich hand-off (§9), so the Mac section is
+disabled with a one-line explanation and the upload path refuses — including for
+a pass that is already running, which stops before its next file. Configure the
+hand-off on the server (§6) and the Mac's section stays off.
 
 **Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
 client does not return asset ids, so the Mac hand-off uploads the pair as two

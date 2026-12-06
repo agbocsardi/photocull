@@ -58,15 +58,21 @@ public struct ImmichClient: Sendable {
 
     private let origin: URL
     private let apiKey: String
+    private let spoolDirectory: URL
     private let http: SessionOwner
     private let uploads: UploadLimiter
 
     /// - Parameters:
     ///   - baseURL: the Immich server origin. A trailing `/api` is accepted.
     ///   - apiKey: an Immich API key with the `asset.upload` permission.
-    public init(baseURL: URL, apiKey: String) {
+    ///   - spoolDirectory: where the multipart bodies are written before they
+    ///     are streamed (docs/REMOTE-CULL.md §9). The system temp directory by
+    ///     default; a host whose `TMPDIR` is RAM-backed passes one on disk.
+    public init(baseURL: URL, apiKey: String,
+                spoolDirectory: URL = FileManager.default.temporaryDirectory) {
         self.origin = Self.origin(baseURL)
         self.apiKey = apiKey
+        self.spoolDirectory = spoolDirectory
         self.http = SessionOwner()
         self.uploads = UploadLimiter(limit: Self.maxConcurrentUploads)
     }
@@ -116,7 +122,8 @@ public struct ImmichClient: Sendable {
         let boundary = "photocull-\(UUID().uuidString)"
         let (created, modified) = (Self.iso8601(createdAt), Self.iso8601(modifiedAt))
         let body = try ImmichMultipart.spool(fileAt: file, boundary: boundary,
-                                             createdAt: created, modifiedAt: modified)
+                                             createdAt: created, modifiedAt: modified,
+                                             in: spoolDirectory)
         defer { try? FileManager.default.removeItem(at: body.folder) }
 
         var request = URLRequest(url: url(["api", "assets"]))
