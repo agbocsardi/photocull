@@ -35,10 +35,10 @@ libraries only.
   policy) and the golden-hash check (`image-core` check binary over synthetic inputs:
   8 orientations, turns, ±tilt, crop, P3, RAW containers) wired into `check-all.sh`;
   hashes equal on the Mac and in `swift:6.2-noble`
-- [ ] P2-previews: `PreviewStore` generates through `PhotoCullImage` on both platforms
+- [x] P2-previews: `PreviewStore` generates through `PhotoCullImage` on both platforms
   (`formatVersion` 2, Linux warm-up, RAW-only stems previewed), `#if canImport(ImageIO)`
   gates removed there, REMOTE-CULL §4/§7 updated
-- [ ] P2-edits: `ImagePipeline.export` → `pc_render`; Finalize `.applyCrop` and
+- [x] P2-edits: `ImagePipeline.export` → `pc_render`; Finalize `.applyCrop` and
   `ImmichEdits.render` portable (Linux `unsupportedPlatform` paths gone); `EditRenderer`
   → `pc_render_rgba`; `coverScale` from the core; `renderVersion` in the C2 edit fingerprint
 
@@ -114,3 +114,11 @@ libraries only.
   check binary. check-image-core.sh pins MACOSX_DEPLOYMENT_TARGET (a shared target dir
   had rebuilt libjpeg-turbo for macOS 27 → link warnings). P2-previews and P2-edits
   launched in parallel (disjoint files).
+- P2-edits merged (`ab8a796`): atomic export write (no write-through of a planted
+  symlink), grayscale editor sources drawn in sRGB (blank canvas before), CMYK documented.
+  Fixed on main: fixture-startup UserDefaults shadow lacked stringArray (`f84625a`), so
+  `check-all.sh --with-fixture-startup` is green again.
+- P2-previews merged (`a842448`): `.jpg.none` negative marker (listings no longer
+  re-read unrenderable RAWs every poll), render failure after probe = pending/404 not 500,
+  three render slots, canDecode removed. Linux photocull-serve + PhotoCullTests 312/312.
+  Phase 2 done; P3-api next.
