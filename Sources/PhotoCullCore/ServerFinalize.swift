@@ -5,16 +5,17 @@ import Darwin
 import Glibc
 #endif
 
-// ServerFinalize.swift — Finalize on a host that owns the photos but has none of
-// the Mac's frameworks (docs/REMOTE-CULL.md §8).
+// ServerFinalize.swift — Finalize on a host that owns the photos but has no
+// macOS Trash (docs/REMOTE-CULL.md §8).
 //
-// The Mac app's Finalize moves rejects to the macOS Trash and can render edited
-// keepers with ImageIO. A headless host has neither: it keeps rejects in its own
-// `<parent of inbox>/trash/<date>/` folder and archives keepers byte for byte,
-// except the JPG of a keeper whose stored Mac-rendered edit it can verify (§8).
-// Everything else is the Mac's own code: the session lock, the claims directory,
-// the recovery record and progress journal, exclusive renames that never replace
-// a file, and the emptied-session cleanup.
+// The Mac app's Finalize moves rejects to the macOS Trash. A headless host
+// keeps rejects in its own `<parent of inbox>/trash/<date>/` folder and
+// renders edited RAW-backed keepers with the same portable image-core pipeline
+// (`ImagePipeline.export`), archiving the edited JPEG under the original JPG's
+// name and sending the uncropped original JPG to `trash/<date>/`. Everything
+// else is the Mac's own code: the session lock, the claims directory, the
+// recovery record and progress journal, exclusive renames that never replace a
+// file, and the emptied-session cleanup.
 //
 // What differs is the policy, and it is opt-in through `FinalizeHooks` so the
 // Mac keeps its own behaviour (undecided → keep, `_2` suffix on collision):
@@ -53,12 +54,18 @@ public struct ServerFinalizeResult: Sendable, Equatable {
     public var reject: Int
     /// Session folders kept because they still hold more than a sidecar.
     public var retainedFolders: [String]
+    /// Inbox file name → the name it was given in `archive/<date>/`, so the
+    /// host can key an edited keeper's render on the name the archive really
+    /// holds (§8, `FinalizeResult.archivedNames`).
+    public var archivedNames: [String: String]
 
-    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String]) {
+    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String],
+                archivedNames: [String: String] = [:]) {
         self.total = total
         self.keep = keep
         self.reject = reject
         self.retainedFolders = retainedFolders
+        self.archivedNames = archivedNames
     }
 }
 
@@ -77,47 +84,51 @@ public enum ServerFinalize {
     /// Finalize one session where it lives. Throws `ServerFinalizeRefusal` for the
     /// refusals the API reports as 409; anything else is a failure.
     ///
-    /// `log` reports the decisions that are not errors but leave a photo as it
-    /// was — today, an edited keeper whose stored render is unreadable or stale
-    /// (or a keeper the session rotates with no render at all) keeps its
-    /// original JPG — and the opposite: a keeper archived as its stored render
-    /// although this host's session shows no edit at all, i.e. a cleared edit
-    /// whose withdraw has not arrived yet (docs/REMOTE-CULL.md §8).
+    /// `beforeMoves`, when provided, runs under the session lock after every
+    /// refusal check (readiness, trash destinations and strict archive
+    /// destinations) has passed and before any photo moves, with the exact
+    /// sidecar and pairs Finalize is about to move.
+    ///
+    /// `log` reports decisions that are not errors — such as an edited keeper
+    /// whose render failed or could not preserve EXIF, so its original JPG
+    /// stayed in the archive (docs/REMOTE-CULL.md §8).
     public static func run(cfg: PCConfig, date: String,
+                           beforeMoves: ((_ session: Session, _ jpgPairs: [(stem: String, jpg: URL)]) -> Void)? = nil,
                            log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
         try FinalizeDirectory.basename(date)
         let mover = TrashMover(root: try trashRoot(cfg: cfg), date: date)
         // Filled by the in-lock policy check below; a finalize that moves
         // anything has passed it.
         var counted: (total: Int, keep: Int, reject: Int)?
-        // The stored renders this host may archive in place of an original JPG,
-        // decided under the lock and before any destination exists.
-        var renders: [String: URL] = [:]
         let hooks = FinalizeHooks(
             trash: { try mover.move($0) },
             prepare: { preparation in
                 counted = try readiness(preparation: preparation, cfg: cfg, date: date)
-                renders = usableRenders(preparation: preparation, cfg: cfg, date: date, log: log)
                 // The trash side is a destination set too: a symlinked trash
                 // folder or a taken reject name is refused here, under the lock
                 // and before anything moves, instead of failing the move phase
                 // with photos already parked in the claims folder. An edited
-                // keeper's original JPG joins that set when its render is used.
+                // RAW-backed keeper's original JPG joins that set because
+                // Finalize archives its render and trashes the original.
                 var names = preparation.rejectedNames
-                names += preparation.editedKeepers.filter { renders[$0.stem] != nil }.map(\.jpg)
+                names += preparation.editedKeepers
+                    .filter { ImmichEdits.isEdited(session: preparation.session, stem: $0.stem) }
+                    .map(\.jpg)
                 try mover.verifyDestinations(names)
+            },
+            beforeMoves: beforeMoves.map { callback in
+                { preparation in callback(preparation.session, preparation.jpgPairs) }
             },
             strictDestinations: true,
             allMoved: { try recordFinalized(cfg: cfg, date: date) },
             rejectOrphanRAWs: true,
-            // Edits are derived data: nil keeps the original JPG and never
-            // fails the move phase.
-            archiveEdit: { stem in renders[stem.uppercased()] },
             log: { message in log("\(date): \(message)") })
         let result: FinalizeResult
         do {
-            // No dump: exports need ImageIO. Keepers keep their own bytes,
-            // except an edited keeper whose Mac-rendered edit is stored here.
+            // No dump: the server Finalize writes no dump folder. RAW-backed
+            // edited keepers are rendered natively via image-core (`archiveEdit`
+            // is nil) from the authoritative sidecar, and JPG-only keepers keep
+            // their original bytes.
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
                                       dumpOverride: nil, hooks: hooks)
         } catch let error as FinalizeSafetyError where error.lockContention {
@@ -135,49 +146,8 @@ public enum ServerFinalize {
         }
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
-                                    retainedFolders: result.retainedFolders)
-    }
-
-    /// Under the session lock and before any destination exists: for each keeper
-    /// whose archive JPG could be its edit, the stored render if it can be
-    /// trusted. Anything unusable is logged and its stem is left out, so Finalize
-    /// archives the original JPG (docs/REMOTE-CULL.md §8). A render the Mac never
-    /// sent for a photo this host sees no rotation for cannot be told from an
-    /// unedited photo — crop and tilt never leave the Mac (§7) — so it is silent.
-    private static func usableRenders(preparation: FinalizePreparation, cfg: PCConfig,
-                                      date: String, log: (String) -> Void) -> [String: URL] {
-        // Only the stored renders can replace an original: iterate them, not the
-        // candidates, so a date with no edits logs nothing at all.
-        let candidateByName = Dictionary(preparation.editedKeepers.map { ($0.stem, $0.jpg) },
-                                         uniquingKeysWith: { first, _ in first })
-        let stored: [SyncStore.SyncEdit]
-        do {
-            stored = try SyncStore.edits(cfg: cfg, date: date)
-        } catch {
-            log("\(date): keeping every original JPG: cannot read "
-                + "\(SyncStore.editsFolderName)/\(date)/ (\(error))")
-            return [:]
-        }
-        var usable: [String: URL] = [:]
-        for edit in stored {
-            guard let jpg = candidateByName[edit.stem] else { continue }
-            let rotation = preparation.session.quarterTurns(for: edit.stem)
-            switch SyncStore.editedKeeperRender(cfg: cfg, date: date, stem: edit.stem,
-                                                rotation: rotation) {
-            case .usable(let url):
-                usable[edit.stem] = url
-            case .unusable(let issue):
-                log("\(date): keeping the original \(jpg): \(issue)")
-            }
-        }
-        // A rotation is the one edit this host knows about: a keeper it sees
-        // rotated must not be archived unturned without an edit, so say why.
-        for keeper in preparation.editedKeepers
-        where usable[keeper.stem] == nil && preparation.session.quarterTurns(for: keeper.stem) != 0 {
-            log("\(date): keeping the original \(keeper.jpg): it is rotated but has no usable "
-                + "rendered edit in \(SyncStore.editsFolderName)/\(date)/")
-        }
-        return usable
+                                    retainedFolders: result.retainedFolders,
+                                    archivedNames: result.archivedNames[date] ?? [:])
     }
 
     /// The durable §7 marker, written by `FinalizeHooks.allMoved` the moment the

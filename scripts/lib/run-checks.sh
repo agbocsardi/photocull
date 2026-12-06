@@ -90,6 +90,9 @@ run_regular() (
       "$PM_BIN/PhotoCullTests" --finalize-safety-only ;;
   esac
   local check
+  # The portable image core's golden hashes (docs/IMAGE-PIPELINE.md §5): a byte-level
+  # change in its output is a hard failure, not a diff to eyeball later.
+  "$ROOT/scripts/check-image-core.sh"
   for check in "${group[@]}"; do
     case "$check" in
       edit-rendering) "$BUILD/EditRenderingChecks" ;;
@@ -152,6 +155,9 @@ if [[ "$mode" == all ]] || $fixture; then
   build_package
 elif [[ ${group[0]} == core ]]; then
   build_package --product PhotoCullTests
+else
+  # Standalone checks skip `build_package` but still link `libphotocull_image.a`.
+  "$ROOT/scripts/build-image-core.sh"
 fi
 export TMPDIR="$RUN/"
 init_check_build

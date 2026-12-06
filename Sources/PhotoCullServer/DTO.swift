@@ -132,7 +132,10 @@ public enum DecisionValue: String, Codable, Sendable, CaseIterable {
     case undecided
 }
 
-/// Crop rectangle in source-photo coordinates.
+/// Crop rectangle as the sidecar stores it: normalized 0…1 fractions with the
+/// origin top-left, in the frame the photo is shown in after EXIF orientation,
+/// quarter turns and tilt (the same rect `CropRect` in `PhotoCullCore.Session`
+/// documents).
 public struct CropRect: Codable, Sendable, Equatable {
     public var x: Double
     public var y: Double
@@ -147,21 +150,25 @@ public struct CropRect: Codable, Sendable, Equatable {
     }
 }
 
-/// Per-field sidecar stamps of the two fields API v1 can change
+/// Per-field sidecar stamps of the fields API v1 can change
 /// (docs/REMOTE-CULL.md §2, §3): a client that knows them can tell which side
-/// of a shared session last wrote a decision or a rotation. Additive — a
-/// client that ignores the key loses nothing — and an absent field means the
-/// sidecar never stamped it.
+/// of a shared session last wrote a decision, a rotation, a crop or a tilt.
+/// Additive — a client that ignores the key loses nothing — and an absent field
+/// means the sidecar never stamped it.
 public struct SessionStamps: Codable, Sendable, Equatable {
     public var decision: Int64?
     public var rotation: Int64?
+    public var crop: Int64?
+    public var tilt: Int64?
 
-    /// Nil (no key at all) when neither field carries a stamp; a field without
-    /// one is omitted, not sent as 0.
-    public init?(decision: Int64, rotation: Int64) {
-        guard decision > 0 || rotation > 0 else { return nil }
+    /// Nil (no key at all) when no field carries a stamp; a field without one
+    /// is omitted, not sent as 0.
+    public init?(decision: Int64, rotation: Int64, crop: Int64 = 0, tilt: Int64 = 0) {
+        guard decision > 0 || rotation > 0 || crop > 0 || tilt > 0 else { return nil }
         self.decision = decision > 0 ? decision : nil
         self.rotation = rotation > 0 ? rotation : nil
+        self.crop = crop > 0 ? crop : nil
+        self.tilt = tilt > 0 ? tilt : nil
     }
 }
 
@@ -178,7 +185,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
     public var crop: CropRect?
     /// Preview URL including the `?v=<etag>` cache buster.
     public var preview: String
-    /// Stamps for `decision` and `rotation`; absent when neither has one.
+    /// Per-field stamps for `decision`, `rotation`, `crop` and `tilt`; absent when none has one.
     public var stamps: SessionStamps?
 
     public init(stem: String, hasRaw: Bool, decision: DecisionValue, rotation: Int,
@@ -250,11 +257,16 @@ public struct SessionDetail: Codable, Sendable, Equatable {
 
 /// A validated change ready to be applied by a backend.
 ///
-/// `at` is already clamped to the server clock by the time a backend sees it.
+/// `at` is already clamped to the server clock and the value normalized (the
+/// Mac's crop clamping and tilt grid, §3) by the time a backend sees it.
 public struct SessionChange: Sendable, Equatable {
     public enum Value: Sendable, Equatable {
         case decision(DecisionValue)
         case rotation(Int)
+        /// `nil` clears the crop.
+        case crop(CropRect?)
+        /// Degrees on the Mac's 0.25 grid; 0 clears the tilt.
+        case tilt(Double)
     }
 
     public var stem: String

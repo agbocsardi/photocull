@@ -4,38 +4,29 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
-#if canImport(ImageIO)
-import CoreGraphics
-#endif
-
-// ImmichEdits.swift — the rendered "edited keeper" JPEGs the Mac app's Immich
-// hand-off uploads in place of the archived originals (docs/REMOTE-CULL.md §10).
+// ImmichEdits.swift — the rendered "edited keeper" JPEGs uploaded to Immich
+// in place of the archived originals (docs/REMOTE-CULL.md §8, §9, §10).
 //
 // A session's cropped, tilted or rotated keepers are rendered to JPEG *before*
-// Finalize, while the inbox sidecar still exists, into a derived cache outside
-// the inbox, archive and dump:
+// Finalize moves the originals, while the inbox sidecar still exists, into a
+// derived dot-folder outside the inbox, archive and dump:
 //
-//     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+//     Mac:    <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+//     Server: <parent of inbox>/.photocull-edits/<date>/<STEM>-edit.jpg
 //
 // The render is what reaches Immich as that photo's JPG, under the archived
 // JPG's own name, so Immich gets one JPG per photo rather than a second edited
 // one. A keeper with a RAW is archived as this same render (`CORE-SPEC.md` §7):
 // the archive holds the edit, and the RAW its original pixels.
 //
-// The dot-folder is the same shape as `.photocull-previews/` and
-// `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and
-// it lives in the already mode-gated library root, so a DEV run can only ever
+// Both dot-folders share the shape of `.photocull-previews/` and
+// `.photocull-incoming/`: they are never seen by Library, Ingest or Finalize,
+// and live in the already mode-gated library root, so a DEV run can only ever
 // write inside the dev library. Nothing here touches the originals.
 
 public enum ImmichEdits {
     /// `<parent of inbox>/.photocull-immich-renders`.
     public static let folderName = ".photocull-immich-renders"
-    #if canImport(ImageIO)
-    /// Finalize's own export quality: the render must stay the edited keeper's
-    /// exported copy, not a second interpretation of it. Same constant Finalize's
-    /// `.applyCrop` dump output uses.
-    public static let quality = ImagePipeline.exportQuality
-    #endif
 
     /// One keeper that needs a rendered copy.
     public struct Job: Sendable, Equatable {
@@ -61,7 +52,6 @@ public enum ImmichEdits {
 
     public enum EditError: Error, LocalizedError, Equatable {
         case unsafePath(String)
-        case unsupportedPlatform
         /// A render could not be given its archive name; it was dropped rather
         /// than left on a stem Finalize may have reused for another photo.
         case cannotName(String)
@@ -69,7 +59,6 @@ public enum ImmichEdits {
         public var errorDescription: String? {
             switch self {
             case .unsafePath(let detail): return "Immich edits: unsafe cache path — \(detail)"
-            case .unsupportedPlatform: return "Immich edits: editing is unsupported on this platform"
             case .cannotName(let detail): return "Immich edits: could not name a render — \(detail)"
             }
         }
@@ -99,21 +88,42 @@ public enum ImmichEdits {
     /// The keep/undecided photos in one session whose sidecar edit is not the
     /// identity. The Mac rule treats `undecided` as a keeper, so only `reject`
     /// is excluded; a RAW-only stem has no decodable source and is skipped.
-    public static func plan(cfg: PCConfig, date: String) throws -> [Job] {
+    ///
+    /// `destinationFolder` defaults to this cache's date folder (the Mac's
+    /// pre-Finalize renders, §10). The server's own Finalize passes its
+    /// `.photocull-edits/<date>/` so the render lands where the hand-off reads
+    /// and uploads from (§7/§8/§9).
+    public static func plan(cfg: PCConfig, date: String,
+                            destinationFolder: URL? = nil) throws -> [Job] {
         let folder = Library.inboxFolder(cfg: cfg, date: date)
         let session = try Session.load(folder: folder)
         let (pairs, _) = try FilePairs.scan(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
-        let cache = try directory(cfg: cfg, date: date)
+        let cache = try destinationFolder ?? directory(cfg: cfg, date: date)
+        return plan(session: session, jpgPairs: pairs.map { ($0.stem, $0.jpg) },
+                    date: date, destinationFolder: cache)
+    }
+
+    /// True when `stem` is a non-rejected photo with a non-identity edit.
+    public static func isEdited(session: Session, stem: String) -> Bool {
+        guard session.get(stem) != .reject else { return false }
+        let crop = session.crop(for: stem)
+        let tilt = session.tilt(for: stem)
+        let turns = session.quarterTurns(for: stem)
+        return !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0
+    }
+
+    /// Plan directly from a session and scanned pairs already captured under a
+    /// lock (used by server Finalize's `beforeMoves` hook so the rendered set
+    /// describes the exact sidecar Finalize moves, never a racing re-read).
+    public static func plan(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String,
+                            destinationFolder: URL) -> [Job] {
         var jobs: [Job] = []
-        for pair in pairs {
-            guard session.get(pair.stem) != .reject else { continue }
-            let crop = session.crop(for: pair.stem)
-            let tilt = session.tilt(for: pair.stem)
-            let turns = session.quarterTurns(for: pair.stem)
-            guard !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0 else { continue }
+        for pair in jpgPairs where isEdited(session: session, stem: pair.stem) {
             jobs.append(Job(date: date, stem: pair.stem, source: pair.jpg,
-                            destination: cache.appendingPathComponent(pair.stem + "-edit.jpg"),
-                            crop: crop, tilt: tilt, quarterTurns: turns))
+                            destination: destinationFolder.appendingPathComponent(pair.stem + "-edit.jpg"),
+                            crop: session.crop(for: pair.stem),
+                            tilt: session.tilt(for: pair.stem),
+                            quarterTurns: session.quarterTurns(for: pair.stem)))
         }
         return jobs
     }
@@ -150,13 +160,8 @@ public enum ImmichEdits {
         let temporaryName = ".tmp-" + UUID().uuidString + ".jpg"
         let temporary = folder.appendingPathComponent(temporaryName)
         defer { _ = try? FileManager.default.removeItem(at: temporary) }
-        #if canImport(ImageIO)
         try ImagePipeline.export(src: job.source, crop: job.crop, to: temporary,
-                                 quality: quality, tilt: job.tilt,
-                                 quarterTurns: job.quarterTurns)
-        #else
-        throw EditError.unsupportedPlatform
-        #endif
+                                 tilt: job.tilt, quarterTurns: job.quarterTurns)
         try directory.verifyVisible()
         // Replaces an existing render of the same stem atomically: the upload
         // pass never sees the file missing or half-written.

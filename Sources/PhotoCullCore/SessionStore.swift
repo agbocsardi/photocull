@@ -90,9 +90,10 @@ public enum SessionStore {
         let directory = try lock(folder, retryFor: window)
         defer { directory.releaseLock() }
         let disk = try FinalizeSidecar.capture(directory).session()
+        let before = disk.encodedData()
         let merged = try merge(disk)
         let bytes = merged.encodedData()
-        let changed = !disk.hasSameContent(as: merged)
+        let changed = bytes != before
         // The lock pins the original inode; refuse if the path now names another folder.
         try directory.verifyVisible()
         try bytes.write(to: directory.url.appendingPathComponent(Session.fileName), options: .atomic)

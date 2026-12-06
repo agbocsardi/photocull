@@ -129,32 +129,29 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 3. Otherwise (keep **or** undecided) → archive `jpg` and `raw` into
    `cfg.paths.archive/{date}/`, and when `dump == true` write the JPG into the dump
    folder. With `.original` copy bytes; with `.applyCrop` and a non-full-frame crop,
-   write a re-encoded cropped JPEG via `ImagePipeline.export` and count it in `cropped`.
+   write a re-encoded cropped JPEG via `ImagePipeline.export` (image-core, so a Linux
+   host renders the same bytes) and count it in `cropped`.
    **Except an edited keeper that has a RAW** — a sidecar crop that is not
    full-frame, a non-zero tilt, or a non-zero rotation. This is the archive rule,
    independent of `dump`/`cropMode` (those decide the dump copy only). The archive
    then gets the *edited* JPEG under the original JPG's name, and the **uncropped
    original JPG goes to the trash**: the RAW keeps those pixels, so the owner asked for one
    keeper, not the original twice. The edit is the same `ImagePipeline.export`
-   render at `ImagePipeline.exportQuality`, written into Finalize's own staging
-   folder inside the claims directory and then exclusive-renamed into the archive
+   render (image-core q95, byte-identical on macOS and Linux), written into Finalize's own
+   staging folder inside the claims directory and then exclusive-renamed into the archive
    (never replacing a destination; its JPG and RAW share the existing `_2` suffix
-   on a collision). It keeps the original's EXIF/TIFF/ExifAux/GPS/IPTC property
-   dictionaries — every orientation tag 1, for the rendered pixels, and the EXIF
-   pixel dimensions set to the render's — and its file modification time, while
-   the access time is left alone. XMP is **not** carried: a re-encoded JPEG keeps
-   the camera's metadata, not a Lightroom sidecar's (ImageIO would need
-   `CGImageDestinationAddImageAndMetadata` for that, which replaces the property
-   dictionaries this path writes). It counts in `archived` and `archivedEdits`;
-   its original counts in `trashed`.
-   A render that cannot be produced, cannot be read (source properties included:
-   a metadata-less re-encode must never replace the original), or has no stored
-   render on a host keeps the original JPG, counts in `editFallbacks`, and never
-   fails the run — including the jobs after it: only a failed **dump** export
-   stops admitting new exports, an edit failure is one photo's fallback.
+   on a collision). It carries the original's EXIF (Orientation reset to 1,
+   ImageWidth/ImageLength/PixelXDimension/PixelYDimension set to the render's, thumbnail
+   dropped), its source ICC profile, and its file modification time, while the access time
+   is left alone. It counts in `archived` and `archivedEdits`; its original counts in `trashed`.
+   A render that cannot be produced, cannot preserve EXIF (`requireMetadata: true`:
+   if the source carried EXIF that image-core had to drop whole, fail rather than
+   replacing the original with a metadata-less re-encode), or has no usable stored
+   render when `FinalizeHooks.archiveEdit` is supplied keeps the original JPG, counts
+   in `editFallbacks`, and never fails the run — including the jobs after it: only a
+   failed **dump** export stops admitting new exports, an edit failure is one photo's fallback.
    **A JPG-only edited keeper is archived unchanged**: nothing would back up a
-   replacement. A host without ImageIO supplies the Mac-rendered copy through
-   `FinalizeHooks.archiveEdit` (`docs/REMOTE-CULL.md` §8).
+   replacement.
    The recovery record's per-source plan says `plannedEditedJPEG` /
    `plannedOriginalAfterArchive: "Trash"` when this run means to archive the
    render; it is a plan, so a fallback shows up in the journal (a plain `archive`
@@ -190,32 +187,43 @@ sorted first date for one date, else `"<first> to <last>"`.
 
 ## 8. Image pipeline (`ImagePipeline.swift`)
 
-- `load`: `CGImageSourceCreateThumbnailAtIndex` with
+The file has two halves. The portable half (`export`, `coverScale`) compiles and runs
+on every host and calls image-core (`PhotoCullImage`, docs/IMAGE-PIPELINE.md §4); the
+rest is ImageIO/CoreGraphics display machinery, behind `#if canImport(ImageIO)` and
+macOS-only.
+
+- `export(src:crop:to:tilt:quarterTurns:requireMetadata:)`: nil or full-frame crop and a
+  zero tilt and rotation → byte copy (`FileManager.copyItem`). Otherwise read the source
+  bytes, hand them with the edit to `ImageCore.render`, and write the returned JPEG to `dst`.
+  Order: quarter turns → tilt → crop. Quality and the metadata policy are the core's,
+  not Swift's: exports are q95 4:2:0, EXIF is carried with Orientation reset to 1 and
+  ImageWidth/ImageLength/PixelXDimension/PixelYDimension rewritten to the output size
+  (a thumbnail is dropped, and an EXIF that cannot be made truthful is dropped whole),
+  and the source ICC profile is copied verbatim. With `requireMetadata: true` — Finalize's
+  archive copy, §7 — a source JPEG that carried EXIF whose EXIF was dropped whole fails
+  instead of replacing the original with a metadata-less re-encode; dump and Immich
+  exports leave it off. Byte-identical on macOS and Linux, and shared by Finalize's
+  archive edits, `.applyCrop` dumps and `ImmichEdits.render`.
+- `coverScale(width:height:degrees:)`: the core's `ImageCore.coverScale`. The GPU live
+  tilt (`ImagePane.liveTiltImage`), the crop overlay and the exporter share it.
+- `load(url:maxPixel:)`: `CGImageSourceCreateThumbnailAtIndex` with
   `kCGImageSourceCreateThumbnailFromImageAlways: true`,
   `kCGImageSourceThumbnailMaxPixelSize: maxPixel`,
   `kCGImageSourceCreateThumbnailWithTransform: true` (this applies EXIF orientation),
   `kCGImageSourceShouldCacheImmediately: true`.
 - `thumbnail`: same but allow `kCGImageSourceCreateThumbnailFromImageIfAbsent`.
+- `embeddedThumbnail`: only the embedded EXIF thumbnail, never a synthesized one.
 - `orientedPixelSize`: EXIF PixelWidth/PixelHeight swapped when orientation is 5...8.
 - `crop`: rect is normalized in oriented space with **origin top-left**; convert to
   CGImage pixel space (which is top-left origin for CGImage cropping with
   `cropping(to:)`) and guard against zero/out-of-range sizes. Full-frame → return input.
+  The display-resolution crop; the export uses the core's identical integer math.
 - `applyOrientation`: the 8 EXIF cases (1 none, 2 flip H, 3 rotate 180, 4 flip V,
   5 transpose, 6 rotate 90 CW, 7 transverse, 8 rotate 90 CCW).
-- `writeJPEG`: `CGImageDestinationCreateWithURL` with `kUTTypeJPEG`/`UTType.jpeg.identifier`,
-  plus an optional metadata dictionary written beside the pixels.
-- `preservedMetadata`: the source's EXIF/TIFF/GPS/IPTC/Aux properties with every
-  orientation tag set to 1 and the EXIF pixel dimensions set to the render's, ready
-  for `writeJPEG`. Returns nil when the source's properties cannot be read; XMP and
-  8BIM are not copied (see §7).
-- `export`: nil or full-frame crop → byte copy (`FileManager.copyItem`); else decode at
-  full resolution, apply quarter turns, tilt and crop, then write JPEG at the given
-  quality **with `preservedMetadata`**, so an exported edit keeps the original's
-  capture date, camera, lens and GPS. (The owner's archive replaces the original with
-  it, `Finalize` §7, and the dump is a copy of the photo, not a new one.)
-  `requireMetadata: true` — the archive copy, §7 — turns unreadable source properties
-  into a failure instead of writing a metadata-less re-encode; the dump and Immich
-  exports leave it off.
+- `rotateQuarter`, `rotateToFill`: the CPU display helpers over those primitives
+  (`EditRenderer` renders through the core instead).
+- `writeJPEG`: `CGImageDestination`; used by the synthetic checks (`PreviewStore`
+  and `ImagePipeline.export` both encode through `image-core`).
 - `ImageCache`: LRU, capacity-bounded, `NSLock`-protected.
 
 ## Test expectations

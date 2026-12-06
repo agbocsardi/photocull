@@ -11,6 +11,11 @@ cd "$ROOT"
 ARCH_FLAGS=()
 if [ "${UNIVERSAL:-0}" = 1 ]; then ARCH_FLAGS=(--arch arm64 --arch x86_64); fi
 
+# image-core's staticlib must exist before SwiftPM links it, and a universal
+# app needs a universal library. A cargo no-op when it is already current.
+echo "==> scripts/build-image-core.sh"
+UNIVERSAL="${UNIVERSAL:-0}" "$ROOT/scripts/build-image-core.sh"
+
 echo "==> swift build -c $CONF --product PhotoCull ${ARCH_FLAGS[*]:-}"
 swift build -c "$CONF" --product PhotoCull ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
 

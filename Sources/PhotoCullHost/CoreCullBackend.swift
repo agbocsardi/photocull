@@ -92,16 +92,18 @@ public struct CoreCullBackend: CullBackend {
             throw CullBackendError.notFound("no preview source for \(stem) in session \(date)")
         }
         do {
+            // RAW-only stems too: image-core renders the JPEG the RAW embeds
+            // (a container it cannot open stays `generationUnavailable` → 404).
             let preview = try PreviewStore.previewData(cfg: cfg, date: date, stem: item.stem,
-                                                       source: source, declared: item.declaredPreviewSource,
-                                                       allowGenerate: item.jpg != nil)
+                                                       source: source, declared: item.declaredPreviewSource)
             return PreviewAsset(data: preview.data, etag: preview.etag)
         } catch let error as PreviewError {
             switch error {
             case .invalidComponent: throw CullBackendError.notFound(error.description)
             case .sourceUnreadable, .decodeFailed, .unsafePath:
                 throw CullBackendError.failure(error.description)
-            // No ImageIO here (or RAW-only without uploaded preview): only cached previews exist.
+            // No preview can be made here yet (the JPG has not arrived, or the
+            // RAW embeds no usable JPEG): the listing already says `-pending`.
             case .generationUnavailable: throw CullBackendError.notFound(error.description)
             }
         } catch {
@@ -131,6 +133,15 @@ public struct CoreCullBackend: CullBackend {
             case .rotation(let turns):
                 incoming.append(.init(stem: stem, field: .rotation,
                                       value: .rotation(turns), at: change.at))
+            case .crop(let rect):
+                incoming.append(.init(stem: stem, field: .crop,
+                                      value: .crop(rect.map {
+                                          PhotoCullCore.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                      }),
+                                      at: change.at))
+            case .tilt(let degrees):
+                incoming.append(.init(stem: stem, field: .tilt,
+                                      value: .tilt(degrees), at: change.at))
             }
         }
 
@@ -230,13 +241,15 @@ public struct CoreCullBackend: CullBackend {
                                 tilt: session.tilt(for: item.stem),
                                 crop: crop,
                                 preview: previewPath(date: date, stem: item.stem, etag: etag),
-                                // The two fields a client may write (§3):
+                                // The four fields a client may write (§3):
                                 // the uploading Mac compares these with its
                                 // own sidecar's stamps instead of guessing
                                 // which side changed a field last (§7).
                                 stamps: PhotoCullServer.SessionStamps(
                                     decision: session.stamp(item.stem, .decision),
-                                    rotation: session.stamp(item.stem, .rotation)))
+                                    rotation: session.stamp(item.stem, .rotation),
+                                    crop: session.stamp(item.stem, .crop),
+                                    tilt: session.stamp(item.stem, .tilt)))
         }
         let rev = Self.revision(sidecarBytes: sidecarBytes,
                                 manifestBytes: manifestBytes, photos: photos)
@@ -254,18 +267,17 @@ public struct CoreCullBackend: CullBackend {
     /// the PWA's poll re-fetches once a preview arrives or is replaced.
     private func previewETag(date: String, item: SyncSessionPhoto) throws -> String {
         guard let source = item.previewSourceURL else {
-            return "v\(PreviewStore.formatVersion)-pending"
+            return "v\(PreviewStore.versionTag)-pending"
         }
         do {
             return try PreviewStore.previewStatus(cfg: cfg, date: date, stem: item.stem,
-                                                  source: source, declared: item.declaredPreviewSource,
-                                                  allowGenerate: item.jpg != nil).etag
+                                                  source: source, declared: item.declaredPreviewSource).etag
         } catch let error as PreviewError {
             switch error {
             case .unsafePath:
                 throw CullBackendError.failure(error.description)
             case .invalidComponent, .sourceUnreadable, .decodeFailed, .generationUnavailable:
-                return "v\(PreviewStore.formatVersion)-pending"
+                return "v\(PreviewStore.versionTag)-pending"
             }
         }
     }

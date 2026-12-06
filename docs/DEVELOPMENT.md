@@ -2,32 +2,56 @@
 
 ## Build
 
-Requires macOS 14+ and the Swift toolchain. No Xcode project — this is a SwiftPM package,
-and the app bundle is assembled by a script.
+Requires macOS 14+ and the Swift toolchain, plus the image core's build tools:
+Rust (`rustup`/`cargo`), `cmake` and `nasm` (`docs/IMAGE-PIPELINE.md` §4). The
+Rust core (`image-core/`) compiles to a static library that the Swift package
+links, so it has to be built first:
 
 ```bash
-swift build                 # build the package
-swift run PhotoCullTests    # run the core test suite (exit 0 = pass)
-./scripts/build-icon.sh     # optional: rebuild resources/PhotoCull.icns from icon/icon-a.svg
-./scripts/build-app.sh      # build dist/PhotoCull.app
+brew install rustup cmake nasm # once; nasm only assembles x86_64 libjpeg-turbo SIMD
+./scripts/build-image-core.sh  # .build/image-core/lib/libphotocull_image.a (cargo no-op when current)
+swift build                    # build the package
+swift run PhotoCullTests       # run the core test suite (exit 0 = pass)
+./scripts/build-icon.sh        # optional: rebuild resources/PhotoCull.icns from icon/icon-a.svg
+./scripts/build-app.sh         # build dist/PhotoCull.app
 open dist/PhotoCull.app
 ```
+
+A bare `swift build` on a fresh checkout fails at link time with
+`library 'photocull_image' not found` until `scripts/build-image-core.sh` has
+run. `scripts/test.sh`, `scripts/check-all.sh` and `scripts/build-app.sh` run it
+themselves; `UNIVERSAL=1 scripts/build-image-core.sh` (or `UNIVERSAL=1
+scripts/build-app.sh`) builds the arm64 + x86_64 library the DMG needs.
 
 XCTest is not available in a CommandLineTools-only toolchain, so tests run through a small
 custom harness (`Sources/PhotoCullTests/Harness.swift`) rather than `swift test`.
 
 `PhotoCullCore`, `PhotoCullServer`, `PhotoCullHost` and `PhotoCullImmich` also build on
 Linux; the app target and its product are macOS-only. ImageIO is macOS-only, so on Linux
-metadata reads report just the file size, previews are served from an existing cache only,
-and Finalize's crop rendering and Trash are refused. Build and test a headless host in a
+metadata reads report just the file size and Finalize to Trash is refused. Image work does
+not need ImageIO: previews (including a RAW-only stem's embedded JPEG) and edited exports
+(`ImagePipeline.export`, so Finalize's crop rendering and `ImmichEdits.render`) run on the
+portable image core on both platforms and write the same bytes. Build and test a headless host in a
 container (Swift 6.2: the pinned Hummingbird needs tools 6.2, and older images silently
 re-resolve `Package.resolved`):
 
 ```bash
-docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v "$PWD":/src -w /src \
-  swift:6.2-noble swift build
-docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v "$PWD":/src -w /src \
-  swift:6.2-noble swift run PhotoCullTests
+docker build -f deploy/Dockerfile -t photocull-serve .   # image-core + the server
+```
+
+`deploy/Dockerfile` compiles the Rust core in a pinned Rust stage, so the image does not
+depend on the host's Rust version. A mounted checkout built by a plain `swift:6.2-noble`
+container needs that container's own image-core first: install cargo, cmake and nasm in
+it and run `scripts/build-image-core.sh` before `swift build` / `swift run PhotoCullTests`.
+The Mac's `.a` is a Mach-O file and cannot be reused in a Linux container, so copy the
+checkout inside the container rather than building into the mounted `.build/`:
+
+```bash
+docker run --rm -v "$PWD":/repo:ro swift:6.2-noble bash -c '
+  apt-get update -qq && apt-get install -y -qq cmake nasm gcc make curl >/dev/null &&
+  curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal && . $HOME/.cargo/env &&
+  cp -a /repo /tmp/src && cd /tmp/src && rm -rf .build &&
+  scripts/build-image-core.sh && swift run PhotoCullTests'
 ```
 
 ### Headless checks

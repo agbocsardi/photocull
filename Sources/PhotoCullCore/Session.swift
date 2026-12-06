@@ -9,8 +9,9 @@ public enum Decision: String, Codable, Sendable, CaseIterable {
     case keep, reject, undecided
 }
 
-/// Normalized crop rectangle in *oriented display space*, origin top-left.
-/// Values are 0...1 fractions of the oriented image's width/height.
+/// Normalized crop rectangle, origin top-left, in the frame the photo is shown
+/// in after EXIF orientation, quarter turns and tilt (the export applies it
+/// last). Values are 0...1 fractions of that frame's width/height.
 public struct CropRect: Codable, Sendable, Equatable {
     public var x: Double
     public var y: Double
@@ -389,14 +390,47 @@ public final class Session {
         return true
     }
 
-    /// True when this session already stores exactly `change`'s value.
+    /// True when this session already stores `change`'s normalized value.
     private func holdsValue(of change: SessionChange) -> Bool {
         switch (change.field, change.value) {
         case (.decision, .decision(let decision)): return get(change.stem) == decision
         case (.rotation, .rotation(let turns)):
             return quarterTurns(for: change.stem) == ((turns % 4) + 4) % 4
+        case (.crop, .crop(let rect)):
+            let mine = Session.normalizedCrop(crop(for: change.stem))
+            let theirs = Session.normalizedCrop(rect)
+            switch (mine, theirs) {
+            case (nil, nil): return true
+            case let (a?, b?):
+                return abs(a.x - b.x) < 1e-9 && abs(a.y - b.y) < 1e-9
+                    && abs(a.w - b.w) < 1e-9 && abs(a.h - b.h) < 1e-9
+            default: return false
+            }
+        case (.tilt, .tilt(let degrees)):
+            // The host puts a tilt on the Mac's 0.25° grid (§3), so compare the
+            // stored value with the normalized one it would have stored.
+            return abs(Session.normalizedTilt(tilt(for: change.stem)) - Session.normalizedTilt(degrees)) < 1e-9
         default: return false
         }
+    }
+
+    /// The crop a store keeps: clamped to the Mac's minimum size (0.02), with a
+    /// full-frame rect (within 0.005) normalized to `nil` (cleared).
+    public static func normalizedCrop(_ rect: CropRect?) -> CropRect? {
+        guard let rect,
+              rect.x.isFinite, rect.y.isFinite, rect.w.isFinite, rect.h.isFinite else { return nil }
+        let clamped = rect.clamped(minSize: 0.02)
+        return clamped.isFullFrame ? nil : clamped
+    }
+
+    /// The tilt a store keeps: on the Mac's 0.25° grid, and 0 below 0.05°.
+    /// `setTilt` already drops a near-zero angle; the grid is what the Mac's
+    /// slider and the API's `tilt` validation both use.
+    public static func normalizedTilt(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0 }
+        let clamped = min(max(degrees, -45), 45)
+        let rounded = (clamped * 4).rounded() / 4
+        return abs(rounded) < 0.05 ? 0 : rounded
     }
 
     /// Copy every field of `other` into this instance, keeping the object

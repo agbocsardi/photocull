@@ -3,6 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import PhotoCullCore
+import PhotoCullImage
 import PhotoCullServer
 
 /// One Mac → server pass. The app runs this at utility priority, never on the UI actor.
@@ -232,8 +233,8 @@ public struct SyncClient: Sendable {
                 }
                 _ = try await request(route + ["previews", item.stem], body: jpeg, type: "image/jpeg")
             } else if let raw = item.raw {
-                // RAW-only photo: render a preview via ImageIO when supported;
-                // if ImageIO cannot decode this RAW, skip the preview and still
+                // RAW-only photo: render its embedded JPEG through image-core;
+                // when the RAW has none (CR3, ORF), skip the preview and still
                 // upload the RAW original below.
                 guard entries[raw.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: raw.path)) else {
                     throw Issue("\(raw.lastPathComponent) changed before preview upload.")
@@ -330,14 +331,17 @@ public struct SyncClient: Sendable {
 
     // MARK: - Rendered edited keepers (§7)
 
-    /// What a cached render is still current for: the edit itself plus the
-    /// source JPG's size and modification time. Any change re-renders.
+    /// What a cached render is still current for: the edit itself, the source
+    /// JPG's size and modification time, and image-core's `renderVersion`. A
+    /// version bump re-renders every pending edit once, so a stored render is
+    /// never left behind the pipeline that now writes exports.
     private struct EditFingerprint: Codable, Equatable {
         var crop: [Double]?
         var tilt: Double
         var turns: Int
         var sourceSize: Int64
         var sourceMtimeNs: Int64
+        var renderVersion: UInt32
     }
 
     /// Renders and uploads one date's edited keepers, and withdraws the ones
@@ -382,7 +386,8 @@ public struct SyncClient: Sendable {
             }
             let fingerprint = EditFingerprint(crop: job.crop.map { [$0.x, $0.y, $0.w, $0.h] },
                                               tilt: job.tilt, turns: job.quarterTurns,
-                                              sourceSize: stamp.size, sourceMtimeNs: stamp.mtimeNs)
+                                              sourceSize: stamp.size, sourceMtimeNs: stamp.mtimeNs,
+                                              renderVersion: ImageCore.renderVersion)
             wanted[job.stem] = (job, fingerprint)
         }
         let route = ["api", "sync", "sessions", date, "edits"]
@@ -492,7 +497,8 @@ public struct SyncClient: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             let error = try? JSONDecoder().decode(ServerError.self, from: response.0)
             if error?.finalized == true { throw ServerFinalized() }
-            throw Issue("HTTP \(http.statusCode)" + (error.map { ": \($0.error)" } ?? ""))
+            throw Issue("HTTP \(http.statusCode)" + (error.map { ": \($0.error)" } ?? ""),
+                        statusCode: http.statusCode)
         }
         return response.0
     }
@@ -509,7 +515,11 @@ public struct SyncClient: Sendable {
     /// Internal, not private: `DecisionSync.swift` reports its refusals with it.
     struct Issue: LocalizedError {
         let message: String
-        init(_ message: String) { self.message = message }
+        let statusCode: Int?
+        init(_ message: String, statusCode: Int? = nil) {
+            self.message = message
+            self.statusCode = statusCode
+        }
         var errorDescription: String? { message }
     }
 

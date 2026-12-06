@@ -1,13 +1,109 @@
-#if canImport(ImageIO)
 import Foundation
+import PhotoCullImage
+
+// ImagePipeline.swift — the edited export and the shared geometry.
+//
+// This part is portable (docs/IMAGE-PIPELINE.md §7c): Finalize's `.applyCrop`
+// dump output and the Immich render of an edited keeper (Mac-made, or synced
+// to the server) all call image-core, so every host writes the same bytes at the
+// same quality (q95, docs §8). The ImageIO display helpers below stay on macOS.
+
+public enum ImagePipeline {
+    /// Read `src`, apply `quarterTurns`, then `tilt`, then `crop` (whichever are
+    /// set), and write the core's JPEG to `dst`. When nothing is set, the file
+    /// bytes are copied unchanged. This is the single edit pipeline the editor
+    /// preview also renders, so what you see while culling is what gets exported.
+    ///
+    /// `requireMetadata` turns an unpreservable source EXIF into a failure
+    /// instead of writing a metadata-less re-encode: if the source JPEG carried
+    /// an EXIF segment and `image-core` had to drop it whole, throw. Finalize's
+    /// archive copy sets it because that JPEG replaces the original in the
+    /// archive; dump and Immich exports keep the permissive behaviour.
+    public static func export(src: URL, crop: CropRect?, to dst: URL,
+                              tilt: Double = 0, quarterTurns: Int = 0,
+                              requireMetadata: Bool = false) throws {
+        let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
+        guard edited else {
+            try FileManager.default.copyItem(at: src, to: dst)
+            return
+        }
+        // Bytes in, bytes out: Finalize verifies the source's identity before
+        // and after this call, so the path read is the one it already resolved.
+        let source = try Data(contentsOf: src)
+        let turns = ((quarterTurns % 4) + 4) % 4
+        let edit = Edit(quarterTurns: Int32(turns), tiltDegrees: tilt,
+                        crop: crop.flatMap {
+                            $0.isFullFrame ? nil : Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                        })
+        let rendered: Data
+        do { rendered = try ImageCore.render(source, edit: edit) }
+        catch { throw pipelineError("could not render \(src.path): \(error)") }
+        if requireMetadata, hasExifAPP1(source), !hasExifAPP1(rendered) {
+            throw pipelineError("could not preserve EXIF metadata of \(src.path)")
+        }
+        // Atomic = temp file + rename in the destination folder: a symlink
+        // planted at `dst` is replaced, never written through, and a failed
+        // write leaves no partial file (the old ImageIO writer behaved the same).
+        try rendered.write(to: dst, options: .atomic)
+    }
+
+    /// True when a JPEG stream carries an APP1 Exif segment (`FF E1` with the
+    /// `"Exif\0\0"` header) before SOS/EOI.
+    static func hasExifAPP1(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            guard count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            var i = 2
+            while i < count {
+                guard bytes[i] == 0xFF else { return false }
+                while i < count && bytes[i] == 0xFF { i += 1 }
+                guard i < count else { return false }
+                let marker = bytes[i]
+                i += 1
+                if marker == 0xD9 || marker == 0xDA { return false }
+                if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8) { continue }
+                guard i + 2 <= count else { return false }
+                let segLen = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                guard segLen >= 2, i + segLen <= count else { return false }
+                if marker == 0xE1 && segLen >= 8 {
+                    let p = i + 2
+                    if bytes[p] == 0x45 && bytes[p + 1] == 0x78 && bytes[p + 2] == 0x69
+                        && bytes[p + 3] == 0x66 && bytes[p + 4] == 0x00 && bytes[p + 5] == 0x00 {
+                        return true
+                    }
+                }
+                i += segLen
+            }
+            return false
+        }
+    }
+
+    /// The scale factor that keeps a `width` × `height` canvas covered when
+    /// its content is rotated by `degrees` about the center. Single-sourced
+    /// with the core, so the GPU live-tilt view, the editor overlay and the
+    /// exporter render the exact same normalized geometry.
+    public static func coverScale(width: Double, height: Double, degrees: Double) -> Double {
+        ImageCore.coverScale(width, height, degrees)
+    }
+
+    /// A pipeline failure with a caller-readable message (ImageCoreError is not
+    /// a LocalizedError, and Finalize surfaces `localizedDescription`).
+    static func pipelineError(_ msg: String) -> NSError {
+        NSError(domain: "PhotoCullCore.ImagePipeline", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+}
+
+#if canImport(ImageIO)
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-// ImagePipeline.swift — decode, downsample, orient, crop, encode.
-// ImageIO-backed: macOS only. A host without it serves cached previews only.
+// Display and inspection helpers: the Mac's interactive path only. A host
+// without ImageIO serves cached previews and renders edits through the core.
 
-public enum ImagePipeline {
+extension ImagePipeline {
     /// Decode `url` downsampled so the longest edge is <= `maxPixel`,
     /// with EXIF orientation already applied.
     public static func load(url: URL, maxPixel: Int) -> CGImage? {
@@ -86,137 +182,17 @@ public enum ImagePipeline {
         return image.cropping(to: CGRect(x: px, y: py, width: pwid, height: phei))
     }
 
-    /// Decode `data` downsampled so the longest edge is <= `maxPixel`,
-    /// with EXIF orientation already applied (never touches the filesystem).
-    public static func load(data: Data, maxPixel: Int) -> CGImage? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
-        else { return nil }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-    }
-
-    /// Encode a CGImage as JPEG bytes in memory (never touches the filesystem).
-    public static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil)
-        else { throw pipelineError("could not create JPEG data destination") }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            throw pipelineError("could not finalize JPEG data")
-        }
-        return data as Data
-    }
-
-    /// True when `data` can be decoded by ImageIO via the same path as `load`.
-    public static func canDecode(data: Data) -> Bool {
-        load(data: data, maxPixel: 64) != nil
-    }
-
-    /// Write a CGImage as JPEG. `metadata` is the property dictionary to write
-    /// beside the pixels (`preservedMetadata`); nil writes none.
-    public static func writeJPEG(_ image: CGImage, to url: URL, quality: Double,
-                                 metadata: [CFString: Any]? = nil) throws {
+    /// Write a CGImage as JPEG.
+    public static func writeJPEG(_ image: CGImage, to url: URL, quality: Double) throws {
         guard let dest = CGImageDestinationCreateWithURL(
             url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { throw pipelineError("could not create JPEG destination at \(url.path)") }
-        var opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        if let metadata { opts.merge(metadata) { _, new in new } }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
         CGImageDestinationAddImage(dest, image, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw pipelineError("could not finalize JPEG at \(url.path)")
         }
     }
-
-    /// The original's EXIF / TIFF / GPS / IPTC properties, ready to write into
-    /// a re-encoded JPEG of `pixelWidth` × `pixelHeight`. The rendered pixels
-    /// are already upright and cropped, so every orientation tag is normalised
-    /// to 1 and the EXIF pixel dimensions describe the render. Reads only the
-    /// source's properties; the image data is not decoded.
-    public static func preservedMetadata(url: URL, pixelWidth: Int, pixelHeight: Int) -> [CFString: Any]? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        else { return nil }
-        var out: [CFString: Any] = [kCGImagePropertyOrientation: 1]
-        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
-            var copy = tiff
-            copy[kCGImagePropertyTIFFOrientation] = 1
-            out[kCGImagePropertyTIFFDictionary] = copy
-        }
-        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
-            var copy = exif
-            // Orientation is a top-level/TIFF key, not an EXIF-dictionary one:
-            // setting it here would be silently ignored.
-            copy[kCGImagePropertyExifPixelXDimension] = pixelWidth
-            copy[kCGImagePropertyExifPixelYDimension] = pixelHeight
-            out[kCGImagePropertyExifDictionary] = copy
-        }
-        if let aux = props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] {
-            out[kCGImagePropertyExifAuxDictionary] = aux
-        }
-        if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any] {
-            out[kCGImagePropertyGPSDictionary] = gps
-        }
-        if let iptc = props[kCGImagePropertyIPTCDictionary] as? [CFString: Any] {
-            out[kCGImagePropertyIPTCDictionary] = iptc
-        }
-        return out
-    }
-
-    /// Quality of every edited export: Finalize's `.applyCrop` dump output and
-    /// the Immich render of an edited keeper (`ImmichEdits`). One constant, so
-    /// "byte-identical to Finalize's export" holds by construction.
-    public static let exportQuality = 0.9
-
-    /// Read `src`, apply `quarterTurns` then `tilt` then `crop` (whichever are
-    /// set), write JPEG to `dst`. When nothing is set, copies the file bytes
-    /// unchanged. This is the single edit pipeline the preview also renders,
-    /// so what you see while culling is what gets exported.
-    ///
-    /// `requireMetadata` turns an unreadable source's property dictionary into a
-    /// failure instead of writing a metadata-less re-encode. Finalize's archive
-    /// copy sets it: that JPEG stands in for the original, so losing the capture
-    /// date, camera and GPS is a render failure, not a silent downgrade (review
-    /// L3). Dump and Immich exports keep the permissive behaviour.
-    public static func export(src: URL, crop: CropRect?, to dst: URL, quality: Double,
-                              tilt: Double = 0, quarterTurns: Int = 0,
-                              requireMetadata: Bool = false) throws {
-        let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
-        guard edited else {
-            try FileManager.default.copyItem(at: src, to: dst)
-            return
-        }
-        guard let size = orientedPixelSize(url: src) else {
-            throw pipelineError("could not read dimensions of \(src.path)")
-        }
-        let maxPixel = max(size.width, size.height)
-        guard var image = load(url: src, maxPixel: maxPixel) else {
-            throw pipelineError("could not decode \(src.path)")
-        }
-        image = rotateQuarter(image, turns: quarterTurns)
-        image = rotateToFill(image, degrees: tilt)
-        if let crop, !crop.isFullFrame {
-            guard let cropped = ImagePipeline.crop(image, to: crop) else {
-                throw pipelineError("invalid crop rect \(crop)")
-            }
-            image = cropped
-        }
-        // The edit is a copy of the photo, not a new one: capture date, camera,
-        // lens and GPS travel with the re-encoded pixels (Finalize archives
-        // this JPEG in place of the original, docs/CORE-SPEC.md §7).
-        let metadata = preservedMetadata(url: src, pixelWidth: image.width, pixelHeight: image.height)
-        if requireMetadata, metadata == nil {
-            throw pipelineError("could not read the metadata of \(src.path)")
-        }
-        try writeJPEG(image, to: dst, quality: quality, metadata: metadata)
-    }
-
     /// Rotate `image` by quarter turns (1 = 90° clockwise on screen).
     /// Reuses the EXIF orientation machinery: rotating an upright image 90°
     /// CW on screen is the same pixel rearrangement as applying EXIF 6, etc.
@@ -227,17 +203,6 @@ public enum ImagePipeline {
         case 3: return applyOrientation(image, orientation: 8)
         default: return image
         }
-    }
-
-    /// The scale factor that keeps a `width` × `height` canvas covered when
-    /// its content is rotated by `degrees` about the center. Shared by the
-    /// CPU `rotateToFill` and the GPU live-tilt preview, so both paths render
-    /// the exact same normalized geometry.
-    public static func coverScale(width: Double, height: Double, degrees: Double) -> Double {
-        let theta = degrees * .pi / 180
-        let w = width, h = height
-        let c = abs(cos(theta)), s = abs(sin(theta))
-        return max((w * c + h * s) / w, (w * s + h * c) / h)
     }
 
     /// Rotate `image` by `degrees` (positive = clockwise on screen), scaling
@@ -304,11 +269,6 @@ public enum ImagePipeline {
         ctx.interpolationQuality = .none
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
         return ctx.makeImage() ?? image
-    }
-
-    static func pipelineError(_ msg: String) -> NSError {
-        NSError(domain: "PhotoCullCore.ImagePipeline", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: msg])
     }
 }
 

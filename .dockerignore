@@ -4,7 +4,6 @@
 .build
 dist
 Tests
-scripts
 docs
 icon
 resources
@@ -12,3 +11,5 @@ resources
 *.dmg
 .env
 **/.env
+# Cargo's own output; the image builds image-core/ from source.
+image-core/target

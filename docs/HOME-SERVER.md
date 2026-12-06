@@ -17,7 +17,10 @@ docker build -f deploy/Dockerfile -t photocull-serve:dev .
 ```
 
 Dependencies come from `Package.resolved` only; a toolchain that would
-re-resolve them fails the build instead of shipping other versions.
+re-resolve them fails the build instead of shipping other versions. The image
+also compiles the portable image core (`image-core/`, Rust + `cmake`/`nasm`) in a
+pinned Rust stage, so the first build downloads more and takes longer, but the
+running container is unchanged: one statically linked `photocull-serve` binary.
 
 ## 2. Settings
 
@@ -47,13 +50,14 @@ chown -R "$PHOTOCULL_UID:$PHOTOCULL_GID" "$PHOTOCULL_DATA"
 
 The server never creates the root, the marker or the inbox. Session folders are
 `inbox/<YYYY-MM-DD>/`, holding photos plus the `.photocull.json` sidecar;
-`.photocull-previews/` (uploaded previews), `.photocull-edits/` (edited keepers
-rendered on the Mac, see §10) and `.photocull-incoming/` (upload manifests and
-staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no extra volume mounts
-are needed. `archive/` and `trash/` appear beside them once a session is
-finalized on the server (§8); `dump/` is Mac-only and stays empty. With the
-Immich hand-off on, `.photocull-immich/` joins them: the pending and failed date
-records, and the client's upload spool (§10).
+`.photocull-previews/` (previews, generated or uploaded), `.photocull-edits/`
+(edited keepers rendered by the server's Finalize, see §10) and
+`.photocull-incoming/` (upload
+manifests and staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no
+extra volume mounts are needed. `archive/` and `trash/` appear beside them once
+a session is finalized on the server (§8); `dump/` is Mac-only and stays empty.
+With the Immich hand-off on, `.photocull-immich/` joins them: the pending and
+failed date records, and the client's upload spool (§10).
 
 ## 4. Token and Immich key files
 
@@ -142,10 +146,11 @@ In PhotoCull on the Mac, open **Settings → Server sync** and enter:
 The Mac uploads previews first, then JPGs, then non-rejected RAWs (including
 RAW-only photos) ([REMOTE-CULL.md §7](REMOTE-CULL.md#7-mac--server-upload)).
 Sessions appear in the phone PWA as soon as previews arrive, and culling
-(keep/reject/rotation) writes the session sidecar. Photos placed in
-`inbox/<YYYY-MM-DD>/` by hand still work, though Linux cannot decode previews
-on its own. Abandoned `.part` files under `.photocull-incoming/` are safe to
-delete when no upload is running.
+(keep/reject/rotation) writes the session sidecar. The server can also render a
+preview itself — same image core, same bytes — so photos placed in
+`inbox/<YYYY-MM-DD>/` by hand get previews too, including a RAW-only file whose
+RAW embeds a JPEG. Abandoned `.part` files under `.photocull-incoming/` are safe
+to delete when no upload is running.
 
 ## 8. Finalize on the server
 
@@ -161,25 +166,30 @@ curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
 Keepers move to `archive/<date>/`, rejects and their RAWs (a rejected RAW-only
 stem included) to `trash/<date>/`, and the emptied session folder with its
 `.photocull.json` goes away along with that date's `.photocull-incoming/` and
-`.photocull-previews/` folders. An **edited keeper with a RAW** (the Mac
-cropped, tilted or rotated it and uploaded its render under
-`.photocull-edits/<date>/`, §7 of
-[REMOTE-CULL.md](REMOTE-CULL.md#7-mac--server-upload)) is archived as that
-render under the original JPG's name, and its uncropped original JPG goes to
+`.photocull-previews/` folders (`.photocull-edits/` is kept while the §10
+hand-off uploads it, or dropped here when no hand-off is configured). An
+**edited keeper with a RAW** (cropped, tilted or rotated in the server's
+authoritative sidecar — from the Mac or the phone) is rendered by the server
+itself with the portable image core (byte for byte identical to the Mac) and
+archived under the original JPG's name, while its uncropped original JPG goes to
 `trash/<date>/` with the rejects — the RAW is the untouched copy. A render that
-is missing, unreadable or older than the session's last rotation is refused: the
-original JPG is archived instead, and the server logs the reason and how many
-keepers kept their original. A JPG-only edited
-keeper always keeps its original. The route is a 409
+fails or cannot preserve EXIF leaves the original JPG in the archive, logs the
+reason and how many keepers kept their original, and never fails the finalize.
+A JPG-only edited keeper always keeps its original in `archive/<date>/`. The
+route is a 409
 while any photo is still undecided, while the date is still syncing (§7: every
 declared file it still requires must be `complete`; the RAW of a photo rejected
 on the server is excused (see
 [REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)), or when a
-destination name is taken, in `archive/<date>/` or in `trash/<date>/`. It
-renders nothing itself — editing needs macOS — so edited keepers only ever
-arrive as the Mac's renders. The date is then recorded in
-`.photocull-finalized/` beside the inbox as soon as the last photo has moved, so
-the Mac's later upload passes skip
+destination name is taken, in `archive/<date>/` or in `trash/<date>/`. With the
+Immich hand-off configured (§10) it also renders edited keepers from the
+authoritative sidecar ([REMOTE-CULL.md §3](REMOTE-CULL.md#3-http-api-v1)) into
+`.photocull-edits/` under the session lock before the moves and re-keys them to
+the archived names, so the edited copy follows the right photo even when a name
+collided. A render that fails is logged and skipped; it never fails the
+finalize. Without the hand-off nothing is kept in `.photocull-edits/`. The date
+is then recorded in `.photocull-finalized/` beside the inbox as soon as the last
+photo has moved, so the Mac's later upload passes skip
 it instead of recreating the session it just emptied. Keepers are then handed
 to Immich if §10 is configured; without it nothing changes.
 
@@ -215,9 +225,9 @@ Immich confirmed it.
 ## 10. Immich hand-off
 
 A successful server-side Finalize queues the date and a background worker
-uploads that date's archived keepers — with the edited JPEG the Mac rendered for
-a keeper the owner cropped, tilted or rotated going up in place of that keeper's
-JPG, under the JPG's own name and capture date — to Immich
+uploads that date's archived keepers — with the edited JPEG the server rendered
+at Finalize for a keeper the owner cropped, tilted or rotated going up in place
+of that keeper's JPG, under the JPG's own name and capture date — to Immich
 ([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-and-server-hand-off)).
 So a photo reaches Immich as exactly one JPG, the edited frame. A render that
 cannot be read, or that Immich refuses for good, is replaced by the archived JPG

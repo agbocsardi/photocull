@@ -36,6 +36,7 @@ final class UserDefaults {
     init?(suiteName: String) { nil }
     static let standard = UserDefaults()
     func string(forKey: String) -> String? { Calls.shared.add("preferences"); return nil }
+    func stringArray(forKey: String) -> [String]? { Calls.shared.add("preferences"); return nil }
     func set(_ value: Any?, forKey: String) { Calls.shared.add("preferences") }
     func removeObject(forKey: String) { Calls.shared.add("preferences") }
 }

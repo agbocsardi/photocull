@@ -16,6 +16,7 @@ import PhotoCullServer
 // here creates a library folder, and neither the token nor the Immich key is
 // ever logged.
 
+@Sendable
 func log(_ message: String) {
     FileHandle.standardError.write(Data("photocull-serve: \(message)\n".utf8))
 }
@@ -83,10 +84,10 @@ func run(_ options: ServeOptions) async throws {
     }
 
     let server = CullServer()
-    // Edits rendered on the Mac are the hand-off's to upload, so only a host
-    // without one deletes them as part of the finalize cleanup (§7/§9).
-    let core = CoreFinalizer(cfg: library.cfg, keepsEditsForImmich: handoff != nil,
-                             log: { message in log(message) })
+    // Edits rendered here are the hand-off's to upload, so only a host without
+    // one deletes them as part of the finalize cleanup (§7/§9). A host with a
+    // hand-off renders them itself, from the authoritative sidecar it finalizes (§8).
+    let core = CoreFinalizer(cfg: library.cfg, keepsEditsForImmich: handoff != nil, log: log)
     let finalizer: any SessionFinalizer = handoff.map { ImmichFinalizer(base: core, handoff: $0) } ?? core
     // Both once, at startup: the retention sweep and the listener.
     TrashRetention.sweep(cfg: library.cfg, days: options.trashRetentionDays, log: log)

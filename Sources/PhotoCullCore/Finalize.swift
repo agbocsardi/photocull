@@ -139,14 +139,16 @@ public enum Finalize {
         func rejectedOrphan(_ raw: URL) -> Bool {
             rejectOrphans && session.get(stem(of: raw)) == .reject
         }
-        try hooks.prepare?(FinalizePreparation(
+        let preparation = FinalizePreparation(
             session: session,
+            jpgPairs: pairs.map { ($0.stem, $0.jpg) },
             stems: pairs.map(\.stem) + orphans.map(stem(of:)),
             rejectedNames: pairs.filter { session.get($0.stem) == .reject }
                 .flatMap { [$0.jpg.lastPathComponent] + ($0.raw.map { [$0.lastPathComponent] } ?? []) }
                 + orphans.filter(rejectedOrphan).map { $0.lastPathComponent },
             editedKeepers: pairs.filter { editedStems.contains($0.stem) }
-                .map { FinalizeEditedKeeper(stem: $0.stem, jpg: $0.jpg.lastPathComponent) }))
+                .map { FinalizeEditedKeeper(stem: $0.stem, jpg: $0.jpg.lastPathComponent) })
+        try hooks.prepare?(preparation)
         let archiveURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)).appendingPathComponent(date))
         let dumpURL = canonical(dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date))
         try validateOutputs(input: input.url, outputs: dump ? [archiveURL, dumpURL] : [archiveURL])
@@ -219,6 +221,7 @@ public enum Finalize {
             }
             orphanPlans.append((raw, dst))
         }
+        try hooks.beforeMoves?(preparation)
         let invocation = UUID().uuidString
         let claims = try input.privateDirectory(".photocull-claims-\(invocation)-")
         var record: FinalizeRecovery?
@@ -331,6 +334,9 @@ public enum Finalize {
                     // not decide the fate of the others (review M1).
                     if outcomes[i].error == nil, !outcomes[i].notRun, let directory = editDirectory {
                         staged = ("edit-\(i)", directory)
+                    } else if let error = outcomes[i].error {
+                        hooks.log?("\(plan.jpg.lastPathComponent): keeping the original JPG: "
+                            + "\(error.localizedDescription)")
                     }
                 } else if let render = plan.hostRender {
                     // A host's stored render: copied into Finalize's own
@@ -886,17 +892,11 @@ public enum Finalize {
                         case .edit: try editStage?.verifyVisible(); try hooks.boundary?("editExport", job.src)
                         }
                         try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
-                        #if canImport(ImageIO)
                         try ImagePipeline.export(src: job.src, crop: job.crop, to: job.stage!,
-                                                 quality: ImagePipeline.exportQuality,
                                                  tilt: job.tilt, quarterTurns: job.turns,
                                                  requireMetadata: job.target == .edit)
                         try hooks.boundary?("exported", job.src)
                         try input.verifyVisible(); try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
-                        #else
-                        // Edited exports need ImageIO; no other decoder is assumed.
-                        throw FinalizeSafetyError("Editing crops, tilt and rotation is unsupported on this platform")
-                        #endif
                     }
                     do {
                         #if canImport(Darwin)

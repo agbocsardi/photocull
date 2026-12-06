@@ -317,21 +317,30 @@ private struct ChangePayload: Decodable {
     enum Field: String, Decodable {
         case decision
         case rotation
+        case crop
+        case tilt
     }
 
     enum Value: Decodable {
         case string(String)
-        case number(Int)
+        case number(Double)
+        case crop(CropRect)
+        case null
 
         init(from decoder: any Decoder) throws {
             let container = try decoder.singleValueContainer()
-            if let number = try? container.decode(Int.self) {
+            if container.decodeNil() {
+                self = .null
+            } else if let number = try? container.decode(Double.self) {
                 self = .number(number)
             } else if let string = try? container.decode(String.self) {
                 self = .string(string)
+            } else if let crop = try? container.decode(CropRect.self) {
+                self = .crop(crop)
             } else {
                 throw DecodingError.dataCorruptedError(in: container,
-                                                       debugDescription: "value must be a string or an integer")
+                                                       debugDescription: "value must be a string, "
+                                                       + "a number, a crop rectangle or null")
             }
         }
     }
@@ -413,18 +422,64 @@ private func validated(_ payload: ChangePayload) throws -> SessionChange {
         }
         value = .decision(decision)
     case .rotation:
-        guard case let .number(turns) = payload.value else {
+        guard case let .number(degrees) = payload.value, degrees == degrees.rounded() else {
             throw HTTPError(.badRequest, message: "rotation value must be an integer")
         }
-        guard (0...3).contains(turns) else {
+        guard (0...3).contains(degrees) else {
             throw HTTPError(.badRequest, message: "rotation value must be 0, 1, 2 or 3")
         }
-        value = .rotation(turns)
+        value = .rotation(Int(degrees))
+    case .crop:
+        switch payload.value {
+        case .null:
+            value = .crop(nil)
+        case .crop(let rect):
+            value = .crop(try normalizedCrop(rect))
+        default:
+            throw HTTPError(.badRequest, message: "crop value must be {x,y,w,h} or null")
+        }
+    case .tilt:
+        guard case let .number(degrees) = payload.value else {
+            throw HTTPError(.badRequest, message: "tilt value must be a number of degrees")
+        }
+        guard degrees.isFinite, abs(degrees) <= 45 else {
+            throw HTTPError(.badRequest, message: "tilt value must be a finite number between -45 and 45")
+        }
+        // The Mac's slider lands on a 0.25° grid and clears below 0.05
+        // (`AppState.nudgeTilt`/`commitCrop`); the sidecar stores what the Mac
+        // would store, so a phone value is put on the same grid.
+        let rounded = (degrees * 4).rounded() / 4
+        value = .tilt(abs(rounded) < 0.05 ? 0 : rounded)
     }
 
     let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
     let at = min(payload.at, now + CullServer.maxClockSkewMillis)
     return SessionChange(stem: payload.stem, value: value, at: at)
+}
+
+/// The Mac's own crop rule (`AppState.commitCrop`): four finite fractions in
+/// 0…1, clamped with `CropRect.clamped(minSize: 0.02)` and the sidecar's 0.005
+/// full-frame tolerance, where a full-frame rect clears the crop instead of
+/// being stored. `PhotoCullServer` cannot import `PhotoCullCore`, so the few
+/// lines of arithmetic live here too — the two must stay identical.
+private func normalizedCrop(_ rect: CropRect) throws -> CropRect? {
+    for value in [rect.x, rect.y, rect.w, rect.h] where !value.isFinite {
+        throw HTTPError(.badRequest, message: "crop values must be finite numbers")
+    }
+    for value in [rect.x, rect.y, rect.w, rect.h] where value < 0 || value > 1 {
+        throw HTTPError(.badRequest, message: "crop values must be within 0...1")
+    }
+    guard rect.w > 0, rect.h > 0 else {
+        throw HTTPError(.badRequest, message: "crop width and height must be greater than 0")
+    }
+    let w = min(max(rect.w, 0.02), 1)
+    let h = min(max(rect.h, 0.02), 1)
+    let x = min(max(rect.x, 0), 1 - w)
+    let y = min(max(rect.y, 0), 1 - h)
+    let tolerance = 0.005
+    let fullFrame = abs(x) <= tolerance && abs(y) <= tolerance
+        && abs(w - 1) <= tolerance && abs(h - 1) <= tolerance
+    return fullFrame ? nil : CropRect(x: x, y: y, w: w, h: h)
 }
 
 // MARK: - Preview bytes and ETags

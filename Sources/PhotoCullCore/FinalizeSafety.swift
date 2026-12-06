@@ -351,6 +351,10 @@ package struct FinalizeEditedKeeper: Sendable, Equatable {
 package struct FinalizePreparation {
     /// The sidecar as Finalize read it.
     package let session: Session
+    /// Every JPG pair on disk in this session folder (uppercased stem and source
+    /// JPG path). Uses plain value fields so `FinalizeSafety.swift` stays
+    /// standalone for focused check builds.
+    package let jpgPairs: [(stem: String, jpg: URL)]
     /// Every photo on disk, by uppercased stem: JPG pairs and orphan RAWs. A
     /// host adds the upload manifest's stems to get the same photo set the
     /// other API routes serve.
@@ -373,6 +377,11 @@ package struct FinalizeHooks {
     /// Runs after the session lock is taken and the session is scanned, before
     /// any destination folder is created. Throwing aborts with nothing moved.
     package var prepare: ((FinalizePreparation) throws -> Void)?
+    /// Runs under the session lock after every preflight and destination check
+    /// (including `strictDestinations`) has passed and before any claims folder
+    /// or move starts. A server host renders its edited keepers here so a
+    /// refused finalize never renders and no edit can land in between.
+    package var beforeMoves: ((FinalizePreparation) throws -> Void)?
     /// Opt-in: refuse a destination name that is already taken instead of
     /// suffixing it with `_2`. Off by default — the Mac suffixes while the
     /// owner watches; a headless host has nobody to ask.
@@ -404,13 +413,15 @@ package struct FinalizeHooks {
     package init(boundary: ((String, URL) throws -> Void)? = nil,
                  trash: ((URL) throws -> URL?)? = nil,
                  prepare: ((FinalizePreparation) throws -> Void)? = nil,
+                 beforeMoves: ((FinalizePreparation) throws -> Void)? = nil,
                  strictDestinations: Bool = false,
                  allMoved: (() throws -> Void)? = nil,
                  rejectOrphanRAWs: Bool = false,
                  archiveEdit: ((String) -> URL?)? = nil,
                  log: ((String) -> Void)? = nil) {
         self.boundary = boundary; self.trash = trash
-        self.prepare = prepare; self.strictDestinations = strictDestinations
+        self.prepare = prepare; self.beforeMoves = beforeMoves
+        self.strictDestinations = strictDestinations
         self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
         self.archiveEdit = archiveEdit; self.log = log
     }
