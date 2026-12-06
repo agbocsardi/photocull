@@ -283,6 +283,48 @@ enum ImmichArchive {
         }
     }
 
+    /// Whether a failure of `kind` on `file` can never succeed by retrying.
+    ///
+    /// The client reports both a source it cannot read and a spool it cannot
+    /// write (a full disk, a vanished temp folder) as one local-file failure, so
+    /// for a specific file that kind is terminal only while the file itself can
+    /// never be read. A spool problem on a readable render is worth another
+    /// pass: it must not turn "the write failed" into "the edited frame is gone".
+    static func isTerminal(_ kind: FailureKind, for file: URL) -> Bool {
+        if case .localFile = kind { return isPermanentlyUnreadable(file) }
+        return isTerminal(kind)
+    }
+
+    /// A source the pass could read but could not send because the local write
+    /// failed — a full disk, a vanished spool folder, a descriptor table with no
+    /// room — or because it could not be opened just now. The client reports
+    /// that and an unreadable source as one local-file failure, so `ImmichUploads`
+    /// re-checks the source and re-wraps only this case: the date stays queued
+    /// instead of being dropped for good (L1).
+    struct RetryableLocalFailure: Error, LocalizedError {
+        let reason: String
+        var errorDescription: String? { reason }
+    }
+
+    /// Whether `file` can never be read, however often the pass runs: it is gone
+    /// (`ENOENT`), a symlink loop (`ELOOP`), not under a directory (`ENOTDIR`),
+    /// or the entry is not a regular file. Any other open failure (`EMFILE`,
+    /// `EIO`, `EACCES`) may clear, so it is not this. Opened `O_NOFOLLOW` like the
+    /// server hand-off's probe before an upload: a planted symlink is refused.
+    static func isPermanentlyUnreadable(_ file: URL) -> Bool {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            switch errno {
+            case ENOENT, ELOOP, ENOTDIR: return true
+            default: return false
+            }
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return false }
+        return info.st_mode & S_IFMT != S_IFREG
+    }
+
     // MARK: - Upload
 
     /// Sends the items one at a time through `send`, reporting how many of how

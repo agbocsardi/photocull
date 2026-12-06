@@ -240,19 +240,24 @@ What it does: after a successful finalize the keepers are uploaded from
 both timestamps from the file's modification time. A keeper with a rendered edit
 (see above) is uploaded as that edited JPG instead of its archived original,
 under the original's file name, so the photo is two assets: the edited JPG and
-the RAW. The finalize response does
+the RAW. A render that can never be read, or that Immich refuses for good, falls
+back to that archived JPG — under its own name and its own date, so the photo has
+one JPG asset either way and never two; a transient render failure keeps the date
+pending instead. The finalize response does
 not wait for the upload. Rejects in `trash/` are never sent. The archive copy is
 not deleted: it stays as the second copy (deleting it after Immich confirms the
 asset is a later, opt-in step).
 
 Pending dates live in `$PHOTOCULL_DATA/.photocull-immich/pending/<date>` and are
-resumed after a restart. A missing or unreadable archive folder, or a permanent
-Immich rejection (any 4xx except 401, 403, 408 and 429), moves that date to
+resumed after a restart. A missing archive folder, a file that can never be read
+(gone, a symlink loop, not a regular file), or a permanent Immich rejection (any
+4xx except 401, 403, 408 and 429) moves that date to
 `.photocull-immich/failed/<date>` with the reason and the server moves on;
 transport errors, 5xx, 401, 403, 408 and 429 keep the date pending and are
-retried with a 1-to-30-minute backoff while the server runs. A full disk or a
-missing spool folder keeps the date pending too: only an original that cannot be
-read is terminal. The key is never logged or written to a record — Immich error
+retried with a 1-to-30-minute backoff while the server runs. A full disk, a
+missing spool folder, or a file that merely cannot be opened right now
+(`EMFILE`, `EIO`, `EACCES`) keeps the date pending too: only a file that can
+never be read is terminal. The key is never logged or written to a record — Immich error
 text that echoes it is scrubbed. The upload body is spooled to
 `$PHOTOCULL_DATA/.photocull-immich/tmp/` on the data disk, not to the container's
 RAM-backed `/tmp`; stale `photocull-immich-*` folders are swept at startup. A

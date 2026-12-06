@@ -345,6 +345,11 @@ final class ImmichUploads: ObservableObject {
         try? ImmichEdits.remove(cfg: cfg, date: date)
     }
 
+    /// One stem's render, after its archived JPG reached Immich in its place.
+    private nonisolated static func removeEdit(cfg: PCConfig, date: String, stem: String) async {
+        try? ImmichEdits.remove(cfg: cfg, date: date, stem: stem)
+    }
+
     // MARK: - Upload
 
     /// Called after a successful Mac Finalize. Queues the dates and starts the
@@ -438,16 +443,28 @@ final class ImmichUploads: ObservableObject {
                     do {
                         try await sender.upload(item)
                     } catch {
+                        let kind = ImmichReport.kind(of: error)
                         // An edited keeper is this photo's JPG in Immich, so a
-                        // render that can never be sent — gone, unreadable or
-                        // refused for good — is replaced by the archived original
-                        // JPG rather than leaving the photo without its JPG. A
-                        // retryable failure keeps the date queued instead.
-                        guard !(error is CancellationError),
-                              let original = ImmichArchive.original(for: item),
-                              ImmichArchive.isTerminal(ImmichReport.kind(of: error)) else { throw error }
-                        replaced.append(item.deviceAssetId)
-                        try await sender.upload(original)
+                        // render that can never be sent — gone, a symlink, not a
+                        // regular file, or refused for good — is replaced by the
+                        // archived original JPG rather than leaving the photo
+                        // without its JPG.
+                        if let original = ImmichArchive.original(for: item),
+                           ImmichArchive.isTerminal(kind, for: item.file) {
+                            do {
+                                try await sender.upload(original)
+                            } catch {
+                                throw self.retryableLocalFailure(error, sending: original.file)
+                            }
+                            replaced.append(item.deviceAssetId)
+                            // The JPG slot is filled: drop the render, so a later
+                            // pass cannot upload the edited frame beside the
+                            // original as a second JPG for the same photo
+                            // (Immich dedupes by checksum, not by name).
+                            await Self.removeEdit(cfg: cfg, date: date, stem: item.deviceAssetId)
+                            return
+                        }
+                        throw self.retryableLocalFailure(error, sending: item.file)
                     }
                 }, progress: { done, total in
                     await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
@@ -460,6 +477,13 @@ final class ImmichUploads: ObservableObject {
                 sent += items.count
             } catch is CancellationError {
                 return
+            } catch let local as ImmichArchive.RetryableLocalFailure {
+                // A readable source that could not be sent: a full disk, a
+                // vanished spool, a descriptor table with no room. Another pass
+                // may succeed, so keep the date queued and stop the pass like any
+                // other retryable failure — never drop the session for it.
+                retries.add(date)
+                failure = local.reason
             } catch {
                 let reason = ImmichReport.text(for: error, secret: secret)
                 if ImmichArchive.isTerminal(ImmichReport.kind(of: error)) {
@@ -506,6 +530,21 @@ final class ImmichUploads: ObservableObject {
     private func show(_ text: String, generation gen: UInt64) {
         guard busy, gen == generation else { return }
         status = text
+    }
+
+    /// A local-file failure re-wrapped when the source it names is itself
+    /// readable: the client could not write the multipart body (a full disk, a
+    /// vanished spool) or could not open the source just now (`EMFILE`, `EIO`,
+    /// `EACCES`), and another pass may succeed. The client reports that and an
+    /// unreadable source as one local-file failure, so the source is re-checked
+    /// here: a source that can never be read keeps its own error (terminal), and
+    /// only this case keeps the date queued instead of dropping it (L1).
+    private func retryableLocalFailure(_ error: Error, sending file: URL) -> Error {
+        guard !(error is CancellationError),
+              case .localFile = ImmichReport.kind(of: error),
+              !ImmichArchive.isPermanentlyUnreadable(file) else { return error }
+        return ImmichArchive.RetryableLocalFailure(
+            reason: ImmichReport.text(for: error, secret: secret))
     }
 
     /// One session's assets: the archived originals, with an edited keeper's
