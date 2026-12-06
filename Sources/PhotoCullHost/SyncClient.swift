@@ -233,8 +233,8 @@ public struct SyncClient: Sendable {
                 }
                 _ = try await request(route + ["previews", item.stem], body: jpeg, type: "image/jpeg")
             } else if let raw = item.raw {
-                // RAW-only photo: render a preview via ImageIO when supported;
-                // if ImageIO cannot decode this RAW, skip the preview and still
+                // RAW-only photo: render its embedded JPEG through image-core;
+                // when the RAW has none (CR3, ORF), skip the preview and still
                 // upload the RAW original below.
                 guard entries[raw.lastPathComponent]?.stamp == (try? SyncHash.stamp(fileAt: raw.path)) else {
                     throw Issue("\(raw.lastPathComponent) changed before preview upload.")

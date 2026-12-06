@@ -28,10 +28,10 @@ custom harness (`Sources/PhotoCullTests/Harness.swift`) rather than `swift test`
 
 `PhotoCullCore`, `PhotoCullServer`, `PhotoCullHost` and `PhotoCullImmich` also build on
 Linux; the app target and its product are macOS-only. ImageIO is macOS-only, so on Linux
-metadata reads report just the file size, previews are served from an existing cache only,
-and Finalize to Trash is refused. Edited exports do not need ImageIO: `ImagePipeline.export`
-(and so Finalize's crop rendering and `ImmichEdits.render`) runs on image-core on both
-platforms and writes the same bytes. Build and test a headless host in a
+metadata reads report just the file size and Finalize to Trash is refused. Image work does
+not need ImageIO: previews (including a RAW-only stem's embedded JPEG) and edited exports
+(`ImagePipeline.export`, so Finalize's crop rendering and `ImmichEdits.render`) run on the
+portable image core on both platforms and write the same bytes. Build and test a headless host in a
 container (Swift 6.2: the pinned Hummingbird needs tools 6.2, and older images silently
 re-resolve `Package.resolved`):
 

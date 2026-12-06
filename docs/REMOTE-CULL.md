@@ -97,9 +97,10 @@ Newest first. `status` is one of `empty`, `unstarted`, `in progress`, `complete`
 Photos in the same order the Mac app shows them (ascending stem).
 `rev` changes whenever the sidecar, sync manifest, or preview availability
 changes, so clients can poll cheaply and pick up previews that arrive later.
-When a host cannot serve a preview yet (e.g. a Linux server waiting for a Mac
-preview upload), `preview` carries a `-pending` suffix on `?v=`; once the
-preview arrives it switches to `?v=<etag>`, matching the preview's `ETag`.
+When a host cannot serve a preview yet (e.g. a Linux server before the source
+has arrived, or a RAW with no embedded JPEG), `preview` carries a `-pending`
+suffix on `?v=`; once the preview arrives it switches to `?v=<etag>`, matching
+the preview's `ETag`.
 `decision` is always present (`undecided` when unset). `crop` is
 `{"x","y","w","h"}` or null. `stamps` is additive:
 `{"decision": <unix ms>, "rotation": <unix ms>}` carries the sidecar's own
@@ -131,15 +132,23 @@ immutable` (the URL carries `?v=<etag>`).
 
 ## 4. Previews
 
-Mac host: generated with ImageIO from the JPG, cached at
-`<parent of inbox>/.photocull-previews/<date>/<STEM>.jpg`. Regenerated when the
-source JPG's size or modification time changes (recorded beside it). Lazily on
-request, plus a background warm-up after ingest. A date's cache is dropped when
-that session is finalized (the photos are gone). Previews are disposable.
+Generated with the portable image core (`image-core` via `ImageCore.preview`)
+from the JPG, or — for a RAW-only stem — from the JPEG the RAW embeds, and
+cached at `<parent of inbox>/.photocull-previews/<date>/<STEM>.jpg`. Every host
+renders the same bytes for the same source: the Mac app and the Linux server
+share one pipeline, so where a preview came from stops mattering. Cached:
+long edge ≤ 2048 px, EXIF orientation applied, sRGB. Regenerated when the
+source's size or modification time changes (recorded beside it); the stamp and
+ETag also spell the core's render version, so a rebuilt core regenerates them.
+Lazily on request, plus a background warm-up after ingest (the Mac app only).
+A date's cache is dropped when that session is finalized (the photos are gone).
+Previews are disposable.
 
-A host without ImageIO (the Linux server) cannot generate previews: it serves
-an already-cached one while that source stamp still matches, and the preview
-route answers 404 otherwise. The Mac can upload previews as described in §7.
+A RAW that embeds no usable JPEG (CR3, ORF) has no preview: its listing carries
+`-pending` and the preview route answers 404, with no error logged. That is a
+property of the source, not of the host. The Mac still uploads previews ahead of
+originals as described in §7; that is an optimisation for the first minutes of a
+sync, not the only way a server-side preview can exist.
 
 ## 5. Mac "Cull from phone"
 
@@ -324,13 +333,17 @@ pass; the next pass skips the date.
 
 For each date the Mac sends all previews, then all JPGs, then RAWs (including
 unpaired RAW-only stems). For RAW-only photos, the Mac renders and uploads a
-preview via ImageIO when supported; if ImageIO cannot decode that RAW, no
-preview is uploaded and the RAW original is still synced (its preview route
-answers 404). Before RAWs it re-reads the reject set and skips RAWs rejected on
-either device (including rejected RAW-only stems), and checks again on
-subsequent passes. It also reconciles decisions and rotations with the server
-on every pass (next subsection). Unrejecting a photo makes its RAW eligible
-again; rejecting one never deletes an already-uploaded RAW. A RAW skipped this
+preview from the RAW's embedded JPEG (via the same image core the server uses);
+if that RAW has no usable embedded JPEG, no preview is uploaded and the RAW
+original is still synced (its preview route answers 404). Sending them first
+means a phone can cull the date while the originals are still uploading; the
+server can also render a preview itself once a source file has arrived, from
+the same core, byte for byte the same. Before RAWs it re-reads the reject set
+and skips RAWs rejected on either device (including rejected RAW-only stems),
+and checks again on subsequent passes. It also reconciles decisions and
+rotations with the server on every pass (next subsection). Unrejecting a photo
+makes its RAW eligible again; rejecting one never deletes an already-uploaded
+RAW. A RAW skipped this
 way stays declared and never arrives, so the server's Finalize does not wait for
 the RAW of a photo its own sidecar has decided `reject` (§8). Sessions with
 same-stem same-kind duplicates fail the pass rather than reporting "Up to

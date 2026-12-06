@@ -167,11 +167,6 @@ extension ImagePipeline {
         return data as Data
     }
 
-    /// True when `data` can be decoded by ImageIO via the same path as `load`.
-    public static func canDecode(data: Data) -> Bool {
-        load(data: data, maxPixel: 64) != nil
-    }
-
     /// Write a CGImage as JPEG.
     public static func writeJPEG(_ image: CGImage, to url: URL, quality: Double) throws {
         guard let dest = CGImageDestinationCreateWithURL(

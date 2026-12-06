@@ -258,7 +258,7 @@ committed in `image-core/golden.txt`, and the check reads and writes nothing els
 
 | Artefact | What happens |
 |---|---|
-| Previews (`.photocull-previews`, Mac and server) | Bump `PreviewStore.formatVersion` 1 → 2. The stamp prefix and ETag change, so every v1 preview, including Mac-uploaded ones on the server, misses and regenerates. The server can now generate them itself. A Mac-uploaded v2 preview and a server-generated one are the same bytes, so the content-tagged ETag no longer flips when both exist. |
+| Previews (`.photocull-previews`, Mac and server) | Bump `PreviewStore.formatVersion` 1 → 2. The stamp prefix and ETag change, so every v1 preview, including Mac-uploaded ones on the server, misses and regenerates. The server can now generate them itself. A Mac-uploaded v2 preview and a server-generated one are the same bytes (the ETag still gains the upload's content tag once, a harmless refetch). An upload is stamped with the receiving host's version, so after a core bump an old app's upload counts as current until its source changes; acceptable while Mac and server are updated together. |
 | `.photocull-immich-renders`, `.photocull-edits` (pending renders) | Add a `renderVersion` to the C2 fingerprint (`<date>.edits.json`) so pending renders are redone once with the new pipeline. Renders already in Immich stay as they are. |
 | Archive, dump, trash | Untouched: originals are never re-encoded. Already exported cropped dump JPEGs stay as ImageIO made them. |
 | Sidecar crop/tilt/rotation values | Unchanged meaning, so the contract holds. |
@@ -356,7 +356,9 @@ Validate: `scripts/test.sh`, `swift build --product PhotoCull`, the pinned
 **(b) Previews everywhere** (after a; parallel with c).
 Scope: `PreviewStore.generate`/`canDecode` call the core on both platforms; drop the
 `#if canImport(ImageIO)` gates in `PreviewStore`; `formatVersion = 2`; Linux generates
-lazily and on warm-up (concurrency 2–3); `-pending` only while no JPG has arrived yet.
+lazily on request (at most three renders at once on any host; the Mac also warms up);
+`-pending` while the source is absent or has no renderable image (a `.jpg.none` marker
+keyed on the source stamp stops re-reading it).
 Mac preview upload stays (previews still travel before originals) and now produces the
 same bytes. REMOTE-CULL §4/§7 wording updated.
 Risks: server CPU contention with Immich (keep warm-up at low priority, bounded); the
