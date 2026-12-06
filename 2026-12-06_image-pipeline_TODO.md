@@ -108,3 +108,9 @@ libraries only.
   when IFD0's next link is 0 (offset 0 would have zeroed from the TIFF header).
   Documented the accepted limitation in §5 rule 5: Adobe-RGB-hint sources export their
   pixels unconverted with no profile, as the ImageIO export does.
+- P2-render merged (`5866c45`) with the fixes: golden 109/109, wired into test.sh.
+- Coordinator (`9a1d7c8`): check-build.sh now links PhotoCullImage + the Rust staticlib
+  (explicit modulemap with `link`, wrapper check module); a probe import linked in every
+  check binary. check-image-core.sh pins MACOSX_DEPLOYMENT_TARGET (a shared target dir
+  had rebuilt libjpeg-turbo for macOS 27 → link warnings). P2-previews and P2-edits
+  launched in parallel (disjoint files).
