@@ -1013,8 +1013,12 @@ final class AppState: ObservableObject {
             // Render the Immich copies of edited keepers first, while the inbox
             // sidecar still exists; Finalize removes it. A no-op unless the
             // owner configured an Immich target that this mode and Server sync
-            // allow, and it never throws into Finalize.
-            await ImmichUploads.shared.prepareEdits(dates: dates, cfg: cfg)
+            // allow, and it never throws into Finalize. Progress and render
+            // failures go to the same toast as the rest of Finalize, so this
+            // wait is never silent.
+            let edits = await ImmichUploads.shared.prepareEdits(dates: dates, cfg: cfg) { text in
+                self.toastMessage(text)
+            }
             do {
                 let result = try await Self.onNativeQueue {
                     try hooks?.boundary?("finalizeBefore", token)
@@ -1024,11 +1028,14 @@ final class AppState: ObservableObject {
                     return result
                 }
                 guard bulkOperation == .finalize(token) else { return }
+                // Finalize may have suffixed a colliding archive name; key the
+                // renders on the names it used before the upload reads them.
+                await ImmichUploads.shared.attachEdits(edits, archivedNames: result.archivedNames, cfg: cfg)
                 finishFileOperation(affected: Set(dates))
                 discardPreviews(Set(dates), cfg: cfg)
                 finalizeStats = []
                 let retained = result.retainedFolders.isEmpty ? "" : " — retained: \(result.retainedFolders.joined(separator: ", "))"
-                toastMessage("Finalized \(result.sessions) session(s) — \(result.archived) archived, \(result.trashed) trashed\(retained)")
+                toastMessage("Finalized \(result.sessions) session(s) — \(result.archived) archived, \(result.trashed) trashed\(retained)\(Self.editNote(edits))")
                 // The archive now holds this run's keepers; Immich reads them in
                 // the background when the owner configured a target. Nothing
                 // is deleted or moved, and fixture/server-owned setups refuse.
@@ -1040,6 +1047,15 @@ final class AppState: ObservableObject {
                 fail("Finalize failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// The Immich half of the Finalize toast: what the render pass made or could
+    /// not make, so an edited keeper whose render failed is never silent.
+    private static func editNote(_ edits: ImmichUploads.EditRenderSummary) -> String {
+        var parts: [String] = []
+        if edits.rendered > 0 { parts.append("\(edits.rendered) edit(s) rendered for Immich") }
+        if edits.failed > 0 { parts.append("\(edits.failed) Immich edit(s) could not be rendered") }
+        return parts.isEmpty ? "" : " · " + parts.joined(separator: ", ")
     }
 
     private var knownSessionDates: Set<String> {

@@ -729,32 +729,55 @@ rejects are excluded) and whose crop is not full-frame, tilt is non-zero or
 rotation is non-zero. Only JPG pairs can be rendered: a RAW-only stem has no
 decodable source, so its original uploads without an edit. Each job goes through
 the same `ImagePipeline.export` Finalize uses for `.applyCrop` dump output (the
-same order: rotate, tilt, crop; quality 0.9) into
+same order: rotate, tilt, crop) at `ImagePipeline.exportQuality` — one constant
+shared with Finalize, so the render is that export rather than a second
+interpretation of it — into
 
     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
 
 That dot-folder is beside `.photocull-previews/` and `.photocull-incoming/`,
 never inside the inbox, archive or dump, and derives from the already
 mode-scoped config, so a DEV run can only write inside the dev library. There is
-no config key. Rendering runs off the main actor, with progress in the section's
-status line, and a failed render is reported there and skipped: the original
-still uploads, and Finalize never fails because of a render.
+no config key. Rendering runs off the main actor, between the confirmation and
+Finalize itself, and it is not a silent wait: the main window's Finalize toast
+shows "Rendering edits for Immich 3/40…" as it goes and names a render that
+failed, the section's status line carries the same text, and the final toast
+says how many edits were rendered and how many could not be. A failed render is
+only reported and skipped: the original still uploads, and Finalize never fails
+because of a render.
+
+**Edited keepers are keyed on the archive name.** Finalize suffixes a name that
+collides with an older archived file (`IMG_0001.JPG` → `IMG_0001_2.JPG`), so a
+render named for the inbox stem could be matched to the older photo that still
+has that stem — wrong capture date, wrong `deviceAssetId`, and the edit grouped
+with the wrong originals. Finalize therefore reports, per date, the archive name
+every keeper was given (`FinalizeResult.archivedNames`), and right after the run
+the Mac renames each render from `<INBOX STEM>-edit.jpg` to
+`<ARCHIVE STEM>-edit.jpg`. A render whose source was not archived is removed: an
+edit is never attached to another photo's group, and never uploaded alone.
 
 On upload the edit follows its stem's originals as a separate asset
-(`deviceAssetId` `<STEM>-EDIT`). Its `fileCreatedAt` is the capture's — the JPG
-original's EXIF date, else the first original's — and its `fileModifiedAt` is
-the render file's own modification time, i.e. when PhotoCull made it. A retried
-date whose renders are missing simply uploads its originals.
+(`deviceAssetId` `<STEM>-EDIT`, the archive stem). Its `fileCreatedAt` is the
+capture's — the JPG original's EXIF date, else the first original's — and its
+`fileModifiedAt` is the render file's own modification time, i.e. when PhotoCull
+made it. A retried date whose renders are missing simply uploads its originals.
 
 **Rendered-copy cleanup.** Renders are PhotoCull's own derived data. A date's
 render folder is removed only after every asset of that session was confirmed
-(`created` or `duplicate`); while the date is queued for a retry it stays, so
-the retry can send the edits. A date dropped as terminal keeps its renders
-until Immich is disconnected or a later successful run for that date; either
-path removes them. Disconnecting removes the whole render cache. A cancelled or
-failed Finalize never queues a date, so renders it made are replaced by the
-next run for that date and otherwise stay until disconnect. Archive, dump,
-inbox and trash are never touched.
+(`created` or `duplicate`), and when a date is dropped as terminal — nothing will
+retry it, so its renders would otherwise stay forever. Disconnecting removes the
+whole render cache. Archive, dump, inbox and trash are never touched.
+
+A date that is still queued for a retry keeps its renders through the next
+render pass, because they belong to the session waiting to upload and its retry
+can run at any moment: the pass only adds or replaces the stems it renders now
+(each render replaces its own file in one `renameat`), never wipes the folder.
+A date that is *not* queued is a fresh run: its older renders are dropped first,
+so a re-finalized session never uploads a stale stem, and a run with no edits
+left drops the folder. A cancelled or failed Finalize never queues a date, so
+renders it made are replaced by the next run for that date and otherwise stay
+until disconnect; because no result exists, those renders keep their inbox
+stems and are re-keyed by the next successful run.
 
 **Safety gate (DEV and fixture builds).** A development build may only upload
 to an Immich whose URL host is loopback — `127.0.0.1`, `::1` or `localhost` —

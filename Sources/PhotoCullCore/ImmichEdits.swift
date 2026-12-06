@@ -25,17 +25,22 @@ import CoreGraphics
 public enum ImmichEdits {
     /// `<parent of inbox>/.photocull-immich-renders`.
     public static let folderName = ".photocull-immich-renders"
-    /// Same quality Finalize's `.applyCrop` dump output uses.
-    public static let quality = 0.9
+    #if canImport(ImageIO)
+    /// Finalize's own export quality: the render must stay the edited keeper's
+    /// exported copy, not a second interpretation of it. Same constant Finalize's
+    /// `.applyCrop` dump output uses.
+    public static let quality = ImagePipeline.exportQuality
+    #endif
 
     /// One keeper that needs a rendered copy.
     public struct Job: Sendable, Equatable {
         public var date: String
-        /// UPPERCASED filename stem, the render cache's file stem.
+        /// UPPERCASED filename stem of the inbox file, the render's first name.
         public var stem: String
         /// The inbox JPG the edit was made on.
         public var source: URL
-        /// `<cache>/<date>/<STEM>-edit.jpg`.
+        /// `<cache>/<date>/<STEM>-edit.jpg`. `rekey` may rename it once
+        /// Finalize has archived the source under a suffixed name.
         public var destination: URL
         public var crop: CropRect?
         public var tilt: Double
@@ -52,11 +57,15 @@ public enum ImmichEdits {
     public enum EditError: Error, LocalizedError, Equatable {
         case unsafePath(String)
         case unsupportedPlatform
+        /// A render could not be given its archive name; it was dropped rather
+        /// than left on a stem Finalize may have reused for another photo.
+        case cannotName(String)
 
         public var errorDescription: String? {
             switch self {
             case .unsafePath(let detail): return "Immich edits: unsafe cache path — \(detail)"
             case .unsupportedPlatform: return "Immich edits: editing is unsupported on this platform"
+            case .cannotName(let detail): return "Immich edits: could not name a render — \(detail)"
             }
         }
     }
@@ -106,20 +115,29 @@ public enum ImmichEdits {
 
     // MARK: - Rendering
 
-    /// Creates `<cache>/<date>` and drops renders from an earlier attempt, so a
-    /// re-finalized session never uploads a stale stem. Runs before `render`.
-    public static func prepare(cfg: PCConfig, date: String) throws {
+    /// Creates `<cache>/<date>`. Unless `keepingExisting`, renders from an
+    /// earlier attempt are dropped first, so a re-finalized session never
+    /// uploads a stale stem.
+    ///
+    /// `keepingExisting` is for a date still queued for an Immich retry: those
+    /// renders belong to the session waiting to upload, and its retry may run at
+    /// any moment, so nothing is wiped. Only the stems rendered now are replaced
+    /// (each `render` replaces its own file atomically); renders of stems that
+    /// are no longer in the inbox keep describing the queued session.
+    public static func prepare(cfg: PCConfig, date: String, keepingExisting: Bool = false) throws {
         let cacheRoot = try ensureRoot(cfg: cfg)
         let folder = try cacheRoot.ensureChildDirectory(date)
-        for name in entries(of: folder) where isRender(name) || isTemporary(name) {
+        for name in try entries(of: folder) where isTemporary(name) || (!keepingExisting && isRender(name)) {
             _ = try? folder.unlink(name)
         }
     }
 
     /// Render one job with the same `ImagePipeline.export` Finalize uses for
     /// `.applyCrop` dump output. The JPEG is staged under a temporary name in
-    /// the date folder and renamed into place, so a crash or a failed encode
-    /// never leaves a partial file that the upload pass could pick up.
+    /// the date folder and renamed over the final name in one `renameat`, so a
+    /// crash or a failed encode never leaves a partial file that the upload pass
+    /// could pick up, and a re-render of the same stem never leaves a window in
+    /// which the old render is gone.
     public static func render(_ job: Job) throws {
         let folder = job.destination.deletingLastPathComponent()
         let directory = try FinalizeDirectory(folder)
@@ -135,8 +153,54 @@ public enum ImmichEdits {
         throw EditError.unsupportedPlatform
         #endif
         try directory.verifyVisible()
-        _ = try? directory.unlink(finalName)
-        try directory.move(temporaryName, to: directory, name: finalName)
+        // Replaces an existing render of the same stem atomically: the upload
+        // pass never sees the file missing or half-written.
+        guard renameat(directory.fd, temporaryName, directory.fd, finalName) == 0 else {
+            throw finalizePOSIX("replace Immich edit \(folder.path)/\(finalName)")
+        }
+    }
+
+    /// Renames each render to the archive name its source was given, using
+    /// `FinalizeResult.archivedNames` for the date.
+    ///
+    /// Finalize suffixes a name that collides with an older archived file
+    /// (`IMG_0001.JPG` → `IMG_0001_2.JPG`). A render named for the inbox stem
+    /// would then be grouped with the older photo's originals on upload — its
+    /// capture date and `deviceAssetId` would describe the wrong photo. Keying
+    /// the render on the archive name instead keeps the edit with its own
+    /// capture. A render whose source was not archived is removed: an edit is
+    /// never attached to somebody else's group, and never sent alone.
+    ///
+    /// Every job is attempted; the failures are reported together, and each of
+    /// them had its render removed already, so a half-finished pass can never
+    /// leave an edit on a stem Finalize reused.
+    public static func rekey(_ jobs: [Job], archivedNames: [String: String]) throws {
+        var failures: [String] = []
+        for job in jobs {
+            do { try rekey(job, archivedNames: archivedNames) }
+            catch { failures.append("\(job.destination.lastPathComponent): \(error.localizedDescription)") }
+        }
+        guard failures.isEmpty else { throw EditError.cannotName(failures.joined(separator: "; ")) }
+    }
+
+    private static func rekey(_ job: Job, archivedNames: [String: String]) throws {
+        let folder = job.destination.deletingLastPathComponent()
+        let directory = try FinalizeDirectory(folder)
+        let renderName = job.destination.lastPathComponent
+        guard let archived = archivedNames[job.source.lastPathComponent] else {
+            _ = try? directory.unlink(renderName)
+            return
+        }
+        let stem = URL(fileURLWithPath: archived).deletingPathExtension().lastPathComponent
+        let wanted = stem.uppercased() + "-edit.jpg"
+        guard wanted != renderName else { return }
+        guard renameat(directory.fd, renderName, directory.fd, wanted) == 0 else {
+            let reason = String(cString: strerror(errno))
+            // Never leave the edit on its inbox stem: Finalize may have given
+            // that stem to an older photo in the archive.
+            _ = try? directory.unlink(renderName)
+            throw EditError.cannotName("\(folder.path)/\(renderName) → \(wanted): \(reason)")
+        }
     }
 
     // MARK: - Cleanup
@@ -189,15 +253,25 @@ public enum ImmichEdits {
     }
 
     /// Directory entries through the pinned descriptor (never a path re-open).
-    private static func entries(of directory: FinalizeDirectory) -> [String] {
-        guard let stream = fdopendir(dup(directory.fd)) else { return [] }
+    /// Throws instead of answering `[]`: an unreadable cache folder must stop
+    /// `prepare` (which cannot then keep stale renders) and be reported, not
+    /// look like an empty cache.
+    private static func entries(of directory: FinalizeDirectory) throws -> [String] {
+        guard let stream = fdopendir(dup(directory.fd)) else {
+            throw finalizePOSIX("read Immich edit cache \(directory.currentPath)")
+        }
         defer { closedir(stream) }
         var names: [String] = []
+        errno = 0
         while let entry = readdir(stream) {
             let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
                 pointer.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
             }
             if name != "." && name != ".." { names.append(name) }
+            errno = 0
+        }
+        guard errno == 0 else {
+            throw finalizePOSIX("read Immich edit cache \(directory.currentPath)")
         }
         return names
     }
