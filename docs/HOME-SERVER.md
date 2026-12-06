@@ -163,13 +163,15 @@ rejected RAW-only stem included) to `trash/<date>/`, and the emptied session
 folder with its `.photocull.json` goes away along with that date's
 `.photocull-incoming/` and `.photocull-previews/` folders. The route is a 409
 while any photo is still undecided, while the date is still syncing (§7: every
-declared file must be `complete`), or when a destination name is taken, in
-`archive/<date>/` or in `trash/<date>/`; it never renders crops, tilt or
-rotation — that needs macOS, so edited keepers stay a Mac-side job. The date is
-then recorded in `.photocull-finalized/` beside the inbox as soon as the last
-photo has moved, so the Mac's later upload passes skip it instead of recreating
-the session it just emptied. Keepers are then handed to Immich if §10 is
-configured; without it nothing changes.
+declared file it still requires must be `complete`; the RAW of a photo rejected
+on the server is excused (see
+[REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)), or when a
+destination name is taken, in `archive/<date>/` or in `trash/<date>/`; it never
+renders crops, tilt or rotation — that needs macOS, so edited keepers stay a
+Mac-side job. The date is then recorded in `.photocull-finalized/` beside the
+inbox as soon as the last photo has moved, so the Mac's later upload passes skip
+it instead of recreating the session it just emptied. Keepers are then handed
+to Immich if §10 is configured; without it nothing changes.
 
 Rejects are kept, not deleted: `--trash-retention-days N` (default `30`, `0` =
 keep forever) removes whole `trash/<date>/` folders older than that. The sweep

@@ -545,7 +545,13 @@ public enum SyncStore {
     /// Mac pass can skip it instead of failing (§7).
     static func refuseFinalized(cfg: PCConfig, date: String) throws {
         guard try isFinalized(cfg: cfg, date: date) else { return }
-        throw SyncError.finalized("session \(date) was finalized on this server; "
+        throw finalizedError(date)
+    }
+
+    /// The documented 409 for a finalized date, shared with `SyncUpload.finish`,
+    /// which checks the marker again from under the session lock.
+    static func finalizedError(_ date: String) -> SyncError {
+        .finalized("session \(date) was finalized on this server; "
             + "nothing more can be uploaded for it")
     }
 
@@ -915,16 +921,18 @@ public enum SyncStore {
     /// this date has no manifest, which is the case for a session that never
     /// synced. A server-side Finalize refuses to move such a session (§8).
     ///
+    /// `manifest` is the one the caller already read under the session lock, so
+    /// the plan and this check cannot disagree about which declarations exist.
+    ///
     /// A declared RAW is not waited for when its stem is in `rejectedStems`:
     /// §7 never uploads the RAW of a photo decided `reject`, because the Mac
     /// keeps that original. Only the RAW is excused — the JPG of a rejected
     /// photo is still required, and so is every file of a keep or undecided
     /// photo. Callers pass the decisions from the snapshot they already hold
     /// under the session lock, never from a separate read (§8).
-    static func arrivingFiles(cfg: PCConfig, date: String,
+    static func arrivingFiles(cfg: PCConfig, date: String, manifest: SyncManifest?,
                               skippingRAWsOf rejectedStems: Set<String> = []) throws -> [String] {
-        guard let incoming = try existingIncomingDirectory(cfg: cfg, date: date),
-              let manifest = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest else {
+        guard let manifest, let incoming = try existingIncomingDirectory(cfg: cfg, date: date) else {
             return []
         }
         let excused = Set(manifest.photos.filter { rejectedStems.contains($0.stem) }
@@ -1465,6 +1473,17 @@ public final class SyncUpload {
         }
         do { try locked.verifyVisible() } catch {
             throw SyncError.conflict("session \(date) changed; retry")
+        }
+        // `beginUpload` checked the marker before this body arrived, and a
+        // Finalize can run while the upload is in flight. It reads the sidecar
+        // and writes its marker under this same session lock, so a marker seen
+        // here was written before this section: committing now would drop an
+        // original into a folder Finalize already emptied and retained for a
+        // foreign file (§7/§8). Discard the staged bytes and answer the
+        // documented 409.
+        if try SyncStore.isFinalized(cfg: cfg, date: date) {
+            try? incoming.unlink(partName)
+            throw SyncStore.finalizedError(date)
         }
         try checkNoCollision(in: locked)
         try verifyPartMatchesOpenFD()

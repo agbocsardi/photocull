@@ -589,8 +589,9 @@ fail safely with a 500 and its recovery record: the exclusive rename never
 replaces a file, and nothing is ever renamed around it.
 
 The response is the summary (`GET /api/sessions` shape) of what Finalize moved —
-the whole session, because a date with a manifest only finalizes once all of it
-has arrived: `keep` + `reject` = `total`, `undecided` 0, `status` `complete`.
+the whole session, because a date with a manifest only finalizes once every
+declared file it still requires has arrived: `keep` + `reject` = `total`,
+`undecided` 0, `status` `complete`.
 The counts come from the photo set the other routes serve, so a rejected photo
 counts once even when nothing but its declaration is left — a rejected RAW-only
 stem whose RAW never arrived has no file to move and is still a `reject`, exactly
