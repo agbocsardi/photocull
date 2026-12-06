@@ -67,9 +67,15 @@ int32_t pc_probe(const uint8_t *bytes, size_t len, PcProbe *out);
 int32_t pc_preview(const uint8_t *bytes, size_t len, uint32_t max_edge, PcBuf *out);
 
 // Full-resolution edited export of a JPEG at the core's export quality.
-// Keeps the source ICC profile; carries the source EXIF with Orientation = 1 and
-// without its embedded thumbnail. An identity edit is still re-encoded (callers
-// that want a byte copy for an identity edit do that themselves).
+// Keeps the source ICC profile byte for byte, and carries the source EXIF only
+// when it can be made truthful: Orientation set to 1, ImageWidth/ImageLength
+// (IFD0 0x0100/0x0101) and PixelXDimension/PixelYDimension (EXIF IFD
+// 0xA002/0xA003) rewritten to the output size, and IFD1 (the embedded thumbnail)
+// unlinked with the bytes it referenced zeroed. The whole EXIF is dropped when a
+// tag cannot be rewritten (a size or orientation that lies is worse than none).
+// An identity edit is still re-encoded (callers that want a byte copy for an
+// identity edit do that themselves). A RAW input returns PC_UNSUPPORTED; the
+// caller keeps its own path.
 int32_t pc_render(const uint8_t *bytes, size_t len, const PcEdit *edit, PcBuf *out);
 
 // The same edit geometry on already-decoded, already-oriented RGBA8 pixels

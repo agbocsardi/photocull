@@ -7,7 +7,7 @@
 
 use turbojpeg::{Colorspace, Compressor, Decompressor, Image, PixelFormat, ScalingFactor, Subsamp};
 
-use crate::{Error, Probe, Result, MAX_PIXELS};
+use crate::{Edit, Error, Probe, Result, MAX_PIXELS};
 
 /// Largest data payload an APP2 ICC chunk can carry:
 /// 65535 (segment) - 2 (length field) - 12 (`ICC_PROFILE\0`, sequence, count).
@@ -17,6 +17,10 @@ const ICC_CHUNK_MAX: usize = 65_519;
 const EXIF_PREFIX: &[u8] = b"Exif\0\0";
 /// The APP2 ICC prefix, before the sequence number and chunk count.
 const ICC_PREFIX: &[u8] = b"ICC_PROFILE\0";
+
+/// TIFF field types whose single value fits inline in an entry.
+const TIFF_SHORT: u16 = 3;
+const TIFF_LONG: u16 = 4;
 
 /// Facts a JPEG's markers give us.
 #[derive(Debug, Default)]
@@ -76,6 +80,55 @@ pub(crate) fn preview(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>> {
     let (width, height) =
         crate::orient::oriented_size(target_width, target_height, header.orientation);
     encode_jpeg(&oriented, width, height, crate::PREVIEW_QUALITY, None, None)
+}
+
+/// The full-resolution edited export (`pc_render` in the header): decode at full
+/// size, then orientation, quarter turns, tilt and crop in one fused pass, then
+/// re-encode at export quality.
+///
+/// Metadata policy (docs §9, owner decision 2): the source ICC profile is copied
+/// unchanged, and the source EXIF is carried only when it can be made truthful
+/// (`exported_exif`): Orientation = 1, ImageWidth/ImageLength and
+/// PixelXDimension/PixelYDimension rewritten to the output size, IFD1 (the
+/// embedded thumbnail) unlinked and its bytes zeroed. EXIF is dropped when that
+/// is not possible. An identity edit is still re-encoded; callers that want a
+/// byte copy for an identity edit do that themselves.
+///
+/// Memory: the decoded source plus the output, nothing else.
+pub(crate) fn render(bytes: &[u8], edit: &Edit) -> Result<Vec<u8>> {
+    // Exports are made from the JPG only. A RAW's embedded JPEG is a downscale,
+    // so rendering from it would quietly export a smaller keeper than the user
+    // asked for; the caller has to fall back to its own path instead.
+    if !bytes.starts_with(&[0xFF, 0xD8]) && crate::raw::looks_like_raw(bytes) {
+        return Err(Error::Unsupported);
+    }
+    // Reject bad edit values before spending a full-size decode on them.
+    crate::geometry::validate(edit)?;
+    let header = parse(bytes)?;
+    // Full size, no DCT scaling: this is the keeper.
+    let (pixels, width, height) = decode_rgb(bytes, None)?;
+    let (edited, out_width, out_height) = crate::geometry::render_pixels(
+        &pixels,
+        width,
+        height,
+        width as usize * 3,
+        3,
+        header.orientation,
+        edit,
+    )?;
+    drop(pixels);
+    let exif = header
+        .exif
+        .as_deref()
+        .and_then(|exif| exported_exif(exif, out_width, out_height));
+    encode_jpeg(
+        &edited,
+        out_width,
+        out_height,
+        crate::EXPORT_QUALITY,
+        exif.as_deref(),
+        header.icc.as_deref(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -240,13 +293,13 @@ fn exif_facts(tiff: &[u8]) -> ExifFacts {
         return facts;
     };
     if let Some(entry) = tiff.entry(ifd0, 0x0112) {
-        // Orientation is a SHORT with count 1, so it lives inline.
-        if tiff.u16(entry + 2) == Some(3) && tiff.u32(entry + 4) == Some(1) {
-            if let Some(value) = tiff.u16(entry + 8) {
-                if (1..=8).contains(&value) {
-                    facts.orientation = value as u8;
-                    facts.orientation_present = true;
-                }
+        // Orientation is normally a SHORT count 1, so it lives inline; some
+        // writers use a LONG. Anything else is not a value we can read or
+        // rewrite, and the export drops the EXIF rather than pass it through.
+        if let Some(value) = tiff.inline_value(entry) {
+            if (1..=8).contains(&value) {
+                facts.orientation = value as u8;
+                facts.orientation_present = true;
             }
         }
     }
@@ -345,36 +398,138 @@ impl<'a> Tiff<'a> {
         let offset = self.u32(entry + 8)? as usize;
         self.data.get(offset..offset.checked_add(count)?)
     }
+
+    /// The value of an inline count-1 SHORT or LONG entry: the two forms of the
+    /// tags an export has to rewrite.
+    fn inline_value(&self, entry: usize) -> Option<u32> {
+        let typ = self.u16(entry + 2)?;
+        if self.u32(entry + 4)? != 1 {
+            return None;
+        }
+        match typ {
+            TIFF_SHORT => Some(u32::from(self.u16(entry + 8)?)),
+            TIFF_LONG => self.u32(entry + 8),
+            _ => None,
+        }
+    }
+
+    /// The inline count-1 value of `tag` in the IFD at `offset`.
+    fn inline_tag(&self, offset: usize, tag: u16) -> Option<u32> {
+        self.inline_value(self.entry(offset, tag)?)
+    }
 }
 
-/// The EXIF APP1 payload for an export: the source EXIF with Orientation = 1
-/// and IFD0's next-IFD link cleared, which removes the embedded thumbnail
-/// (`IFD1`). `None` when the payload is not a TIFF this parser can walk.
-// Used by `render()` in the P2-render slice, which owns the export path.
-#[allow(dead_code)]
-pub(crate) fn exported_exif(source: &[u8]) -> Option<Vec<u8>> {
+/// The EXIF APP1 payload for an export of `width` x `height` pixels: the source
+/// EXIF made truthful, or `None` when it cannot be made truthful.
+///
+/// Rewritten in place, so every offset stays valid and the payload length is
+/// unchanged: Orientation -> 1, IFD0 ImageWidth/ImageLength (0x0100/0x0101) and
+/// the EXIF IFD's PixelXDimension/PixelYDimension (0xA002/0xA003) -> the output
+/// size. IFD1 (the embedded thumbnail) is unlinked and the bytes it referenced
+/// are zeroed, so a crop can never leave the discarded image region recoverable
+/// in the exported file.
+///
+/// `None` (drop the EXIF) when the payload is not a TIFF this parser can walk,
+/// or when a present tag is in a form that cannot be made truthful: a size or an
+/// orientation that lies is worse than no metadata, and the pixels matter more.
+pub(crate) fn exported_exif(source: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     const TIFF_OFFSET: usize = EXIF_PREFIX.len();
     let tiff_data = source.get(TIFF_OFFSET..)?;
     let tiff = Tiff::new(tiff_data)?;
     let ifd0 = tiff.u32(4)? as usize;
     let (_, _, next_ifd) = tiff.ifd(ifd0)?;
     let mut out = source.to_vec();
-    // Nulling the link leaves the thumbnail bytes unreferenced; the bytes may
-    // stay (dropping them would mean rebuilding every offset).
-    let link = TIFF_OFFSET + next_ifd;
-    out.get_mut(link..link + 4)?.fill(0);
-    if let Some(entry) = tiff.entry(ifd0, 0x0112) {
-        if tiff.u16(entry + 2) == Some(3) && tiff.u32(entry + 4) == Some(1) {
-            let value = TIFF_OFFSET + entry + 8;
-            let one = if tiff.little_endian {
-                1u16.to_le_bytes()
-            } else {
-                1u16.to_be_bytes()
-            };
-            out.get_mut(value..value + 2)?.copy_from_slice(&one);
-        }
+    let base = TIFF_OFFSET;
+
+    rewrite_tag(&mut out, &tiff, ifd0, 0x0112, base, 1)?; // Orientation
+    rewrite_tag(&mut out, &tiff, ifd0, 0x0100, base, width)?;
+    rewrite_tag(&mut out, &tiff, ifd0, 0x0101, base, height)?;
+    if let Some(exif_ifd) = tiff.inline_tag(ifd0, 0x8769) {
+        let exif_ifd = exif_ifd as usize;
+        rewrite_tag(&mut out, &tiff, exif_ifd, 0xA002, base, width)?;
+        rewrite_tag(&mut out, &tiff, exif_ifd, 0xA003, base, height)?;
     }
+
+    // Unlink IFD1 after zeroing what it points at: the thumbnail itself must not
+    // survive in the file any more than a reference to it.
+    // A zero link means there is no IFD1 (offset 0 would be the TIFF header).
+    if let Some(ifd1) = tiff.u32(next_ifd).filter(|&offset| offset != 0) {
+        zero_thumbnail(&mut out, &tiff, ifd1 as usize, base);
+    }
+    let link = base + next_ifd;
+    out.get_mut(link..link + 4)?.fill(0);
     Some(out)
+}
+
+/// Rewrite one inline count-1 SHORT or LONG entry of the IFD at `ifd`, when the
+/// IFD has it. `None` when the tag is present in a form that cannot hold
+/// `value` (another type, a count other than 1, or a SHORT above 65535).
+fn rewrite_tag(
+    out: &mut [u8],
+    tiff: &Tiff,
+    ifd: usize,
+    tag: u16,
+    base: usize,
+    value: u32,
+) -> Option<()> {
+    match tiff.entry(ifd, tag) {
+        Some(entry) => rewrite_inline(out, tiff, entry, base, value),
+        None => Some(()),
+    }
+}
+
+/// Write `value` into the inline value field of the 12-byte `entry` in `out`.
+fn rewrite_inline(
+    out: &mut [u8],
+    tiff: &Tiff,
+    entry: usize,
+    base: usize,
+    value: u32,
+) -> Option<()> {
+    let typ = tiff.u16(entry + 2)?;
+    if tiff.u32(entry + 4)? != 1 {
+        return None;
+    }
+    let start = base.checked_add(entry)?.checked_add(8)?;
+    match typ {
+        // A SHORT cannot hold 65536 or more, so that tag cannot be made truthful.
+        TIFF_SHORT => {
+            let short = u16::try_from(value).ok()?;
+            let bytes =
+                if tiff.little_endian { short.to_le_bytes() } else { short.to_be_bytes() };
+            out.get_mut(start..start + 2)?.copy_from_slice(&bytes);
+        }
+        TIFF_LONG => {
+            let bytes = if tiff.little_endian { value.to_le_bytes() } else { value.to_be_bytes() };
+            out.get_mut(start..start + 4)?.copy_from_slice(&bytes);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Zero the thumbnail bytes IFD1 references: the JPEGInterchangeFormat extent
+/// (0x0201/0x0202) or a single strip (0x0111/0x0117). Bounds-checked; an extent
+/// that points outside the payload zeroes nothing rather than failing the export.
+fn zero_thumbnail(out: &mut [u8], tiff: &Tiff, ifd1: usize, base: usize) {
+    for (offset_tag, length_tag) in [(0x0201u16, 0x0202u16), (0x0111, 0x0117)] {
+        let Some(start) = tiff.inline_tag(ifd1, offset_tag) else {
+            continue;
+        };
+        let Some(length) = tiff.inline_tag(ifd1, length_tag) else {
+            continue;
+        };
+        let Some(from) = base.checked_add(start as usize) else {
+            return;
+        };
+        let Some(to) = from.checked_add(length as usize) else {
+            return;
+        };
+        if let Some(bytes) = out.get_mut(from..to) {
+            bytes.fill(0);
+        }
+        return;
+    }
 }
 
 // ---------------------------------------------------------------------------
