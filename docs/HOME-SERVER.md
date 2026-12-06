@@ -50,13 +50,13 @@ chown -R "$PHOTOCULL_UID:$PHOTOCULL_GID" "$PHOTOCULL_DATA"
 
 The server never creates the root, the marker or the inbox. Session folders are
 `inbox/<YYYY-MM-DD>/`, holding photos plus the `.photocull.json` sidecar;
-`.photocull-previews/` (uploaded previews), `.photocull-edits/` (edited keepers
-rendered on the Mac, see §10) and `.photocull-incoming/` (upload manifests and
-staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no extra volume mounts
-are needed. `archive/` and `trash/` appear beside them once a session is
-finalized on the server (§8); `dump/` is Mac-only and stays empty. With the
-Immich hand-off on, `.photocull-immich/` joins them: the pending and failed date
-records, and the client's upload spool (§10).
+`.photocull-previews/` (previews, generated or uploaded), `.photocull-edits/`
+(edited keepers rendered on the Mac, see §10) and `.photocull-incoming/` (upload
+manifests and staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no
+extra volume mounts are needed. `archive/` and `trash/` appear beside them once
+a session is finalized on the server (§8); `dump/` is Mac-only and stays empty.
+With the Immich hand-off on, `.photocull-immich/` joins them: the pending and
+failed date records, and the client's upload spool (§10).
 
 ## 4. Token and Immich key files
 
@@ -145,10 +145,11 @@ In PhotoCull on the Mac, open **Settings → Server sync** and enter:
 The Mac uploads previews first, then JPGs, then non-rejected RAWs (including
 RAW-only photos) ([REMOTE-CULL.md §7](REMOTE-CULL.md#7-mac--server-upload)).
 Sessions appear in the phone PWA as soon as previews arrive, and culling
-(keep/reject/rotation) writes the session sidecar. Photos placed in
-`inbox/<YYYY-MM-DD>/` by hand still work, though Linux cannot decode previews
-on its own. Abandoned `.part` files under `.photocull-incoming/` are safe to
-delete when no upload is running.
+(keep/reject/rotation) writes the session sidecar. The server can also render a
+preview itself — same image core, same bytes — so photos placed in
+`inbox/<YYYY-MM-DD>/` by hand get previews too, including a RAW-only file whose
+RAW embeds a JPEG. Abandoned `.part` files under `.photocull-incoming/` are safe
+to delete when no upload is running.
 
 ## 8. Finalize on the server
 
