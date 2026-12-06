@@ -17,7 +17,10 @@ docker build -f deploy/Dockerfile -t photocull-serve:dev .
 ```
 
 Dependencies come from `Package.resolved` only; a toolchain that would
-re-resolve them fails the build instead of shipping other versions.
+re-resolve them fails the build instead of shipping other versions. The image
+also compiles the portable image core (`image-core/`, Rust + `cmake`/`nasm`) in a
+pinned Rust stage, so the first build downloads more and takes longer, but the
+running container is unchanged: one statically linked `photocull-serve` binary.
 
 ## 2. Settings
 

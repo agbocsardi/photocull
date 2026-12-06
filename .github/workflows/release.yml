@@ -20,6 +20,18 @@ jobs:
       - name: Use the newest Xcode on the runner
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)" && swift --version
 
+      - name: Install image-core build tools
+        run: |
+          for tool in cmake nasm; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          command -v cargo >/dev/null || brew install rustup
+          # The DMG and the tests must both run on Apple silicon and Intel.
+          rustup target add x86_64-apple-darwin
+
+      - name: Build image-core (universal)
+        run: UNIVERSAL=1 scripts/build-image-core.sh
+
       - name: Test
         run: swift run PhotoCullTests
 
