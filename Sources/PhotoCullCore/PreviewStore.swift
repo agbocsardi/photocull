@@ -1,17 +1,17 @@
 import Foundation
+import PhotoCullImage
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
-#if canImport(ImageIO)
-import CoreGraphics
-#endif
 
 // PreviewStore.swift — the remote-culling preview cache (docs/REMOTE-CULL.md §4).
 //
 // Previews are JPEG, long edge <= 2048, EXIF orientation applied, no crop/tilt/
-// rotation (the client applies `rotation`), sRGB. They live *outside* the inbox
+// rotation (the client applies `rotation`), sRGB. Rendering goes through
+// image-core (PhotoCullImage) on every platform, so an unsigned Mac and a Linux
+// server produce the same bytes for the same source. They live *outside* the inbox
 // at `<parent of inbox>/.photocull-previews/<date>/<STEM>.jpg`:
 //   * the inbox must stay photos + sidecar (Finalize's cleanup refuses anything
 //     else), and Library.loadSessions treats every inbox subfolder as a session.
@@ -37,11 +37,12 @@ public struct Preview: Sendable, Equatable {
 public enum PreviewError: Error, Equatable, CustomStringConvertible {
     /// `date`/`stem` (or the configured inbox path) is not usable as a plain path component.
     case invalidComponent(String)
-    /// The source JPG is missing, unreadable, or not a regular file.
+    /// The source image is missing, unreadable, or not a regular file.
     case sourceUnreadable(String)
-    /// ImageIO could not decode the source.
+    /// image-core could not decode the source into a preview.
     case decodeFailed(String)
-    /// No cached preview exists and this platform cannot generate one.
+    /// No cached preview exists and this source cannot be rendered here (the
+    /// RAW embeds no usable JPEG, or generation is not allowed for this call).
     case generationUnavailable(String)
     /// The preview cache directory or file is a symlink or otherwise unsafe.
     case unsafePath(String)
@@ -52,18 +53,25 @@ public enum PreviewError: Error, Equatable, CustomStringConvertible {
         case .sourceUnreadable(let path): return "Preview: cannot read source \(path)"
         case .decodeFailed(let path): return "Preview: cannot decode \(path)"
         case .generationUnavailable(let stem):
-            return "Preview: \(stem) has no cached preview and this host cannot generate one"
+            return "Preview: \(stem) has no cached preview and this source cannot be rendered here"
         case .unsafePath(let detail): return "Preview: unsafe cache path — \(detail)"
         }
     }
 }
 
 public enum PreviewStore {
-    /// Bumped when the rendering (size, quality, pipeline) changes so old
+    /// Bumped when the rendering (size, pixel pipeline, encoding) changes so old
     /// previews are regenerated instead of being served with a fresh ETag.
-    public static let formatVersion = 1
+    /// v2 = image-core on every platform, RAW embedded previews included. Bump it
+    /// whenever `ImageCore.renderVersion` changes (see `versionTag`).
+    public static let formatVersion = 2
     public static let maxPixel = 2048
-    public static let quality = 0.8
+
+    /// The version every preview ETag and source stamp spells: this cache format
+    /// plus the core's own render version, so a rebuilt core with different output
+    /// never matches an artefact it did not make, even if `formatVersion` was not
+    /// bumped by hand. Cheaper than trusting a checklist.
+    public static var versionTag: String { "\(formatVersion).\(ImageCore.renderVersion)" }
 
     /// `<parent of inbox>/.photocull-previews`.
     static let cacheFolderName = ".photocull-previews"
@@ -85,8 +93,8 @@ public enum PreviewStore {
     }
 
     /// URL and ETag of the preview for `stem` derived from `source` (JPG or RAW).
-    /// When `allowGenerate` is false (or on a host without ImageIO), only an
-    /// already cached preview whose stamp matches is returned.
+    /// When `allowGenerate` is false, only an already cached preview whose stamp
+    /// matches is returned.
     public static func preview(cfg: PCConfig, date: String, stem: String, source: URL,
                                declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> Preview {
         let result = try previewResult(cfg: cfg, date: date, stem: stem, source: source,
@@ -126,17 +134,10 @@ public enum PreviewStore {
             return (dir.url.appendingPathComponent(previewName), cached.data, cached.etag)
         }
 
-        #if canImport(ImageIO)
         guard allowGenerate, sourcePresent else { throw PreviewError.generationUnavailable(stem) }
         let dir = try ensureCacheDirectory(cfg: cfg, date: date)
         let generated = try generate(source: source, baseName: base, in: dir)
         return (dir.url.appendingPathComponent(previewName), generated.data, generated.etag)
-        #else
-        // Previews are rendered on the Mac and cached here; without ImageIO only
-        // an already cached preview (returned above) can be served.
-        _ = (sourcePresent, allowGenerate)
-        throw PreviewError.generationUnavailable(stem)
-        #endif
     }
 
     /// ETag the preview for `pair` carries right now, without generating it.
@@ -172,21 +173,19 @@ public enum PreviewStore {
            let cachedETag = try cachedPreviewETag(in: dir, baseName: base, expected: stamp) {
             return (true, cachedETag)
         }
-        #if canImport(ImageIO)
+        // "Can this host make a preview?" is "does image-core recognise these
+        // bytes": the same test every platform, and the same one generation then
+        // relies on, so a listing can never promise a preview a GET would refuse.
         if allowGenerate, sourcePresent,
            let loaded = try? readSource(at: source),
-           ImagePipeline.canDecode(data: loaded.data) {
+           (try? ImageCore.probe(loaded.data)) != nil {
             return (true, loaded.stamp.etag)
         }
         return (false, "\(stamp.etag)-pending")
-        #else
-        _ = (sourcePresent, allowGenerate)
-        return (false, "\(stamp.etag)-pending")
-        #endif
     }
 
     /// Whether a preview can be served right now for `stem` (either cached and
-    /// current, or decodable locally on a host with ImageIO). Throws
+    /// current, or renderable from the source by image-core). Throws
     /// `PreviewError.unsafePath` if the preview cache path is a symlink.
     public static func isAvailable(cfg: PCConfig, date: String, stem: String, source: URL,
                                    declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> Bool {
@@ -582,7 +581,7 @@ public enum PreviewStore {
         var mtimeNs: UInt64
 
         /// First 3 fields of the sidecar: version, size, mtime.
-        var prefix: String { "\(PreviewStore.formatVersion) \(size) \(mtimeNs)" }
+        var prefix: String { "\(PreviewStore.versionTag) \(size) \(mtimeNs)" }
 
         /// Sidecar contents for a locally generated preview (3 fields).
         var text: String { "\(prefix)\n" }
@@ -591,7 +590,7 @@ public enum PreviewStore {
         func text(contentTag: String) -> String { "\(prefix) \(contentTag)\n" }
 
         var etag: String {
-            String(format: "v%d-%llx-%llx", PreviewStore.formatVersion, size, mtimeNs)
+            String(format: "v%@-%llx-%llx", PreviewStore.versionTag, size, mtimeNs)
         }
 
         init(size: UInt64, mtimeNs: UInt64) {
@@ -631,7 +630,10 @@ public enum PreviewStore {
 
     /// Opens and reads a regular non-symlink source file relative to its pinned
     /// parent directory descriptor, returning both the exact stamp and bytes
-    /// read from that descriptor (so ImageIO never reopens a path).
+    /// read from that descriptor (so the renderer never reopens a path). The
+    /// whole file is held in memory while it is probed/rendered: bounded by
+    /// `SyncStore.maxFileBytes` (1 GiB), and in practice the size of one RAW
+    /// (20–100 MB) for a RAW-only stem.
     private static func readSource(at url: URL) throws -> (stamp: SourceStamp, data: Data) {
         let name = url.lastPathComponent
         try validate(name, name: "source")
@@ -685,18 +687,24 @@ public enum PreviewStore {
 
     // MARK: - Rendering
 
-    #if canImport(ImageIO)
-
-    /// Read the original through a pinned no-follow descriptor, decode a 2048px
-    /// orientation-corrected thumbnail in memory, encode it as sRGB JPEG, and
-    /// write it + its source stamp atomically through `dir.fd`.
+    /// Read the original through a pinned no-follow descriptor, let image-core
+    /// render a 2048px orientation-corrected sRGB JPEG from it (a JPG directly,
+    /// or the JPEG a RAW embeds), and write that + its source stamp atomically
+    /// through `dir.fd`. Identical bytes on macOS and Linux.
     static func generate(source: URL, baseName: String, in dir: FinalizeDirectory) throws
         -> (data: Data, etag: String) {
         let loaded = try readSource(at: source)
-        guard let image = ImagePipeline.load(data: loaded.data, maxPixel: maxPixel) else {
+        // Probe first: a RAW with no usable embedded JPEG (CR3, ORF) is "no
+        // preview here" (-pending / 404), not a broken render (500).
+        guard (try? ImageCore.probe(loaded.data)) != nil else {
+            throw PreviewError.generationUnavailable(source.deletingPathExtension().lastPathComponent)
+        }
+        let jpeg: Data
+        do {
+            jpeg = try ImageCore.preview(loaded.data, maxEdge: UInt32(maxPixel))
+        } catch {
             throw PreviewError.decodeFailed(source.path)
         }
-        let jpeg = try ImagePipeline.encodeJPEG(sRGB(image), quality: quality)
         let previewName = baseName + ".jpg"
         let stampName = baseName + ".jpg.src"
         try writeAtomic(jpeg, name: previewName, in: dir)
@@ -706,23 +714,6 @@ public enum PreviewStore {
         try writeAtomic(Data(loaded.stamp.text.utf8), name: stampName, in: dir)
         return (jpeg, loaded.stamp.etag)
     }
-
-    /// Re-render into sRGB when the source carries another profile (P3 camera
-    /// JPEGs, greyscale, Display P3 screenshots).
-    static func sRGB(_ image: CGImage) -> CGImage {
-        if let space = image.colorSpace, space.name == CGColorSpace.sRGB { return image }
-        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(data: nil, width: image.width, height: image.height,
-                                  bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
-                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
-            return image
-        }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        return ctx.makeImage() ?? image
-    }
-
-    #endif
 
     // MARK: - Per-path locks
 
