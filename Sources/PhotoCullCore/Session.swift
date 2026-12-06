@@ -396,8 +396,21 @@ public final class Session {
         case (.decision, .decision(let decision)): return get(change.stem) == decision
         case (.rotation, .rotation(let turns)):
             return quarterTurns(for: change.stem) == ((turns % 4) + 4) % 4
+        case (.crop, .crop(let rect)): return crop(for: change.stem) == rect
+        case (.tilt, .tilt(let degrees)):
+            // The host puts a tilt on the Mac's 0.25° grid (§3), so compare the
+            // stored value with the normalized one it would have stored.
+            return abs(tilt(for: change.stem) - Session.normalizedTilt(degrees)) < 1e-9
         default: return false
         }
+    }
+
+    /// The tilt a store keeps: on the Mac's 0.25° grid, and 0 below 0.05°.
+    /// `setTilt` already drops a near-zero angle; the grid is what the Mac's
+    /// slider and the API's `tilt` validation both use.
+    static func normalizedTilt(_ degrees: Double) -> Double {
+        let rounded = (degrees * 4).rounded() / 4
+        return abs(rounded) < 0.05 ? 0 : rounded
     }
 
     /// Copy every field of `other` into this instance, keeping the object

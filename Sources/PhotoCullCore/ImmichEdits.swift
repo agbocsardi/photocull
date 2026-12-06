@@ -82,11 +82,17 @@ public enum ImmichEdits {
     /// The keep/undecided photos in one session whose sidecar edit is not the
     /// identity. The Mac rule treats `undecided` as a keeper, so only `reject`
     /// is excluded; a RAW-only stem has no decodable source and is skipped.
-    public static func plan(cfg: PCConfig, date: String) throws -> [Job] {
+    ///
+    /// `destinationFolder` defaults to this cache's date folder (the Mac's
+    /// pre-Finalize renders, §10). The server's own Finalize passes its
+    /// `.photocull-edits/<date>/` so the render lands where the hand-off reads
+    /// and uploads from (§7/§8/§9).
+    public static func plan(cfg: PCConfig, date: String,
+                            destinationFolder: URL? = nil) throws -> [Job] {
         let folder = Library.inboxFolder(cfg: cfg, date: date)
         let session = try Session.load(folder: folder)
         let (pairs, _) = try FilePairs.scan(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
-        let cache = try directory(cfg: cfg, date: date)
+        let cache = try destinationFolder ?? directory(cfg: cfg, date: date)
         var jobs: [Job] = []
         for pair in pairs {
             guard session.get(pair.stem) != .reject else { continue }

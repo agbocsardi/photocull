@@ -52,12 +52,18 @@ public struct ServerFinalizeResult: Sendable, Equatable {
     public var reject: Int
     /// Session folders kept because they still hold more than a sidecar.
     public var retainedFolders: [String]
+    /// Inbox file name → the name it was given in `archive/<date>/`, so the
+    /// host can key an edited keeper's render on the name the archive really
+    /// holds (§8, `FinalizeResult.archivedNames`).
+    public var archivedNames: [String: String]
 
-    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String]) {
+    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String],
+                archivedNames: [String: String] = [:]) {
         self.total = total
         self.keep = keep
         self.reject = reject
         self.retainedFolders = retainedFolders
+        self.archivedNames = archivedNames
     }
 }
 
@@ -110,7 +116,8 @@ public enum ServerFinalize {
         }
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
-                                    retainedFolders: result.retainedFolders)
+                                    retainedFolders: result.retainedFolders,
+                                    archivedNames: result.archivedNames[date] ?? [:])
     }
 
     /// The durable §7 marker, written by `FinalizeHooks.allMoved` the moment the

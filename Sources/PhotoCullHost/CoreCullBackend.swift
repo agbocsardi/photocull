@@ -133,6 +133,15 @@ public struct CoreCullBackend: CullBackend {
             case .rotation(let turns):
                 incoming.append(.init(stem: stem, field: .rotation,
                                       value: .rotation(turns), at: change.at))
+            case .crop(let rect):
+                incoming.append(.init(stem: stem, field: .crop,
+                                      value: .crop(rect.map {
+                                          PhotoCullCore.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                      }),
+                                      at: change.at))
+            case .tilt(let degrees):
+                incoming.append(.init(stem: stem, field: .tilt,
+                                      value: .tilt(degrees), at: change.at))
             }
         }
 
@@ -232,13 +241,15 @@ public struct CoreCullBackend: CullBackend {
                                 tilt: session.tilt(for: item.stem),
                                 crop: crop,
                                 preview: previewPath(date: date, stem: item.stem, etag: etag),
-                                // The two fields a client may write (§3):
+                                // The four fields a client may write (§3):
                                 // the uploading Mac compares these with its
                                 // own sidecar's stamps instead of guessing
                                 // which side changed a field last (§7).
                                 stamps: PhotoCullServer.SessionStamps(
                                     decision: session.stamp(item.stem, .decision),
-                                    rotation: session.stamp(item.stem, .rotation)))
+                                    rotation: session.stamp(item.stem, .rotation),
+                                    crop: session.stamp(item.stem, .crop),
+                                    tilt: session.stamp(item.stem, .tilt)))
         }
         let rev = Self.revision(sidecarBytes: sidecarBytes,
                                 manifestBytes: manifestBytes, photos: photos)

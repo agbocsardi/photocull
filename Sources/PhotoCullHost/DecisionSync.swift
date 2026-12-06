@@ -13,7 +13,7 @@ import PhotoCullServer
 // idempotent, so an interrupted pass costs a retry, never a lost decision.
 
 extension SyncClient {
-    /// Reconcile one date's `decision` and `rotation` fields.
+    /// Reconcile one date's `decision`, `rotation`, `crop` and `tilt` fields.
     ///
     /// Runs after the manifest `PUT` — by then the server session exists — and
     /// before any RAW is sent, so a reject the phone made is already in the Mac
@@ -23,8 +23,7 @@ extension SyncClient {
     ///
     /// Nothing is written on either side when the two agree: only strictly
     /// newer fields move, and a request is sent only when there are any. Stems
-    /// this Mac does not have locally are ignored, never created, and crop/tilt
-    /// stay Mac-only (§3) — not sent, not applied.
+    /// this Mac does not have locally are ignored, never created.
     func reconcileDecisions(date: String, photos: [SyncLocalPhoto], folder: URL) async throws {
         let route = ["api", "sessions", date]
         let known = Set(photos.map(\.stem))
@@ -70,22 +69,28 @@ extension SyncClient {
     /// One field the Mac stamped later than the server, in wire form.
     private struct Push: Encodable {
         var stem: String
-        /// `decision` or `rotation` — the only fields API v1 accepts (§3).
+        /// `decision`, `rotation`, `crop` or `tilt` (§3).
         var field: String
         var value: Value
         /// Unix milliseconds of the Mac's change; the host clamps it (§3).
         var at: Int64
 
-        /// A decision's string or a rotation's integer.
+        /// A decision's string, a rotation's integer, a tilt's number, or a crop
+        /// rectangle / null.
         enum Value: Encodable {
             case decision(DecisionValue)
             case rotation(Int)
+            case crop(PhotoCullServer.CropRect?)
+            case tilt(Double)
 
             func encode(to encoder: any Encoder) throws {
                 var container = encoder.singleValueContainer()
                 switch self {
                 case .decision(let decision): try container.encode(decision.rawValue)
                 case .rotation(let turns): try container.encode(turns)
+                case .crop(let rect):
+                    if let rect { try container.encode(rect) } else { try container.encodeNil() }
+                case .tilt(let degrees): try container.encode(degrees)
                 }
             }
         }
@@ -98,6 +103,14 @@ extension SyncClient {
                              value: .decision(SyncClient.decision(decision)), at: stamp)
             case .rotation(let turns):
                 return .init(stem: stem, field: .rotation, value: .rotation(turns), at: stamp)
+            case .crop(let rect):
+                return .init(stem: stem, field: .crop,
+                             value: .crop(rect.map {
+                                 PhotoCullCore.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                             }),
+                             at: stamp)
+            case .tilt(let degrees):
+                return .init(stem: stem, field: .tilt, value: .tilt(degrees), at: stamp)
             }
         }
     }
@@ -122,6 +135,19 @@ extension SyncClient {
                 try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .rotation,
                                      value: .rotation(photo.rotation), at: at))
+            }
+            if let at = photo.stamps?.crop, at > local.stamp(photo.stem, .crop) {
+                try checkClock(at, date: date, stem: photo.stem)
+                changes.append(.init(stem: photo.stem, field: .crop,
+                                     value: .crop(photo.crop.map {
+                                         PhotoCullCore.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                     }),
+                                     at: at))
+            }
+            if let at = photo.stamps?.tilt, at > local.stamp(photo.stem, .tilt) {
+                try checkClock(at, date: date, stem: photo.stem)
+                changes.append(.init(stem: photo.stem, field: .tilt,
+                                     value: .tilt(photo.tilt), at: at))
             }
         }
         guard !changes.isEmpty else { return }
@@ -166,6 +192,19 @@ extension SyncClient {
                 out.append(Push(stem: photo.stem, field: "rotation",
                                 value: .rotation(local.quarterTurns(for: photo.stem)), at: rotation))
             }
+            let crop = local.stamp(photo.stem, .crop)
+            if crop > (photo.stamps?.crop ?? 0) {
+                out.append(Push(stem: photo.stem, field: "crop",
+                                value: .crop(local.crop(for: photo.stem).map {
+                                    PhotoCullServer.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                }),
+                                at: crop))
+            }
+            let tilt = local.stamp(photo.stem, .tilt)
+            if tilt > (photo.stamps?.tilt ?? 0) {
+                out.append(Push(stem: photo.stem, field: "tilt",
+                                value: .tilt(local.tilt(for: photo.stem)), at: tilt))
+            }
         }
         return out
     }
@@ -182,6 +221,8 @@ extension SyncClient {
             switch push.value {
             case .decision: stamp = photo.stamps?.decision ?? 0
             case .rotation: stamp = photo.stamps?.rotation ?? 0
+            case .crop: stamp = photo.stamps?.crop ?? 0
+            case .tilt: stamp = photo.stamps?.tilt ?? 0
             }
             guard stamp > 0 else { continue }
             alignments.append(.init(change: push.change(at: stamp), pushedAt: push.at))
@@ -203,6 +244,16 @@ extension SyncClient {
         switch push.value {
         case .decision(let decision): return photo.decision == decision
         case .rotation(let turns): return photo.rotation == ((turns % 4) + 4) % 4
+        case .crop(let rect):
+            guard let rect else { return photo.crop == nil }
+            guard let mine = photo.crop else { return false }
+            return mine.x == rect.x && mine.y == rect.y && mine.w == rect.w && mine.h == rect.h
+        case .tilt(let degrees):
+            // The host stores the tilt on the Mac's 0.25° grid (§3).
+            let rounded = degrees * 4
+            let grid = rounded.rounded() / 4
+            let wanted = abs(grid) < 0.05 ? 0 : grid
+            return abs(photo.tilt - wanted) < 1e-9
         }
     }
 

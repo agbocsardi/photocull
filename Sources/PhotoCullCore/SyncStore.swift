@@ -1203,6 +1203,15 @@ public enum SyncStore {
         rmdir(rootURL.path)
     }
 
+    /// Creates `<parent of inbox>/.photocull-edits/<date>/` for a render the
+    /// host makes itself (the server's Finalize, §8), refusing a symlinked root
+    /// or date folder like every other write here. Nothing else is implied: the
+    /// caller writes and replaces the renders inside it.
+    public static func prepareEditsDirectory(cfg: PCConfig, date: String) throws -> URL {
+        try requireDate(date)
+        return try ensureEditsDirectory(cfg: cfg, date: date).url
+    }
+
     /// The uppercased stem of a manifest JPG, so an edit is only stored for a
     /// photo this session declares. Anything else is a 404, like previews.
     /// A stem too long for `<STEM>-edit.jpg` is a 400: the render name would not
