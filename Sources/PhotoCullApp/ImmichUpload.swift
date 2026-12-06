@@ -62,10 +62,10 @@ final class ImmichUploads: ObservableObject {
     /// Result of "Test connection", kept apart from the upload status.
     @Published private(set) var testNote: String?
 
-    /// What a disabled-by-the-server pass or save reports. The home server has
-    /// no Immich upload yet, so this is the whole story for now.
+    /// What a disabled-by-the-server pass or save reports: with Server sync
+    /// configured, the home server's Finalize owns the Immich hand-off.
     private static let serverOwnedStatus =
-        "Immich uploads will move to your home server once it supports them; until then, "
+        "Your home server sends keepers to Immich after its own Finalize; "
         + "Mac uploads are off while Server sync is configured."
 
     private var cfg: PCConfig?

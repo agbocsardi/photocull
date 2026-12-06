@@ -24,8 +24,8 @@ let package = Package(
         // The host behind the HTTP API: PhotoCullCore answers CullServer's questions.
         .library(name: "PhotoCullHost", targets: ["PhotoCullHost"]),
         // Immich upload client (docs/REMOTE-CULL.md §9). The Mac app sends a
-        // finalized session's keepers through it (§10); the home server does not
-        // upload yet.
+        // finalized session's keepers through it (§10); photocull-serve owns the
+        // durable post-Finalize hand-off with the same client.
         .library(name: "PhotoCullImmich", targets: ["PhotoCullImmich"]),
         // Headless host for a home server: the same API and PWA, own data root.
         .executable(name: "photocull-serve", targets: ["PhotoCullServe"]),
@@ -71,7 +71,8 @@ let package = Package(
         // own mode gate and data root instead of the Mac app's config. Built on
         // Linux and macOS; no AppKit, no SwiftUI.
         .executableTarget(name: "PhotoCullServe",
-                          dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullServer"],
+                          dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullServer",
+                                         "PhotoCullImmich"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "PhotoCullTests", dependencies: ["PhotoCullCore"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),

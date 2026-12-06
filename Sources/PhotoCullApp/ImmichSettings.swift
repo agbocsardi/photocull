@@ -29,8 +29,8 @@ struct ImmichSettingsSection: View {
                     .font(Typo.caption)
                     .foregroundStyle(Palette.tertiary)
             } else if sync.configured {
-                Label("Immich uploads will move to your home server once it supports them. "
-                      + "Until then, Mac uploads are off while Server sync is configured.",
+                Label("Your home server sends keepers to Immich after its own Finalize "
+                      + "(photocull-serve --immich-url). Mac uploads are off while Server sync is configured.",
                       systemImage: "server.rack")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.secondary)

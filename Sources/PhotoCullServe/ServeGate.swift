@@ -128,33 +128,90 @@ enum ServeGate {
         return paths.map { canonical($0) ?? URL(fileURLWithPath: $0).standardized.path }
     }
 
+    // MARK: - Immich
+
+    /// One usable Immich hand-off configuration. The key is held here (and in
+    /// the client) and never logged.
+    struct ImmichTarget {
+        var origin: URL
+        var apiKey: String
+    }
+
+    /// The optional §9 hand-off: both flags, a strict origin, a private key
+    /// file, and — outside REAL — a loopback-only Immich, so a development run
+    /// cannot push the owner's test photos into a real server.
+    static func immichTarget(_ options: ServeOptions, mode: LibraryMode) throws -> ImmichTarget? {
+        guard let rawURL = options.immichURL, let keyFile = options.immichKeyFile else { return nil }
+        guard let origin = immichOrigin(rawURL) else {
+            throw StartupError("--immich-url must be an http(s) origin without credentials, query, "
+                + "fragment or a path (a trailing /api is accepted)")
+        }
+        if mode != .real, !isLoopback(origin.host) {
+            throw StartupError("in a DEV host --immich-url must be a loopback address "
+                + "(127.0.0.1, ::1 or localhost); refusing an Immich elsewhere on the network")
+        }
+        let key = try readSecret(at: keyFile, flag: "--immich-key-file")
+        return ImmichTarget(origin: origin, apiKey: key)
+    }
+
+    /// The same rules as the Mac's Settings field (§10): an http(s) origin with
+    /// no credentials, query, fragment or path, optionally ending in `/api`.
+    /// The value is never echoed in an error, so a typed credential cannot leak.
+    static func immichOrigin(_ raw: String) -> URL? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, var components = URLComponents(string: text),
+              let host = components.host, !host.isEmpty,
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.port.map({ (1...65535).contains($0) }) ?? true,
+              ["", "/", "/api", "/api/"].contains(components.path) else { return nil }
+        components.scheme = scheme
+        components.path = ""
+        return components.url
+    }
+
+    /// `::1` arrives without brackets from URLComponents; accept both spellings.
+    static func isLoopback(_ host: String?) -> Bool {
+        guard let host else { return false }
+        return ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host.lowercased())
+    }
+
     // MARK: - Token
 
     /// The bearer token: a private regular file, trimmed, at least 32 characters.
     /// Never logged; every message here names the file only.
     static func readToken(at path: String) throws -> String {
+        try readSecret(at: path, flag: "--token-file")
+    }
+
+    /// A secret file: a private regular file, trimmed, at least 32 characters.
+    /// Shared by `--token-file` and `--immich-key-file` so both are checked the
+    /// same way. Never logged; every message names the flag and file only.
+    static func readSecret(at path: String, flag: String) throws -> String {
         var info = stat()
         guard lstat(path, &info) == 0 else {
-            throw StartupError("--token-file does not exist: \(path)")
+            throw StartupError("\(flag) does not exist: \(path)")
         }
         guard info.st_mode & S_IFMT == S_IFREG else {
-            throw StartupError("--token-file must be a regular file, not a symlink or special file: \(path)")
+            throw StartupError("\(flag) must be a regular file, not a symlink or special file: \(path)")
         }
         guard info.st_mode & 0o077 == 0 else {
-            throw StartupError("--token-file must not be readable or writable by group or others "
+            throw StartupError("\(flag) must not be readable or writable by group or others "
                 + "(chmod 600): \(path)")
         }
 
         // O_NOFOLLOW closes the gap between the lstat checks and the read.
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
-            throw StartupError("cannot open --token-file: \(path)")
+            throw StartupError("cannot open \(flag): \(path)")
         }
         defer { close(fd) }
         var opened = stat()
         guard fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG,
               opened.st_dev == info.st_dev, opened.st_ino == info.st_ino else {
-            throw StartupError("--token-file changed while opening: \(path)")
+            throw StartupError("\(flag) changed while opening: \(path)")
         }
 
         var data = Data()
@@ -163,24 +220,24 @@ enum ServeGate {
             let count = read(fd, &buffer, buffer.count)
             if count < 0 {
                 if errno == EINTR { continue }
-                throw StartupError("cannot read --token-file: \(path)")
+                throw StartupError("cannot read \(flag): \(path)")
             }
             if count == 0 { break }
             data.append(contentsOf: buffer.prefix(count))
             guard data.count <= 64_384 else {
-                throw StartupError("--token-file is too large: \(path)")
+                throw StartupError("\(flag) is too large: \(path)")
             }
         }
 
         guard let text = String(data: data, encoding: .utf8) else {
-            throw StartupError("--token-file is not UTF-8: \(path)")
+            throw StartupError("\(flag) is not UTF-8: \(path)")
         }
-        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard token.count >= 32 else {
-            throw StartupError("--token-file holds \(token.count) characters; a token needs at "
+        let secret = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard secret.count >= 32 else {
+            throw StartupError("\(flag) holds \(secret.count) characters; a secret needs at "
                 + "least 32: \(path)")
         }
-        return token
+        return secret
     }
 
     // MARK: - PWA

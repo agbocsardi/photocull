@@ -14,6 +14,8 @@ struct ServeOptions {
     var tokenFile: String?
     var pwa: String?
     var trashRetentionDays = 30
+    var immichURL: String?
+    var immichKeyFile: String?
     var help = false
 
     /// A malformed command line: message plus usage on stderr, exit 2.
@@ -30,6 +32,7 @@ struct ServeOptions {
     static let usage = """
     usage: photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
                             [--trash-retention-days N]
+                            [--immich-url URL --immich-key-file PATH]
 
     Serve the PhotoCull HTTP API v1 and the phone web app on 127.0.0.1.
 
@@ -45,6 +48,14 @@ struct ServeOptions {
       --trash-retention-days N
                           delete trash/<date>/ folders older than N days at
                           startup; 0 keeps them forever (default 30)
+      --immich-url URL    upload a finalized date's archived keepers to Immich:
+                          an http(s) origin, no credentials/query/fragment/path
+                          (a trailing /api is accepted). Requires
+                          --immich-key-file, and in DEV the host must be loopback
+      --immich-key-file PATH
+                          file holding the Immich API key: a regular file (not a
+                          symlink), not accessible by group or others. The key
+                          is never logged
       -h, --help          show this help and exit
 
     Without --real this is a DEV host: it serves the throwaway library under
@@ -90,6 +101,10 @@ struct ServeOptions {
                 options.trashRetentionDays = days
             case "--pwa":
                 options.pwa = try value(for: argument)
+            case "--immich-url":
+                options.immichURL = try value(for: argument)
+            case "--immich-key-file":
+                options.immichKeyFile = try value(for: argument)
             default:
                 throw UsageError.message("unknown argument \(argument)")
             }
@@ -106,6 +121,11 @@ struct ServeOptions {
         }
         if options.real && options.dataRoot == nil {
             throw UsageError.message("--real requires --data-root PATH")
+        }
+        // The hand-off is one feature: half of its configuration is a typo, not
+        // a host that uploads somewhere.
+        if (options.immichURL == nil) != (options.immichKeyFile == nil) {
+            throw UsageError.message("--immich-url and --immich-key-file go together; give both or neither")
         }
         return options
     }

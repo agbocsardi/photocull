@@ -4,6 +4,20 @@ import Foundation
 // Field names, value ranges and null-ness are part of that contract: do not
 // rename a property without changing the contract and the PWA together.
 
+/// Immich hand-off queue depth for `GET /api/health` (docs/REMOTE-CULL.md §3).
+/// Present only on a host with the §9 hand-off configured.
+public struct ImmichHealth: Codable, Sendable, Equatable {
+    /// Dates queued and still to upload.
+    public var pending: Int
+    /// Dates dropped because retrying cannot help (their reason is on disk).
+    public var failed: Int
+
+    public init(pending: Int, failed: Int) {
+        self.pending = pending
+        self.failed = failed
+    }
+}
+
 /// Body of `GET /api/health`.
 public struct HealthResponse: Codable, Sendable, Equatable {
     public var ok: Bool
@@ -14,13 +28,18 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     public var mode: String
     /// Whether `/api/sync` upload routes exist on this host.
     public var upload: Bool
+    /// Optional and additive: absent unless the host has the Immich hand-off
+    /// configured, so a client that does not know it sees the old body.
+    public var immich: ImmichHealth?
 
-    public init(ok: Bool = true, api: Int = 1, name: String, mode: String, upload: Bool) {
+    public init(ok: Bool = true, api: Int = 1, name: String, mode: String, upload: Bool,
+                immich: ImmichHealth? = nil) {
         self.ok = ok
         self.api = api
         self.name = name
         self.mode = mode
         self.upload = upload
+        self.immich = immich
     }
 }
 
