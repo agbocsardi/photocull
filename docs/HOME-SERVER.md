@@ -51,7 +51,8 @@ chown -R "$PHOTOCULL_UID:$PHOTOCULL_GID" "$PHOTOCULL_DATA"
 The server never creates the root, the marker or the inbox. Session folders are
 `inbox/<YYYY-MM-DD>/`, holding photos plus the `.photocull.json` sidecar;
 `.photocull-previews/` (previews, generated or uploaded), `.photocull-edits/`
-(edited keepers rendered on the Mac, see §10) and `.photocull-incoming/` (upload
+(edited keepers rendered by the server's Finalize, see §10) and
+`.photocull-incoming/` (upload
 manifests and staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no
 extra volume mounts are needed. `archive/` and `trash/` appear beside them once
 a session is finalized on the server (§8); `dump/` is Mac-only and stays empty.
@@ -170,9 +171,15 @@ while any photo is still undecided, while the date is still syncing (§7: every
 declared file it still requires must be `complete`; the RAW of a photo rejected
 on the server is excused (see
 [REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)), or when a
-destination name is taken, in `archive/<date>/` or in `trash/<date>/`; it never
-renders crops, tilt or rotation — that needs macOS, so edited keepers stay a
-Mac-side job. The date is then recorded in `.photocull-finalized/` beside the
+destination name is taken, in `archive/<date>/` or in `trash/<date>/`. With the
+Immich hand-off configured (§10) it also renders the edited keepers itself —
+crop, tilt and rotation come from the sidecar the Mac and the phone share
+([REMOTE-CULL.md §3](REMOTE-CULL.md#3-http-api-v1)) — into `.photocull-edits/`
+before the moves and re-keys them to the archived names, so the edited copy
+follows the right photo even when a name collided. Rendering is portable now:
+the same image core runs on Linux and on the Mac, byte for byte. A render that
+fails is logged and skipped; it never fails the finalize. Without the hand-off
+nothing is rendered. The date is then recorded in `.photocull-finalized/` beside the
 inbox as soon as the last photo has moved, so the Mac's later upload passes skip
 it instead of recreating the session it just emptied. Keepers are then handed
 to Immich if §10 is configured; without it nothing changes.
@@ -210,8 +217,8 @@ Immich confirmed it.
 
 A successful server-side Finalize queues the date and a background worker
 uploads that date's archived keepers — and, right after each keeper's originals,
-the edited JPEG the Mac rendered for it if the owner cropped, tilted or rotated
-it — to Immich
+the edited JPEG the server rendered for it at Finalize when the owner cropped,
+tilted or rotated it — to Immich
 ([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-and-server-hand-off)).
 It is opt-in and off by default: add the two flags to the `command:` list in
 `deploy/compose.yaml`, or neither.
