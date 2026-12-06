@@ -82,3 +82,11 @@ libraries only.
   oversize ICC/EXIF dropped not truncated. P2-render launched. Found by P1-plumbing:
   the runtime image lacks libcurl, so photocull-serve cannot start (pre-existing since the
   Immich hand-off); fix on the plumbing merge.
+- P1-plumbing merged (`3828604`). Fixed on merge: renderRGBA buffer-length check, the
+  runtime image installs libcurl + CA certs (photocull-serve now starts: `--help` prints
+  usage; image 260 MB, up from 242 MB), loud failure when CI lacks cargo, a runnable Linux test
+  recipe in DEVELOPMENT.md. `scripts/test.sh` 21/0 on the merge. Note: the podman VM's
+  git protocol v2 to GitHub is broken; local image builds need `protocol.version 0`.
+- P2-render (`ff2597d`) reviewed: merge after fixes (stale EXIF dimension tags, LONG
+  orientation passthrough, export ICC not in golden, check not wired). Golden set already
+  matches on the home server (x86_64 AVX2), Rosetta and arm64 Linux. Fixes delegated.
