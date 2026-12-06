@@ -62,3 +62,11 @@ libraries only.
   Mac's; preview 155 ms, full-size tilt + crop ≈ 500 ms. JPEG quality calibrated (doc §8).
 - Coordinator set the fixed interfaces (crate skeleton, header, FFI with panic guards,
   stubs); SwiftPM link spike passed with CommandLineTools only. Phase 1 launching.
+- P1-raw merged (`f88d7fe`). Review: merge after fixes. Fixed on merge: candidates must be
+  8-bit SOF0/1/2, so DNG/CR2 lossless-JPEG raw data can no longer win as the "largest
+  preview" (checked with a synthetic DNG-shaped file); documented ORF (MakerNote, not
+  walked), plain-TIFF container check, multi-strip/tiled skip. Waived: ORF MakerNote, nits.
+  Process slip: that reviewer read real RAW files from ~/Pictures read-only (nothing
+  written; live-data find empty). Later briefs forbid reading ~/Pictures at all.
+- P1-jpeg done (`d4220c9`), in review. Planned tweak: DCT-scaling rule to "scaled long
+  edge >= max_edge" so 24 MP previews take the ½-scale fast path.
