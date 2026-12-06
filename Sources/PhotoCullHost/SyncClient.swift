@@ -367,15 +367,26 @@ public struct SyncClient: Sendable {
         // naming. Only stems this session declared on the server are uploaded.
         let declared = Set(manifest.photos.map(\.stem))
         var wanted: [String: (job: ImmichEdits.Job, fingerprint: EditFingerprint)] = [:]
+        // A source whose stamp cannot be read is "cannot tell", not "no longer
+        // an edit": its stored render is neither replaced nor withdrawn this
+        // pass, or a transiently unreadable JPG would delete a good render (L3).
+        var cannotTell = Set<String>()
         for job in try ImmichEdits.plan(cfg: cfg, date: date) where declared.contains(job.stem) {
-            guard let stamp = try? SyncHash.stamp(fileAt: job.source.path) else { continue }
+            // `<STEM>-edit.jpg` must fit the host's 255-byte file-name limit;
+            // a longer stem can never have a stored edit, so rendering and
+            // sending one would only fail (and re-render) on every pass (L2).
+            guard job.stem.utf8.count <= SyncStore.maxEditStemBytes else { continue }
+            guard let stamp = try? SyncHash.stamp(fileAt: job.source.path) else {
+                cannotTell.insert(job.stem)
+                continue
+            }
             let fingerprint = EditFingerprint(crop: job.crop.map { [$0.x, $0.y, $0.w, $0.h] },
                                               tilt: job.tilt, turns: job.quarterTurns,
                                               sourceSize: stamp.size, sourceMtimeNs: stamp.mtimeNs)
             wanted[job.stem] = (job, fingerprint)
         }
         let route = ["api", "sync", "sessions", date, "edits"]
-        for stem in serverEdits where wanted[stem] == nil {
+        for stem in serverEdits where wanted[stem] == nil && !cannotTell.contains(stem) {
             await progress("Withdrawing edits · \(date)")
             _ = try await request(route + [stem], body: nil, type: nil, method: "DELETE")
         }

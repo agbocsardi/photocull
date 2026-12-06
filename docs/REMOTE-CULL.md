@@ -277,13 +277,21 @@ settings. The server is designed for one source library per data root.
   `image/jpeg`, at most 64 MiB and structurally checked like a preview but with
   dimensions up to 65535 px (it is the full-resolution export, not a preview).
   The stem must be a photo the manifest declares a `jpg` for; anything else is a
-  404. Returns 204, is refused with 409 `"finalized": true` once the date was
-  finalized, and replaces this stem's previous render atomically. Stored at
-  `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, outside the inbox.
+  404. A stem longer than 246 UTF-8 bytes is a 400: `<STEM>-edit.jpg` would not
+  fit a 255-byte file-name component, so that photo can store only originals
+  (the Mac skips its edit; §7). Returns 204, is refused with 409
+  `"finalized": true` once the date was finalized, and replaces this stem's
+  previous render atomically. Stored at
+  `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, outside the inbox. The
+  write takes the session-folder lock like a manifest PUT (§7), so a render
+  cannot land after a server-side Finalize's in-lock check; another writer
+  holding that lock is the existing 409 `locked`.
 - **DELETE S/edits/{stem}** — withdraws that render: the photo's edit returned
   to the identity, or it was decided `reject`. Returns 204, also when nothing
-  was stored; 409 `"finalized": true` once the date was finalized like every
-  other write here.
+  was stored — including a stem longer than 246 bytes, whose render name could
+  never exist; 409 `"finalized": true` once the date was finalized like every
+  other write here, and 409 `locked` while another writer holds the session
+  folder lock, which it takes like the PUT.
 - **PUT S/files/{name}?offset=N** — raw `application/octet-stream` bytes from
   byte offset `N` (default 0); a request may send just a prefix of the remaining
   bytes. A file is limited to 1 GiB and cannot exceed its declared size. The
@@ -467,14 +475,18 @@ there to Immich after the server's Finalize (§9):
   renders `<parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg`
   through the Mac's own `ImmichEdits`/`ImagePipeline.export` path at
   `ImagePipeline.exportQuality` — the same render §10 uploads directly. A
-  RAW-only stem has no decodable source and is skipped, and a render for a
-  photo that is not a keeper is never made.
+  RAW-only stem has no decodable source and is skipped, a render for a photo
+  that is not a keeper is never made, and a stem longer than 246 UTF-8 bytes is
+  skipped because `<STEM>-edit.jpg` would exceed the host's 255-byte file-name
+  limit (§3) — that photo syncs only its originals.
 - **Re-render only on a change.** The pass keeps a cheap fingerprint per date in
   `<parent of inbox>/.photocull-sync/<digest>/<date>.edits.json`: the crop
   values, tilt and quarter turns plus the source JPG's size and modification
   time. A stem whose fingerprint is unchanged and that the host's `edits` list
-  still names is neither re-rendered nor re-sent, so an idle 30 s pass costs a
-  status read. Any other change (an edit, or a source file that changed) makes a
+  still names is neither re-rendered nor re-sent, so a pass with nothing new
+  only scans the folder and sidecar (`ImmichEdits.plan`), stats the planned
+  sources and sweeps leftover temporary files (`ImmichEdits.prepare`) — no
+  render and no upload. Any other change (an edit, or a source file that changed) makes a
   new render, which replaces the stored one atomically. A render whose stem is
   no longer wanted is never uploaded; the date's render folder goes once it has
   no edits left, and the next pass that needs one renders it again.
@@ -482,7 +494,10 @@ there to Immich after the server's Finalize (§9):
   — the edit returned to the identity, the photo was decided `reject` on either
   device, or the photo left the manifest — is `DELETE`d. Rejecting after an
   upload therefore always removes the render before the next Finalize, and a
-  `reject` can never reach Immich as an edited keeper.
+  `reject` can never reach Immich as an edited keeper. A source JPG the Mac
+  cannot stat this pass is “cannot tell”, not “no longer an edit”: its stem is
+  neither uploaded nor withdrawn, so a transiently unreadable original cannot
+  delete a good render.
 - **Derived data.** Edits are a render of the originals, exactly like previews:
   a failed render or upload is reported in the pass's progress text, retried by
   the next pass, and never fails the pass or withholds the safe-to-wipe badge.
@@ -696,9 +711,10 @@ send, completes at once and drops that date's edits.
 **Rendered-edit cleanup.** Edits are derived data (§7): a date's
 `.photocull-edits/<date>/` is removed once every asset of the session was
 confirmed (`created` or `duplicate`), and when a date is dropped as terminal —
-nothing will retry it. While a date is pending (a transport error, 5xx or a
-rejected key) its renders stay, because the retry uploads them. The archive copy
-is never touched.
+nothing will retry it. A render that cannot be read is skipped and logged (its
+folder is dropped with the date's renders), so the rest of the date still goes.
+While a date is pending (a transport error, 5xx or a rejected key) its renders
+stay, because the retry uploads them. The archive copy is never touched.
 
 **Durable queue.** Pending dates are records under
 `<data root>/.photocull-immich/pending/<date>` (a tiny JSON with the queue
@@ -732,11 +748,23 @@ re-sending a finished file a cheap `duplicate`, so a date is retried whole. The
 backoff is an in-process timer and lives only while the server runs; a restart
 retries at once.
 
+A render never makes a date terminal: an unreadable `.photocull-edits/<date>/`
+is logged and the date uploads its archive originals without edits; a render
+that cannot be read, or that fails in a way that can never succeed (a
+local-file failure or a permanent rejection), is logged and skipped while the
+rest of the date continues. A transient render failure (transport, 5xx, 401,
+403, 408, 429) keeps the date pending like an original's, so the render gets
+another pass; only a terminal *original* moves the date to `failed/`. Every log
+line and failed reason names its folder — `archive/<date>/…` for an original,
+`.photocull-edits/<date>/…` for a render — so one is never mistaken for the
+other.
+
 The client reports both an archive copy it cannot read and a spool it cannot
 write (a full disk, a missing `tmp/`) as one local-file failure, so the hand-off
 re-opens each source with `O_NOFOLLOW` before the upload: a local-file failure
-for a source that is still readable is a spool problem and keeps the date
-pending, and only an unreadable original is terminal.
+for an original that is still readable is a spool problem and keeps the date
+pending, and only an unreadable original is terminal. A render's local-file
+failure is skipped either way — it is derived data.
 
 Every occurrence of the API key is scrubbed from what is logged and from a
 record's reason (`••••`), so an Immich error body that echoes the rejected key

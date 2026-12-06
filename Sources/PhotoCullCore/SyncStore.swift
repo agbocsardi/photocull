@@ -159,6 +159,10 @@ public enum SyncStore {
     /// pixel limit is the JPEG format's own 16-bit SOF fields.
     public static let maxEditBytes = 64 << 20
     static let maxEditPixel = 65_535
+    /// Largest stem whose render name `<STEM>-edit.jpg` still fits one 255-byte
+    /// file-name component. A longer stem still syncs its originals; only its
+    /// derived edit cannot be stored (the Mac does not render it).
+    public static let maxEditStemBytes = 255 - "-edit.jpg".utf8.count
     /// Largest manifest body.
     public static let maxManifestBytes = 8 << 20
     public static let maxPhotos = 20_000
@@ -961,8 +965,8 @@ public enum SyncStore {
         }
         // Derived data, and only for the Mac's own bookkeeping: an unreadable
         // edits folder must not fail the status every other route needs.
-        let edits = ((try? edits(cfg: cfg, date: date)) ?? []).map(\.stem)
-        return SyncSessionState(date: date, previews: previews, edits: edits, files: files)
+        let stored = ((try? edits(cfg: cfg, date: date)) ?? []).map(\.stem)
+        return SyncSessionState(date: date, previews: previews, edits: stored, files: files)
     }
 
     // MARK: - Previews
@@ -1048,7 +1052,9 @@ public enum SyncStore {
         }
         let suffix = "-edit.jpg"
         var found: [SyncEdit] = []
-        for name in names where name.lowercased().hasSuffix(suffix) {
+        // Exact match, like the name `storeEdit` and `withdrawEdit` use: a
+        // hand-placed `-edit.JPG` is not this host's render and is not listed.
+        for name in names where name.hasSuffix(suffix) {
             let stem = String(name.dropLast(suffix.count))
             guard plainComponent(stem) else { continue }
             var st = stat()
@@ -1067,6 +1073,9 @@ public enum SyncStore {
     /// every other derived file here; a symlinked folder or file is refused.
     public static func storeEdit(_ jpeg: Data, cfg: PCConfig, date: String, stem: String) throws {
         try requireDate(date)
+        // Ahead of every other validation so a finalized date always answers
+        // 409 `finalized`, whatever the stem or body; re-checked under the
+        // session lock below.
         try refuseFinalized(cfg: cfg, date: date)
         let stem = try editStem(stem, cfg: cfg, date: date)
         guard jpeg.count <= maxEditBytes else {
@@ -1076,6 +1085,11 @@ public enum SyncStore {
             throw SyncError.badRequest("edit must be a valid JPEG with dimensions 1…\(maxEditPixel) px")
         }
         do {
+            // Serialized with a Finalize (and with `saveManifest`) like every
+            // other write: a render must not land after a Finalize's in-lock
+            // readiness check and then outlive it as an orphan folder (L1).
+            let session = try lockSessionForEdit(cfg: cfg, date: date)
+            defer { session?.releaseLock() }
             let folder = try ensureEditsDirectory(cfg: cfg, date: date)
             try writeAtomicFile(jpeg, name: editName(stem), in: folder)
             guard fsync(folder.fd) == 0 else {
@@ -1093,10 +1107,18 @@ public enum SyncStore {
     /// state, so a retry is free.
     public static func withdrawEdit(cfg: PCConfig, date: String, stem: String) throws {
         try requireDate(date)
+        // Ahead of the stem checks, so a finalized date always answers the
+        // documented 409 `finalized`.
         try refuseFinalized(cfg: cfg, date: date)
         guard plainComponent(stem) else {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
         }
+        // Serialized with a Finalize like `storeEdit` (L1).
+        let session = try lockSessionForEdit(cfg: cfg, date: date)
+        defer { session?.releaseLock() }
+        // No render can exist under a name that does not fit one component, so
+        // withdrawing it is already the desired state (L2).
+        guard editName(stem).utf8.count <= 255 else { return }
         let rootURL = try editsRoot(cfg: cfg)
         guard let root = try openExistingDirectory(rootURL) else { return }
         let folder: FinalizeDirectory?
@@ -1165,6 +1187,8 @@ public enum SyncStore {
 
     /// The uppercased stem of a manifest JPG, so an edit is only stored for a
     /// photo this session declares. Anything else is a 404, like previews.
+    /// A stem too long for `<STEM>-edit.jpg` is a 400: the render name would not
+    /// fit a file-name component, so only the originals can be stored (L2).
     private static func editStem(_ stem: String, cfg: PCConfig, date: String) throws -> String {
         guard plainComponent(stem) else {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
@@ -1175,7 +1199,38 @@ public enum SyncStore {
               manifest.photos.contains(where: { $0.stem == wanted && $0.jpg != nil }) else {
             throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
         }
+        guard wanted.utf8.count <= maxEditStemBytes else {
+            throw SyncError.badRequest("the stem is too long for an edit: <STEM>-edit.jpg "
+                + "may be at most 255 UTF-8 bytes, so stems may be at most \(maxEditStemBytes) bytes")
+        }
         return wanted
+    }
+
+    /// Takes the session folder lock for an edit write or withdrawal and
+    /// re-checks the finalized marker under it, like `saveManifest`: the edits
+    /// folder lives outside the session folder, so without the lock a render
+    /// could land after a Finalize's in-lock readiness check and leave an
+    /// orphan folder (L1). Only the session folder is taken here, so the
+    /// global staging → session order holds by construction. Returns nil when
+    /// this host holds no session folder for `date` (a Finalize cannot be in
+    /// flight without one); the marker check is then all a write needs. The
+    /// caller releases the lock.
+    private static func lockSessionForEdit(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
+        guard let session = try existingSessionDirectory(cfg: cfg, date: date) else {
+            try refuseFinalized(cfg: cfg, date: date)
+            return nil
+        }
+        let locked = try lockSession(session, date: date)
+        do {
+            guard locked.identity.sameObject(session.identity) else {
+                throw SyncError.conflict("session \(date) changed; retry")
+            }
+            try refuseFinalized(cfg: cfg, date: date)
+        } catch {
+            locked.releaseLock()
+            throw error
+        }
+        return locked
     }
 
     private static func ensureEditsDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {

@@ -167,12 +167,16 @@ final class ImmichHandoff: @unchecked Sendable {
     /// files, that keeper's rendered edit (§7/§9). Stops at the first retryable
     /// failure and leaves the record pending; Immich's checksum dedupe makes
     /// re-sending the files that already arrived a cheap `duplicate`.
+    ///
+    /// A render is derived data: when it cannot be read or its upload fails on
+    /// the local side, it is logged and skipped and the date's originals still
+    /// go. Only an archive original can make a date terminal.
     private func upload(_ date: String) async -> UploadOutcome {
         let items: [ImmichQueue.UploadItem]
         do {
             items = try ImmichQueue.uploads(cfg: cfg, date: date, log: log)
         } catch {
-            return drop(date, reason: "cannot read archive/\(date): \(describe(error))",
+            return drop(date, reason: "cannot read \(Self.archiveFolder(date))/: \(describe(error))",
                         sent: 0)
         }
         guard !items.isEmpty else {
@@ -193,10 +197,14 @@ final class ImmichHandoff: @unchecked Sendable {
             // and the same open proves the source itself is readable — the one
             // local failure that can never succeed, as opposed to a spool that
             // cannot be written (M2).
+            let path = Self.folder(of: item, date: date) + "/" + item.file.lastPathComponent
             guard let modified = Self.sourceModified(item.file) else {
-                let folder = item.file.deletingLastPathComponent().lastPathComponent
-                return drop(date, reason: "cannot read \(folder)/\(item.file.lastPathComponent) "
-                    + "(not a readable regular file)", sent: sent)
+                if item.kind == .edit {
+                    log("immich: \(date): skipped the edit \(path): not a readable regular file")
+                    continue
+                }
+                return drop(date, reason: "cannot read \(path) (not a readable regular file)",
+                            sent: sent)
             }
             do {
                 // No EXIF reader on this host: the modification time is both
@@ -208,8 +216,21 @@ final class ImmichHandoff: @unchecked Sendable {
                 return .cancelled
             } catch {
                 let reason = describe(error)
+                if item.kind == .edit {
+                    // Never a terminal date: a render that can never upload (a
+                    // local-file failure, or a permanent rejection) is logged
+                    // and skipped, and a transient one keeps the date pending
+                    // so the render gets another pass.
+                    guard Self.isLocalFileFailure(error)
+                        || Self.isTerminal(error, source: item.file) else {
+                        log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
+                        return .retry
+                    }
+                    log("immich: \(date): skipped the edit \(path): \(reason)")
+                    continue
+                }
                 if Self.isTerminal(error, source: item.file) {
-                    return drop(date, reason: reason, sent: sent)
+                    return drop(date, reason: "\(path): \(reason)", sent: sent)
                 }
                 log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
                 return .retry
@@ -247,6 +268,24 @@ final class ImmichHandoff: @unchecked Sendable {
     }
 
     // MARK: - Failures
+
+    /// The docs' path for one item, so a log line or a failed record never
+    /// leaves it ambiguous whether a name is an archived original or a render.
+    private static func folder(of item: ImmichQueue.UploadItem, date: String) -> String {
+        switch item.kind {
+        case .original: return archiveFolder(date)
+        case .edit: return "\(SyncStore.editsFolderName)/\(date)"
+        }
+    }
+
+    private static func archiveFolder(_ date: String) -> String { "archive/\(date)" }
+
+    /// The upload client's local-file failure: the multipart body could not be
+    /// written (a full disk, a vanished spool) or the source could not be read.
+    private static func isLocalFileFailure(_ error: Error) -> Bool {
+        guard let immich = error as? ImmichError, case .file = immich else { return false }
+        return true
+    }
 
     /// Whether a failure can never succeed by retrying (§10's rule): a missing
     /// or unreadable local file, or a 4xx that is not 401, 403, 408 or 429.

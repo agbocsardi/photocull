@@ -215,7 +215,17 @@ public enum ImmichQueue {
     public static func uploads(cfg: PCConfig, date: String,
                                log: (String) -> Void) throws -> [UploadItem] {
         let originals = try originals(cfg: cfg, date: date)
-        let edits = Dictionary(((try? SyncStore.edits(cfg: cfg, date: date)) ?? []).map { ($0.stem, $0.url) },
+        // Derived data: an unreadable edits folder must never cost the date its
+        // originals. The reason names that folder, never the archive.
+        let stored: [SyncStore.SyncEdit]
+        do {
+            stored = try SyncStore.edits(cfg: cfg, date: date)
+        } catch {
+            log("immich: \(date): cannot read \(SyncStore.editsFolderName)/\(date)/: \(error); "
+                + "uploading the archive originals without edits")
+            stored = []
+        }
+        let edits = Dictionary(stored.map { ($0.stem, $0.url) },
                                uniquingKeysWith: { first, _ in first })
         guard !edits.isEmpty else {
             return originals.map { UploadItem(file: $0, kind: .original, deviceAssetId: stem(of: $0)) }
