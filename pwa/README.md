@@ -10,8 +10,9 @@ contract and never finalizes, deletes or moves a file.
 
 | file | role |
 | --- | --- |
-| `index.html` | app shell: pairing, session list, culling views |
-| `app.js` | router, local session state, gestures, keyboard, polling |
+| `index.html` | app shell: pairing, session list, culling views, crop/tilt editor |
+| `app.js` | router, local session state, gestures, keyboard, polling, crop/tilt editor |
+| `crop.js` | pure crop/tilt geometry: cover scale, normalization, crop handles, frame layout |
 | `api.js` | `/api` client (Bearer token, `ApiError` with the HTTP status) |
 | `store.js` | IndexedDB: the token (`meta`) and the change outbox (`outbox`) |
 | `sync.js` | outbox flusher: batches, 409/network backoff, returned body |
@@ -38,14 +39,47 @@ shows them from an object URL, retrying once on error.
 - `z` / Keep button = keep, `x` / Reject button = reject, the same action again
   = back to undecided (as on the Mac).
 - Swipe right = keep, swipe left = reject, swipe up/down = browse. Arrow keys
-  (and `j`/`k`) browse, `r` rotates a quarter turn clockwise, `f` toggles the
-  all/undecided filter, `Esc` leaves the session.
+  (and `j`/`k`) browse, `r` rotates a quarter turn clockwise, `c` opens the crop
+  and tilt editor, `f` toggles the all/undecided filter, `Esc` leaves the session.
 - After keep/reject the next photo opens automatically. Undecided counts as a
   keeper, so the only "safe" default is to leave photos alone.
 - All / Undecided filter; the filtered list keeps its own `n/total`. If the
   photo on screen is decided on the Mac while the undecided filter is on, the
   cursor moves to the next undecided photo at the same position.
 - Next 3 and previous 1 previews are preloaded via `Image`/`decode()`.
+
+## Crop and tilt
+
+The phone edits the same `crop`/`tilt` fields the Mac does (REMOTE-CULL §2/§3),
+with the same rules: tilt lands on the Mac's 0.25° grid clamped to ±45° and
+clears below 0.05°, a crop is clamped into the frame with a 0.02 minimum side
+and clears when it is full-frame within 0.5%.
+
+- **Crop button** (in the navigation row, `c`): opens the editor on a photo whose
+  preview has loaded. The button carries an amber accent when the photo already
+  has a crop or a tilt, and the editor shows the full turned-and-tilted frame.
+- **Gestures are off while cropping**: swipes never keep, reject or browse, so a
+  drag always means "move the crop". The eight handles (four corners, four
+  edges) have a ≥ 24 px touch radius; dragging inside the region moves it.
+- **Aspect ratio**: Free, Orig, 1:1, 4:3, 3:2, 16:9. Presets are geometric (as
+  seen on screen) and are applied around the crop's centre; a handle drag keeps
+  the preset locked.
+- **Tilt slider**: −45…+45 in 0.25° steps with a live `+0.00°` readout and a `0°`
+  reset. The preview uses the same cover scale as the Mac's live tilt
+  (`ImageCore.coverScale`), so the framed area never shows an empty corner.
+- **Reset** (full frame, 0°), **Cancel** (`Esc`, throws the draft away) and
+  **Apply** (`Enter`) . Apply normalizes first and commits *only the fields that
+  changed*, each through the outbox with its own stamp: straightening a photo
+  does not stamp its crop, and cropping does not stamp its tilt.
+- Browsing shows what Finalize will render: quarter turns, then tilt
+  (rotate-to-fill), then the crop, clipped to the saved region.
+- Keyboard while cropping: `Esc` cancel, `Enter` apply, `c` toggle, `r` reset,
+  `t`/`0` zero the tilt.
+
+`crop.js` holds the geometry in one place so the editor overlay, the display
+transform and the outbox comparisons can never drift apart; it matches
+`image-core`'s `cover_scale`/`crop_rect` and the Mac's `CropOverlay`/
+`AppState.commitCrop` rules.
 
 ## Offline-first
 
@@ -59,7 +93,10 @@ queue survives a reload. The pill reads `synced`, `N pending`, `locked`,
 
 `GET /api/sessions/{date}` is polled every 5 s while the tab is visible; a new
 `rev` merges the server state, except for any stem+field that still has a
-pending outbox entry.
+pending outbox entry. A poll never closes or overwrites an open crop draft: the
+draft lives beside the stored values until Apply or Cancel. Outbox values are
+compared structurally (`crop` is an object), so a sent crop really leaves the
+queue.
 
 ## Dev
 
@@ -73,6 +110,7 @@ real library.
 
 - No offline session list or offline photo browsing: the app shell and previews
   are cached, session JSON is not (it must stay live).
-- `crop` and `tilt` are Mac-only in v1 and are not editable here.
+- Display of a saved crop/tilt is a CSS approximation of the render (same
+  geometry, browser resampling), not the exported pixels.
 - Icons are `purpose: any`; there is no separate maskable icon.
 - Pinch-zoom on the photo is not implemented.

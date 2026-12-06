@@ -1,6 +1,8 @@
 // IndexedDB persistence: the API token (shared with the service worker, which
 // needs it to fetch previews on behalf of <img>) and the change outbox.
 
+import { sameValue } from './crop.js';
+
 const DB_NAME = 'photocull';
 const DB_VERSION = 1;
 const OUTBOX = 'outbox';
@@ -107,11 +109,13 @@ export async function pendingCount() {
 export async function resolveSent(sent) {
   const current = new Map((await allPending()).map((rec) => [rec.key, rec]));
   // Only drop an entry that is still exactly what was sent: a newer local edit
-  // may share the key (same `at`) but carry a different value.
+  // may share the key (same `at`) but carry a different value. Values are
+  // compared structurally — a crop comes back from IndexedDB as a fresh
+  // object, so `===` would never match one and the entry would never leave.
   const keys = sent
     .filter((rec) => {
       const now = current.get(rec.key);
-      return now && now.at === rec.at && now.value === rec.value;
+      return now && now.at === rec.at && sameValue(now.value, rec.value);
     })
     .map((rec) => rec.key);
   if (!keys.length) return [];

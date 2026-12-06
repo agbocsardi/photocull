@@ -5,6 +5,15 @@
 // session body. The PWA never finalizes, deletes or moves anything.
 
 import { Api, ApiError } from './api.js';
+import {
+  constrainCrop,
+  hitHandle,
+  layoutFrame,
+  normalizeCrop,
+  normalizeTilt,
+  resizedCrop,
+  sameCrop,
+} from './crop.js';
 import * as store from './store.js';
 import { Sync } from './sync.js';
 
@@ -30,6 +39,10 @@ const state = {
   pending: new Map(), // "STEM|field" -> value, for the open session
   lastAt: new Map(), // store key -> highest `at` used (keeps stamps monotonic)
   syncStatus: { pending: 0, offline: false, limited: false },
+
+  cropMode: false,
+  draft: null, // { stem, crop, tilt, aspect } while crop mode is open
+  layout: null, // crop.js layoutFrame of the photo on screen, in CSS px
 
   pollTimer: 0,
   polling: false,
@@ -74,8 +87,11 @@ function cacheElements() {
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
-    'stage', 'frame', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
-    'btn-keep', 'btn-reject', 'btn-prev', 'btn-next', 'btn-rotate', 'toast',
+    'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
+    'crop-layer', 'crop-svg', 'crop-mask', 'crop-thirds', 'crop-border', 'crop-handles',
+    'cull-controls', 'crop-controls', 'crop-reset', 'crop-cancel', 'crop-apply',
+    'tilt-range', 'tilt-readout', 'tilt-zero',
+    'btn-keep', 'btn-reject', 'btn-prev', 'btn-next', 'btn-rotate', 'btn-crop', 'toast',
   ];
   for (const id of ids) el[toCamel(id)] = document.getElementById(id);
   views.pair = el.viewPair;
@@ -99,6 +115,17 @@ function wireEvents() {
   el.btnPrev.addEventListener('click', () => step(-1));
   el.btnNext.addEventListener('click', () => step(1));
   el.btnRotate.addEventListener('click', () => rotate());
+  el.btnCrop.addEventListener('click', () => toggleCropMode());
+
+  el.cropReset.addEventListener('click', resetDraft);
+  el.cropCancel.addEventListener('click', () => exitCropMode({ apply: false }));
+  el.cropApply.addEventListener('click', () => exitCropMode({ apply: true }));
+  el.tiltZero.addEventListener('click', () => setDraftTilt(0));
+  el.tiltRange.addEventListener('input', () => setDraftTilt(Number(el.tiltRange.value)));
+
+  for (const btn of document.querySelectorAll('.ratio-btn')) {
+    btn.addEventListener('click', () => setDraftAspect(btn.dataset.ratio));
+  }
 
   for (const btn of document.querySelectorAll('.filter-btn')) {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
@@ -109,6 +136,7 @@ function wireEvents() {
   el.unpair.addEventListener('click', unpair);
 
   wireStageGestures();
+  wireCropGestures();
   addEventListener('keydown', onKeyDown);
   addEventListener('resize', fitStage);
   addEventListener('orientationchange', () => setTimeout(fitStage, 120));
@@ -172,6 +200,7 @@ async function startWithToken(token) {
 
 async function unpair({ revoked = false } = {}) {
   stopPoll();
+  closeCropEditor();
   state.token = null;
   state.api = null;
   state.session = null;
@@ -364,6 +393,7 @@ async function openSession(date) {
   state.session = null;
   state.stem = null;
   state.filter = 'all';
+  closeCropEditor();
   setView('cull');
   renderFilters();
   updateTopbar();
@@ -371,6 +401,8 @@ async function openSession(date) {
   el.stageImg.hidden = true;
   el.stageImg.removeAttribute('src');
   el.stageImg.dataset.src = '';
+  el.viewport.hidden = true;
+  state.layout = null;
   resetFrame();
 
   await loadPending(date);
@@ -415,10 +447,15 @@ function applySession(body, { initial = false, seq = 0 } = {}) {
     ? state.session.photos.findIndex((photo) => photo.stem === previousStem)
     : -1;
   const photos = (Array.isArray(body.photos) ? body.photos : []).map((photo) => {
-    const pendingDecision = state.pending.get(`${photo.stem}|decision`);
-    const pendingRotation = state.pending.get(`${photo.stem}|rotation`);
+    const stem = photo.stem;
+    const pendingDecision = state.pending.get(`${stem}|decision`);
+    const pendingRotation = state.pending.get(`${stem}|rotation`);
+    // `.has`, not `!== undefined`: a pending clear (crop `null`, tilt `0`) must
+    // survive the next poll just like a pending set does.
+    const crop = state.pending.has(`${stem}|crop`) ? state.pending.get(`${stem}|crop`) : photo.crop;
+    const tilt = state.pending.has(`${stem}|tilt`) ? state.pending.get(`${stem}|tilt`) : photo.tilt;
     return {
-      stem: photo.stem,
+      stem,
       hasRaw: !!photo.hasRaw,
       preview: photo.preview,
       decision: pendingDecision !== undefined ? pendingDecision : photo.decision || 'undecided',
@@ -426,6 +463,8 @@ function applySession(body, { initial = false, seq = 0 } = {}) {
         pendingRotation !== undefined
           ? pendingRotation
           : ((Number(photo.rotation) % 4) + 4) % 4 || 0,
+      crop: normalizeCrop(crop),
+      tilt: normalizeTilt(tilt),
     };
   });
 
@@ -475,6 +514,11 @@ function currentPhoto() {
 
 function renderCull() {
   retargetStem();
+  // A poll may have replaced the session under an open draft (a stem gone, a
+  // date swapped): the draft only lives for the photo it was opened on.
+  if (state.cropMode && (!state.draft || state.draft.stem !== state.stem)) {
+    exitCropMode({ apply: false });
+  }
   updateTopbar();
   renderPhoto();
 }
@@ -495,11 +539,17 @@ function updateTopbar() {
 
   el.btnKeep.classList.toggle('active', decision === 'keep');
   el.btnReject.classList.toggle('active', decision === 'reject');
-  el.btnPrev.disabled = !photo || index <= 0;
-  el.btnNext.disabled = !photo || index >= list.length - 1;
-  el.btnRotate.disabled = !photo;
-  el.btnKeep.disabled = !photo;
-  el.btnReject.disabled = !photo;
+  const locked = state.cropMode; // the crop editor owns the photo until Apply/Cancel
+  el.btnPrev.disabled = !photo || index <= 0 || locked;
+  el.btnNext.disabled = !photo || index >= list.length - 1 || locked;
+  el.btnRotate.disabled = !photo || locked;
+  el.btnKeep.disabled = !photo || locked;
+  el.btnReject.disabled = !photo || locked;
+  el.btnCrop.disabled = !photo || !previewReady();
+  el.btnCrop.classList.toggle('edited', Boolean(photo && (photo.crop || Math.abs(photo.tilt) > 0)));
+  el.btnCrop.title = photo && (photo.crop || Math.abs(photo.tilt) > 0)
+    ? 'Crop and tilt (edited)'
+    : 'Crop and tilt';
 }
 
 function renderFilters() {
@@ -509,7 +559,7 @@ function renderFilters() {
 }
 
 function setFilter(filter) {
-  if (filter === state.filter) return;
+  if (filter === state.filter || state.cropMode) return;
   state.filter = filter === 'undecided' ? 'undecided' : 'all';
   renderFilters();
   const list = visiblePhotos();
@@ -532,6 +582,8 @@ function renderPhoto() {
     el.stageImg.hidden = true;
     el.stageImg.removeAttribute('src');
     el.stageImg.dataset.src = '';
+    el.viewport.hidden = true;
+    state.layout = null;
     if (!state.session) setStageMessage('Loading…');
     else if (!state.session.photos.length) setStageMessage('No photos in this session.');
     else setStageMessage('All decided — switch to “All” to review them.');
@@ -542,6 +594,9 @@ function renderPhoto() {
   const url = photo.preview || '';
   el.stageImg.hidden = false;
   if (el.stageImg.dataset.src !== url) {
+    el.viewport.hidden = true;
+    state.layout = null;
+    el.stageImg.removeAttribute('src');
     el.stageImg.dataset.src = url;
     showPreview(url);
   }
@@ -620,27 +675,327 @@ function trimPreloads() {
   }
 }
 
-/** Fit the photo into the stage, accounting for the rotation quarter turns. */
+/**
+ * Fit the photo into the stage: quarter turns, then tilt (rotate-to-fill), then
+ * the saved crop — the same order image-core renders (docs/IMAGE-PIPELINE §4).
+ * In crop mode the whole frame is fitted with padding so the handles are
+ * reachable, and the draft is what gets drawn.
+ */
 function fitStage() {
   const img = el.stageImg;
-  if (!img || img.hidden || !img.naturalWidth || !img.naturalHeight) return;
+  const photo = currentPhoto();
+  if (!img || !photo || img.hidden || !img.naturalWidth || !img.naturalHeight) {
+    state.layout = null;
+    return;
+  }
   const W = el.stage.clientWidth;
   const H = el.stage.clientHeight;
-  if (!W || !H) return;
+  if (!W || !H) {
+    state.layout = null;
+    return;
+  }
 
+  const draft = state.cropMode ? state.draft : null;
+  const pad = draft ? cropPadding(W, H) : 0;
+  const layout = layoutFrame({
+    naturalWidth: img.naturalWidth,
+    naturalHeight: img.naturalHeight,
+    rotation: Number(photo.rotation) || 0,
+    tilt: draft ? draft.tilt : photo.tilt || 0,
+    crop: draft ? null : photo.crop || null,
+    availWidth: Math.max(1, W - pad * 2),
+    availHeight: Math.max(1, H - pad * 2),
+  });
+  state.layout = layout;
+
+  el.viewport.hidden = false;
+  el.viewport.style.width = `${layout.viewWidth}px`;
+  el.viewport.style.height = `${layout.viewHeight}px`;
+  el.canvas.style.width = `${layout.canvasWidth}px`;
+  el.canvas.style.height = `${layout.canvasHeight}px`;
+  el.canvas.style.left = `${layout.offsetX}px`;
+  el.canvas.style.top = `${layout.offsetY}px`;
+  img.style.width = `${layout.imageWidth}px`;
+  img.style.height = `${layout.imageHeight}px`;
+  // Position explicitly instead of `inset:0; margin:auto`: for odd quarter turns
+  // of landscape sources the unturned box is wider than the turned canvas, and
+  // CSS over-constrained auto margins pin the left edge instead of centring.
+  img.style.left = `${(layout.canvasWidth - layout.imageWidth) / 2}px`;
+  img.style.top = `${(layout.canvasHeight - layout.imageHeight) / 2}px`;
+  // Quarter turn and tilt add up, and the uniform cover scale commutes with
+  // both, so one rotate() around the frame centre is the whole transform.
+  img.style.transform = `rotate(${layout.angle}deg) scale(${layout.cover})`;
+
+  renderCropLayer();
+}
+
+/** Breathing room around the frame in crop mode, so edge handles are grabbable. */
+function cropPadding(width, height) {
+  return Math.max(16, Math.min(36, Math.round(Math.min(width, height) * 0.06)));
+}
+
+// -------------------------------------------------------------- crop mode
+
+function previewReady() {
+  const img = el.stageImg;
   const photo = currentPhoto();
-  const rotation = photo ? photo.rotation % 4 : 0;
-  const odd = rotation % 2 === 1;
-  const naturalWidth = img.naturalWidth;
-  const naturalHeight = img.naturalHeight;
+  if (!img || !photo || img.hidden || !img.naturalWidth || !img.naturalHeight) return false;
+  // The bytes on screen must be this photo's, not the previous one's.
+  return img.dataset.src === (photo.preview || '');
+}
 
-  const boxWidth = odd ? naturalHeight : naturalWidth;
-  const boxHeight = odd ? naturalWidth : naturalHeight;
-  const scale = Math.min(W / boxWidth, H / boxHeight);
+function toggleCropMode() {
+  if (state.cropMode) exitCropMode({ apply: false });
+  else enterCropMode();
+}
 
-  img.style.width = `${Math.max(1, Math.round(naturalWidth * scale))}px`;
-  img.style.height = `${Math.max(1, Math.round(naturalHeight * scale))}px`;
-  img.style.transform = `rotate(${rotation * 90}deg)`;
+function enterCropMode() {
+  const photo = currentPhoto();
+  if (!photo || state.cropMode || !previewReady()) return;
+  state.cropMode = true;
+  state.draft = {
+    stem: photo.stem,
+    crop: photo.crop ? { ...photo.crop } : { x: 0, y: 0, w: 1, h: 1 },
+    tilt: photo.tilt || 0,
+    aspect: 'free',
+  };
+  el.cullControls.hidden = true;
+  el.cropControls.hidden = false;
+  el.cropLayer.hidden = false;
+  el.tiltRange.value = String(state.draft.tilt);
+  renderTiltReadout();
+  renderRatios();
+  updateTopbar();
+  // The toolbar swap changes the stage's height; refit once it has laid out.
+  fitStage();
+  requestAnimationFrame(() => fitStage());
+}
+
+/**
+ * Leave crop mode. `apply` commits only the fields that really changed, each
+ * with its own stamp, so straightening a photo never stamps its crop (or the
+ * other way round).
+ */
+function exitCropMode({ apply = false } = {}) {
+  if (!state.cropMode) return;
+  const draft = state.draft;
+  const photo = currentPhoto();
+  closeCropEditor();
+
+  if (apply && draft && photo && draft.stem === photo.stem) {
+    const crop = normalizeCrop(draft.crop);
+    const tilt = normalizeTilt(draft.tilt);
+    const cropChanged = !sameCrop(crop, photo.crop);
+    const tiltChanged = Math.abs(tilt - (photo.tilt || 0)) > 1e-9;
+    photo.crop = crop;
+    photo.tilt = tilt;
+    if (cropChanged) commit(photo.stem, 'crop', crop);
+    if (tiltChanged) commit(photo.stem, 'tilt', tilt);
+  }
+
+  renderCull();
+}
+
+/** Close the editor and drop the draft: session change, unpair, navigation. */
+function closeCropEditor() {
+  state.cropMode = false;
+  state.draft = null;
+  if (el.cullControls) el.cullControls.hidden = false;
+  if (el.cropControls) el.cropControls.hidden = true;
+  if (el.cropLayer) el.cropLayer.hidden = true;
+}
+
+/** Reset the draft to the full frame at 0° (Cancel throws the draft away). */
+function resetDraft() {
+  if (!state.draft) return;
+  state.draft.crop = { x: 0, y: 0, w: 1, h: 1 };
+  state.draft.tilt = 0;
+  state.draft.aspect = 'free';
+  el.tiltRange.value = '0';
+  renderTiltReadout();
+  renderRatios();
+  fitStage();
+}
+
+function setDraftTilt(value) {
+  if (!state.draft) return;
+  const tilt = Math.round(Math.min(45, Math.max(-45, Number.isFinite(value) ? value : 0)) * 4) / 4;
+  state.draft.tilt = tilt === 0 ? 0 : tilt;
+  renderTiltReadout();
+  // Only the cover scale and the angle change: the frame's fitted size does not.
+  fitStage();
+}
+
+function renderTiltReadout() {
+  const tilt = state.draft ? state.draft.tilt : 0;
+  el.tiltReadout.textContent = `${tilt < 0 ? '-' : '+'}${Math.abs(tilt).toFixed(2)}°`;
+}
+
+function setDraftAspect(value) {
+  if (!state.draft) return;
+  state.draft.aspect = value;
+  const ratio = draftAspectRatio();
+  const layout = state.layout;
+  if (ratio && layout) {
+    state.draft.crop = constrainCrop(state.draft.crop, ratio, layout.canvasWidth / layout.canvasHeight);
+  }
+  renderRatios();
+  renderCropLayer();
+}
+
+/** The draft's geometric aspect ratio (w/h on screen), or null for free. */
+function draftAspectRatio() {
+  const aspect = state.draft ? state.draft.aspect : 'free';
+  if (aspect === 'free') return null;
+  if (aspect === 'original') {
+    const img = el.stageImg;
+    return img && img.naturalHeight ? img.naturalWidth / img.naturalHeight : null;
+  }
+  const ratio = Number(aspect);
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+}
+
+function renderRatios() {
+  for (const btn of document.querySelectorAll('.ratio-btn')) {
+    const aspect = state.draft ? state.draft.aspect : 'free';
+    btn.setAttribute('aria-pressed', String(btn.dataset.ratio === aspect));
+  }
+}
+
+/** The draft crop as a box in canvas px, which is what the overlay draws. */
+function draftScreenRect() {
+  const layout = state.layout;
+  const crop = state.draft ? state.draft.crop : null;
+  if (!layout || !crop) return null;
+  return {
+    x: crop.x * layout.canvasWidth,
+    y: crop.y * layout.canvasHeight,
+    w: crop.w * layout.canvasWidth,
+    h: crop.h * layout.canvasHeight,
+  };
+}
+
+/** Scrim, border, thirds and handles, in the canvas's own pixel space. */
+function renderCropLayer() {
+  const layout = state.layout;
+  const rect = state.cropMode ? draftScreenRect() : null;
+  if (!layout || !rect) {
+    el.cropLayer.hidden = true;
+    return;
+  }
+
+  const cw = layout.canvasWidth;
+  const ch = layout.canvasHeight;
+  const x = rect.x;
+  const y = rect.y;
+  const w = rect.w;
+  const h = rect.h;
+
+  el.cropSvg.setAttribute('width', String(Math.round(cw)));
+  el.cropSvg.setAttribute('height', String(Math.round(ch)));
+  // Even-odd: the canvas minus the crop keeps the mask outside the crop only.
+  el.cropMask.setAttribute('d', `M0 0H${cw}V${ch}H0Z M${x} ${y}H${x + w}V${y + h}H${x}Z`);
+
+  el.cropBorder.setAttribute('x', String(x));
+  el.cropBorder.setAttribute('y', String(y));
+  el.cropBorder.setAttribute('width', String(w));
+  el.cropBorder.setAttribute('height', String(h));
+
+  let thirds = '';
+  for (const f of [1 / 3, 2 / 3]) {
+    thirds += `M${x + w * f} ${y}V${y + h}M${x} ${y + h * f}H${x + w}`;
+  }
+  el.cropThirds.setAttribute('d', thirds);
+
+  const size = Math.max(9, Math.round(Math.min(w, h) * 0.09));
+  let handles = '';
+  for (const point of handlePoints(x, y, w, h)) {
+    // Keep handle squares inside the canvas so full-frame handles are not half-clipped.
+    const hx = Math.min(Math.max(point[0] - size / 2, 0.5), Math.max(0.5, cw - size - 0.5));
+    const hy = Math.min(Math.max(point[1] - size / 2, 0.5), Math.max(0.5, ch - size - 0.5));
+    handles += `M${hx} ${hy}h${size}v${size}h${-size}Z`;
+  }
+  el.cropHandles.setAttribute('d', handles);
+  el.cropLayer.hidden = false;
+}
+
+function handlePoints(x, y, w, h) {
+  return [
+    [x, y],
+    [x + w / 2, y],
+    [x + w, y],
+    [x, y + h / 2],
+    [x + w, y + h / 2],
+    [x, y + h],
+    [x + w / 2, y + h],
+    [x + w, y + h],
+  ];
+}
+
+// ------------------------------------------------------ crop gesture wiring
+
+const cropDrag = { active: false, id: 0, handle: 'none', x0: 0, y0: 0, start: null };
+
+function wireCropGestures() {
+  el.cropLayer.addEventListener('pointerdown', (event) => {
+    if (cropDrag.active) return;
+    if (!state.cropMode || !state.draft || !state.layout) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const local = cropLocal(event);
+    const rect = draftScreenRect();
+    if (!local || !rect) return;
+    const hit = event.pointerType === 'mouse' ? 16 : 26;
+    const handle = hitHandle(local.x, local.y, rect, hit);
+    if (handle === 'none') return;
+    // Handles own the pointer: never a keep/reject swipe underneath.
+    event.preventDefault();
+    event.stopPropagation();
+    cropDrag.active = true;
+    cropDrag.id = event.pointerId;
+    cropDrag.handle = handle;
+    cropDrag.x0 = local.x;
+    cropDrag.y0 = local.y;
+    cropDrag.start = { ...state.draft.crop };
+    try {
+      el.cropLayer.setPointerCapture(event.pointerId);
+    } catch {
+      /* not fatal */
+    }
+  });
+
+  el.cropLayer.addEventListener('pointermove', (event) => {
+    if (!cropDrag.active || event.pointerId !== cropDrag.id || !state.draft || !state.layout) return;
+    const local = cropLocal(event);
+    if (!local) return;
+    event.preventDefault();
+    const layout = state.layout;
+    const dx = (local.x - cropDrag.x0) / layout.canvasWidth;
+    const dy = (local.y - cropDrag.y0) / layout.canvasHeight;
+    state.draft.crop = resizedCrop(
+      cropDrag.start,
+      cropDrag.handle,
+      dx,
+      dy,
+      draftAspectRatio(),
+      layout.canvasWidth / layout.canvasHeight,
+    );
+    renderCropLayer();
+  });
+
+  const end = (event) => {
+    if (!cropDrag.active || event.pointerId !== cropDrag.id) return;
+    cropDrag.active = false;
+    cropDrag.start = null;
+  };
+  el.cropLayer.addEventListener('pointerup', end);
+  el.cropLayer.addEventListener('pointercancel', end);
+}
+
+/** Pointer position inside the turned frame, in its own (unscaled) CSS px. */
+function cropLocal(event) {
+  const box = el.canvas.getBoundingClientRect();
+  if (!box.width || !box.height) return null;
+  return { x: event.clientX - box.left, y: event.clientY - box.top };
 }
 
 function preloadAround(list) {
@@ -671,7 +1026,7 @@ function preloadAround(list) {
 
 function decide(value) {
   const photo = currentPhoto();
-  if (!photo) return;
+  if (!photo || state.cropMode) return;
 
   const listBefore = visiblePhotos();
   const indexBefore = listBefore.findIndex((entry) => entry.stem === photo.stem);
@@ -694,6 +1049,7 @@ function decide(value) {
 }
 
 function step(delta) {
+  if (state.cropMode) return;
   const list = visiblePhotos();
   const index = list.findIndex((photo) => photo.stem === state.stem);
   if (index < 0) return;
@@ -705,7 +1061,7 @@ function step(delta) {
 
 function rotate() {
   const photo = currentPhoto();
-  if (!photo) return;
+  if (!photo || state.cropMode) return;
   const rotation = ((Number(photo.rotation) || 0) + 1) % 4;
   photo.rotation = rotation;
   fitStage();
@@ -823,6 +1179,7 @@ const drag = { active: false, id: 0, x0: 0, y0: 0, dx: 0, dy: 0, axis: null, t0:
 
 function wireStageGestures() {
   el.stage.addEventListener('pointerdown', (event) => {
+    if (state.cropMode) return; // the crop handles own the stage
     if (!currentPhoto()) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     drag.active = true;
@@ -878,7 +1235,10 @@ function wireStageGestures() {
     endDrag();
   });
 
-  el.stageImg.addEventListener('load', () => fitStage());
+  el.stageImg.addEventListener('load', () => {
+    fitStage();
+    updateTopbar(); // the crop button needs the preview's pixel size
+  });
   el.stageImg.addEventListener('error', () => {
     const url = el.stageImg.dataset.src;
     if (!url) return;
@@ -909,6 +1269,39 @@ function resetFrame() {
 function onKeyDown(event) {
   if (state.view !== 'cull') return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+  if (state.cropMode) {
+    switch (event.key) {
+      case 'Escape':
+        event.preventDefault();
+        exitCropMode({ apply: false });
+        break;
+      case 'Enter':
+        event.preventDefault();
+        exitCropMode({ apply: true });
+        break;
+      case 'c':
+      case 'C':
+        event.preventDefault();
+        toggleCropMode();
+        break;
+      case 'r':
+      case 'R':
+        event.preventDefault();
+        resetDraft();
+        break;
+      case 't':
+      case 'T':
+      case '0':
+        event.preventDefault();
+        setDraftTilt(0);
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+
   switch (event.key) {
     case 'z':
     case 'Z':
@@ -934,6 +1327,11 @@ function onKeyDown(event) {
     case 'R':
       event.preventDefault();
       rotate();
+      break;
+    case 'c':
+    case 'C':
+      event.preventDefault();
+      enterCropMode();
       break;
     case 'f':
     case 'F':

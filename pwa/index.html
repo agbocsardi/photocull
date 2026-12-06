@@ -75,30 +75,72 @@
 
   <div id="stage" class="stage">
     <div id="frame" class="frame">
-      <img id="stage-img" alt="" draggable="false" hidden>
+      <div id="viewport" class="viewport" hidden>
+        <div id="canvas" class="canvas">
+          <img id="stage-img" alt="" draggable="false" hidden>
+          <div id="crop-layer" class="crop-layer" hidden>
+            <svg id="crop-svg" class="crop-svg" aria-hidden="true">
+              <path id="crop-mask" class="crop-mask" d=""></path>
+              <path id="crop-thirds" class="crop-thirds" d=""></path>
+              <rect id="crop-border" class="crop-border" x="0" y="0" width="0" height="0"></rect>
+              <path id="crop-handles" class="crop-handles" d=""></path>
+            </svg>
+          </div>
+        </div>
+      </div>
     </div>
     <div id="hint-left" class="hint left">REJECT</div>
     <div id="hint-right" class="hint right">KEEP</div>
     <p id="stage-msg" class="stage-msg">Loading…</p>
   </div>
 
-  <div class="controls">
-    <div class="filters" role="group" aria-label="Filter">
-      <button class="filter-btn" data-filter="all" type="button">All</button>
-      <button class="filter-btn" data-filter="undecided" type="button">Undecided</button>
+  <div class="controls-wrap">
+    <div id="cull-controls" class="controls">
+      <div class="filters" role="group" aria-label="Filter">
+        <button class="filter-btn" data-filter="all" type="button">All</button>
+        <button class="filter-btn" data-filter="undecided" type="button">Undecided</button>
+      </div>
+      <div class="decide">
+        <button id="btn-reject" class="btn decide-btn reject" type="button">
+          <span class="glyph">✕</span><span>Reject</span>
+        </button>
+        <button id="btn-keep" class="btn decide-btn keep" type="button">
+          <span class="glyph">✓</span><span>Keep</span>
+        </button>
+      </div>
+      <div class="nav">
+        <button id="btn-prev" class="btn ghost nav-btn" type="button" aria-label="Previous photo">‹</button>
+        <button id="btn-rotate" class="btn ghost nav-btn" type="button" aria-label="Rotate clockwise">⟳</button>
+        <button id="btn-crop" class="btn ghost nav-btn" type="button" aria-label="Crop and tilt">
+          <svg class="crop-glyph" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 3v14h14M3 7h14v14"></path>
+          </svg>
+        </button>
+        <button id="btn-next" class="btn ghost nav-btn" type="button" aria-label="Next photo">›</button>
+      </div>
     </div>
-    <div class="decide">
-      <button id="btn-reject" class="btn decide-btn reject" type="button">
-        <span class="glyph">✕</span><span>Reject</span>
-      </button>
-      <button id="btn-keep" class="btn decide-btn keep" type="button">
-        <span class="glyph">✓</span><span>Keep</span>
-      </button>
-    </div>
-    <div class="nav">
-      <button id="btn-prev" class="btn ghost nav-btn" type="button" aria-label="Previous photo">‹</button>
-      <button id="btn-rotate" class="btn ghost nav-btn" type="button" aria-label="Rotate clockwise">⟳</button>
-      <button id="btn-next" class="btn ghost nav-btn" type="button" aria-label="Next photo">›</button>
+
+    <div id="crop-controls" class="controls crop-controls" hidden>
+      <div class="ratios" role="group" aria-label="Aspect ratio">
+        <button class="ratio-btn" data-ratio="free" type="button">Free</button>
+        <button class="ratio-btn" data-ratio="original" type="button">Orig</button>
+        <button class="ratio-btn" data-ratio="1" type="button">1:1</button>
+        <button class="ratio-btn" data-ratio="1.3333333333333333" type="button">4:3</button>
+        <button class="ratio-btn" data-ratio="1.5" type="button">3:2</button>
+        <button class="ratio-btn" data-ratio="1.7777777777777777" type="button">16:9</button>
+      </div>
+      <div class="tilt-row">
+        <label class="tilt-label" for="tilt-range">TILT</label>
+        <input id="tilt-range" class="tilt-range" type="range"
+               min="-45" max="45" step="0.25" value="0" aria-label="Tilt">
+        <output id="tilt-readout" class="mono tilt-readout" for="tilt-range">+0.00°</output>
+        <button id="tilt-zero" class="mini-btn tilt-zero" type="button" aria-label="Reset tilt">0°</button>
+      </div>
+      <div class="crop-actions">
+        <button id="crop-reset" class="btn ghost crop-action" type="button">Reset</button>
+        <button id="crop-cancel" class="btn ghost crop-action" type="button">Cancel</button>
+        <button id="crop-apply" class="btn crop-action crop-apply" type="button">Apply</button>
+      </div>
     </div>
   </div>
 </section>
