@@ -111,6 +111,8 @@ public struct SyncSessionState: Sendable, Equatable {
     public var date: String
     /// Stems whose preview matches the manifest's preview source.
     public var previews: [String]
+    /// Stems whose rendered edited keeper this host holds (docs/REMOTE-CULL.md §7).
+    public var edits: [String]
     /// Manifest order, JPG before RAW per photo.
     public var files: [SyncFileState]
 }
@@ -139,6 +141,10 @@ public enum SyncError: Error, Equatable, CustomStringConvertible {
 public enum SyncStore {
     /// `<parent of inbox>/.photocull-incoming`.
     public static let folderName = ".photocull-incoming"
+    /// `<parent of inbox>/.photocull-edits` — the Mac-rendered edited keepers a
+    /// server Finalize hands to Immich (§7, §9). Outside the inbox, like the
+    /// preview cache: session folders keep holding only photos and the sidecar.
+    public static let editsFolderName = ".photocull-edits"
     /// `<parent of inbox>/.photocull-finalized` — one marker file per date a
     /// server-side Finalize moved (§8). Durable, so the Mac's next upload pass
     /// cannot recreate the session that was finalized.
@@ -148,6 +154,15 @@ public enum SyncStore {
     public static let maxFileBytes: Int64 = 1 << 30
     /// Largest uploaded preview.
     public static let maxPreviewBytes = 16 << 20
+    /// Largest uploaded rendered edit. A render is full resolution at the
+    /// export quality, not a preview, so it is sized like a big JPEG; the
+    /// pixel limit is the JPEG format's own 16-bit SOF fields.
+    public static let maxEditBytes = 64 << 20
+    static let maxEditPixel = 65_535
+    /// Largest stem whose render name `<STEM>-edit.jpg` still fits one 255-byte
+    /// file-name component. A longer stem still syncs its originals; only its
+    /// derived edit cannot be stored (the Mac does not render it).
+    public static let maxEditStemBytes = 255 - "-edit.jpg".utf8.count
     /// Largest manifest body.
     public static let maxManifestBytes = 8 << 20
     public static let maxPhotos = 20_000
@@ -948,7 +963,10 @@ public enum SyncStore {
             }
             if current { previews.append(photo.stem) }
         }
-        return SyncSessionState(date: date, previews: previews, files: files)
+        // Derived data, and only for the Mac's own bookkeeping: an unreadable
+        // edits folder must not fail the status every other route needs.
+        let stored = ((try? edits(cfg: cfg, date: date)) ?? []).map(\.stem)
+        return SyncSessionState(date: date, previews: previews, edits: stored, files: files)
     }
 
     // MARK: - Previews
@@ -987,6 +1005,241 @@ public enum SyncStore {
             throw error
         } catch {
             throw SyncError.failure("cannot store preview: \(error)")
+        }
+    }
+
+    // MARK: - Rendered edited keepers
+
+    /// One stem's rendered edited keeper as this host holds it (§7).
+    public struct SyncEdit: Sendable, Equatable {
+        public var stem: String
+        public var url: URL
+
+        public init(stem: String, url: URL) {
+            self.stem = stem; self.url = url
+        }
+    }
+
+    /// `<parent of inbox>/.photocull-edits` — never inside the inbox.
+    public static func editsRoot(cfg: PCConfig) throws -> URL {
+        URL(fileURLWithPath: try incomingRoot(cfg: cfg).deletingLastPathComponent().path)
+            .appendingPathComponent(editsFolderName)
+    }
+
+    /// The render's file name for `stem`. Renders are named for the inbox stem,
+    /// like the Mac's own cache, so a collision-suffixed archive name (§10) can
+    /// never attach an edit to another photo.
+    static func editName(_ stem: String) -> String { stem.uppercased() + "-edit.jpg" }
+
+    /// The edits this host holds for `date`, by ascending stem. Only regular,
+    /// non-symlink `<STEM>-edit.jpg` entries inside a real date folder count.
+    public static func edits(cfg: PCConfig, date: String) throws -> [SyncEdit] {
+        guard validDate(date) else { return [] }
+        guard let root = try openExistingDirectory(try editsRoot(cfg: cfg)) else { return [] }
+        let folder: FinalizeDirectory?
+        do {
+            folder = try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+        guard let folder else { return [] }
+        try folder.verifyVisible()
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
+        } catch {
+            throw SyncError.failure("cannot read the edits for \(date)")
+        }
+        let suffix = "-edit.jpg"
+        var found: [SyncEdit] = []
+        // Exact match, like the name `storeEdit` and `withdrawEdit` use: a
+        // hand-placed `-edit.JPG` is not this host's render and is not listed.
+        for name in names where name.hasSuffix(suffix) {
+            let stem = String(name.dropLast(suffix.count))
+            guard plainComponent(stem) else { continue }
+            var st = stat()
+            guard fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                  st.st_mode & S_IFMT == S_IFREG else { continue }
+            found.append(SyncEdit(stem: stem, url: folder.url.appendingPathComponent(name)))
+        }
+        return found.sorted { $0.stem.utf8.lexicographicallyPrecedes($1.stem.utf8) }
+    }
+
+    /// Stores an edited keeper the Mac rendered from its own sidecar (§7). The
+    /// host never renders: it has no ImageIO and never receives crop or tilt.
+    ///
+    /// The stem must be a JPG the manifest declares, so an edit can only ever
+    /// describe a photo this session really holds. Written atomically, like
+    /// every other derived file here; a symlinked folder or file is refused.
+    public static func storeEdit(_ jpeg: Data, cfg: PCConfig, date: String, stem: String) throws {
+        try requireDate(date)
+        // Ahead of every other validation so a finalized date always answers
+        // 409 `finalized`, whatever the stem or body; re-checked under the
+        // session lock below.
+        try refuseFinalized(cfg: cfg, date: date)
+        let stem = try editStem(stem, cfg: cfg, date: date)
+        guard jpeg.count <= maxEditBytes else {
+            throw SyncError.tooLarge("edit is larger than \(maxEditBytes) bytes")
+        }
+        guard isValidPreviewJPEG(jpeg, maxPixel: maxEditPixel) else {
+            throw SyncError.badRequest("edit must be a valid JPEG with dimensions 1…\(maxEditPixel) px")
+        }
+        do {
+            // Serialized with a Finalize (and with `saveManifest`) like every
+            // other write: a render must not land after a Finalize's in-lock
+            // readiness check and then outlive it as an orphan folder (L1).
+            let session = try lockSessionForEdit(cfg: cfg, date: date)
+            defer { session?.releaseLock() }
+            let folder = try ensureEditsDirectory(cfg: cfg, date: date)
+            try writeAtomicFile(jpeg, name: editName(stem), in: folder)
+            guard fsync(folder.fd) == 0 else {
+                throw SyncError.failure("cannot flush the edits for \(date)")
+            }
+        } catch let error as SyncError {
+            throw error
+        } catch {
+            throw SyncError.failure("cannot store the edit for \(stem): \(error)")
+        }
+    }
+
+    /// Withdraws one stem's stored edit: its edit returned to the identity, or
+    /// the photo was decided reject (§7). A missing edit is already the desired
+    /// state, so a retry is free.
+    public static func withdrawEdit(cfg: PCConfig, date: String, stem: String) throws {
+        try requireDate(date)
+        // Ahead of the stem checks, so a finalized date always answers the
+        // documented 409 `finalized`.
+        try refuseFinalized(cfg: cfg, date: date)
+        guard plainComponent(stem) else {
+            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
+        }
+        // Serialized with a Finalize like `storeEdit` (L1).
+        let session = try lockSessionForEdit(cfg: cfg, date: date)
+        defer { session?.releaseLock() }
+        // No render can exist under a name that does not fit one component, so
+        // withdrawing it is already the desired state (L2).
+        guard editName(stem).utf8.count <= 255 else { return }
+        let rootURL = try editsRoot(cfg: cfg)
+        guard let root = try openExistingDirectory(rootURL) else { return }
+        let folder: FinalizeDirectory?
+        do {
+            folder = try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+        guard let folder else { return }
+        try folder.verifyVisible()
+        let name = editName(stem)
+        var st = stat()
+        if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard st.st_mode & S_IFMT == S_IFREG else {
+                throw SyncError.failure("\(name) is not a regular file")
+            }
+            do { try folder.unlink(name) } catch {
+                throw SyncError.failure("cannot withdraw \(name)")
+            }
+        } else if errno != ENOENT {
+            throw SyncError.failure("cannot inspect \(name)")
+        }
+        // The folder is derived data: drop the date (and an empty root) once
+        // its last edit went, so a date with no edits leaves nothing behind.
+        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
+            throw SyncError.failure("cannot remove the edits for \(date)")
+        }
+        rmdir(rootURL.path)
+    }
+
+    /// Drops one date's rendered edits — derived data, like previews. Called
+    /// after the §9 hand-off confirmed every asset of the date, on a terminal
+    /// Immich failure, and by a Finalize with no hand-off configured. A missing
+    /// folder is a no-op; the inbox, archive and trash are never touched.
+    public static func removeEdits(cfg: PCConfig, date: String) throws {
+        guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
+        let rootURL = try editsRoot(cfg: cfg)
+        guard let root = try openExistingDirectory(rootURL) else { return }
+        let folder: FinalizeDirectory?
+        do {
+            folder = try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+        guard let folder else { return }
+        try folder.verifyVisible()
+        // A fresh open file description gives readdir its own offset.
+        let fd = dup(folder.fd)
+        guard fd >= 0, let stream = fdopendir(fd) else {
+            if fd >= 0 { close(fd) }
+            throw SyncError.failure("cannot enumerate the edits for \(date)")
+        }
+        defer { closedir(stream) }
+        while let entry = readdir(stream) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            _ = unlinkat(folder.fd, name, 0)
+        }
+        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
+            throw SyncError.failure("cannot remove the edits for \(date)")
+        }
+        rmdir(rootURL.path)
+    }
+
+    /// The uppercased stem of a manifest JPG, so an edit is only stored for a
+    /// photo this session declares. Anything else is a 404, like previews.
+    /// A stem too long for `<STEM>-edit.jpg` is a 400: the render name would not
+    /// fit a file-name component, so only the originals can be stored (L2).
+    private static func editStem(_ stem: String, cfg: PCConfig, date: String) throws -> String {
+        guard plainComponent(stem) else {
+            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
+        }
+        let wanted = stem.uppercased()
+        guard plainComponent(wanted),
+              let manifest = try manifest(cfg: cfg, date: date),
+              manifest.photos.contains(where: { $0.stem == wanted && $0.jpg != nil }) else {
+            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
+        }
+        guard wanted.utf8.count <= maxEditStemBytes else {
+            throw SyncError.badRequest("the stem is too long for an edit: <STEM>-edit.jpg "
+                + "may be at most 255 UTF-8 bytes, so stems may be at most \(maxEditStemBytes) bytes")
+        }
+        return wanted
+    }
+
+    /// Takes the session folder lock for an edit write or withdrawal and
+    /// re-checks the finalized marker under it, like `saveManifest`: the edits
+    /// folder lives outside the session folder, so without the lock a render
+    /// could land after a Finalize's in-lock readiness check and leave an
+    /// orphan folder (L1). Only the session folder is taken here, so the
+    /// global staging → session order holds by construction. Returns nil when
+    /// this host holds no session folder for `date` (a Finalize cannot be in
+    /// flight without one); the marker check is then all a write needs. The
+    /// caller releases the lock.
+    private static func lockSessionForEdit(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
+        guard let session = try existingSessionDirectory(cfg: cfg, date: date) else {
+            try refuseFinalized(cfg: cfg, date: date)
+            return nil
+        }
+        let locked = try lockSession(session, date: date)
+        do {
+            guard locked.identity.sameObject(session.identity) else {
+                throw SyncError.conflict("session \(date) changed; retry")
+            }
+            try refuseFinalized(cfg: cfg, date: date)
+        } catch {
+            locked.releaseLock()
+            throw error
+        }
+        return locked
+    }
+
+    private static func ensureEditsDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
+        guard validDate(date) else { throw SyncError.notFound("unknown session \(date)") }
+        let root = try ensureDirectory(try editsRoot(cfg: cfg))
+        do {
+            return try root.ensureChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
         }
     }
 

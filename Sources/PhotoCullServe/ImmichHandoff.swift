@@ -163,51 +163,76 @@ final class ImmichHandoff: @unchecked Sendable {
         return .idle
     }
 
-    /// One date, one file at a time. Stops at the first retryable failure and
-    /// leaves the record pending; Immich's checksum dedupe makes re-sending the
-    /// files that already arrived a cheap `duplicate`.
+    /// One date, one file at a time — originals and, right after its capture's
+    /// files, that keeper's rendered edit (§7/§9). Stops at the first retryable
+    /// failure and leaves the record pending; Immich's checksum dedupe makes
+    /// re-sending the files that already arrived a cheap `duplicate`.
+    ///
+    /// A render is derived data: when it cannot be read or its upload fails on
+    /// the local side, it is logged and skipped and the date's originals still
+    /// go. Only an archive original can make a date terminal.
     private func upload(_ date: String) async -> UploadOutcome {
-        let files: [URL]
+        let items: [ImmichQueue.UploadItem]
         do {
-            files = try ImmichQueue.originals(cfg: cfg, date: date)
+            items = try ImmichQueue.uploads(cfg: cfg, date: date, log: log)
         } catch {
-            return drop(date, reason: "cannot read archive/\(date): \(describe(error))",
+            return drop(date, reason: "cannot read \(Self.archiveFolder(date))/: \(describe(error))",
                         sent: 0)
         }
-        guard !files.isEmpty else {
+        guard !items.isEmpty else {
             do { try ImmichQueue.complete(cfg: cfg, date: date) } catch {
                 log("immich: \(date): cannot clear the queue record: \(describe(error))")
                 return .retry
             }
+            // A rejects-only date: nothing will ever upload its renders.
+            try? SyncStore.removeEdits(cfg: cfg, date: date)
             log("immich: \(date): no archived originals to upload")
             return .done
         }
         var sent = 0
-        for file in files {
+        for item in items {
             if Task.isCancelled { return .cancelled }
             // The source is opened with O_NOFOLLOW right before the upload:
-            // a symlink planted in the archive is refused, and the same open
-            // proves the original itself is readable — the one local failure
-            // that can never succeed, as opposed to a spool that cannot be
-            // written (M2).
-            guard let modified = Self.sourceModified(file) else {
-                return drop(date, reason: "cannot read archive/\(date)/\(file.lastPathComponent) "
-                    + "(not a readable regular file)", sent: sent)
+            // a symlink planted in the archive or the edits folder is refused,
+            // and the same open proves the source itself is readable — the one
+            // local failure that can never succeed, as opposed to a spool that
+            // cannot be written (M2).
+            let path = Self.folder(of: item, date: date) + "/" + item.file.lastPathComponent
+            guard let modified = Self.sourceModified(item.file) else {
+                if item.kind == .edit {
+                    log("immich: \(date): skipped the edit \(path): not a readable regular file")
+                    continue
+                }
+                return drop(date, reason: "cannot read \(path) (not a readable regular file)",
+                            sent: sent)
             }
             do {
                 // No EXIF reader on this host: the modification time is both
                 // timestamps (§9).
-                try await client.upload(fileAt: file, deviceAssetId: Self.stem(of: file),
+                try await client.upload(fileAt: item.file, deviceAssetId: item.deviceAssetId,
                                         fileCreatedAt: modified, fileModifiedAt: modified)
                 sent += 1
             } catch is CancellationError {
                 return .cancelled
             } catch {
                 let reason = describe(error)
-                if Self.isTerminal(error, source: file) {
-                    return drop(date, reason: reason, sent: sent)
+                if item.kind == .edit {
+                    // Never a terminal date: a render that can never upload (a
+                    // local-file failure, or a permanent rejection) is logged
+                    // and skipped, and a transient one keeps the date pending
+                    // so the render gets another pass.
+                    guard Self.isLocalFileFailure(error)
+                        || Self.isTerminal(error, source: item.file) else {
+                        log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
+                        return .retry
+                    }
+                    log("immich: \(date): skipped the edit \(path): \(reason)")
+                    continue
                 }
-                log("immich: \(date): stopping after \(sent)/\(files.count) file(s): \(reason)")
+                if Self.isTerminal(error, source: item.file) {
+                    return drop(date, reason: "\(path): \(reason)", sent: sent)
+                }
+                log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
                 return .retry
             }
         }
@@ -221,12 +246,15 @@ final class ImmichHandoff: @unchecked Sendable {
                 + describe(error))
             return .retry
         }
+        // Every asset of the date is Immich's: its renders are derived data.
+        try? SyncStore.removeEdits(cfg: cfg, date: date)
         log("immich: \(date): uploaded \(sent) file(s)")
         return .done
     }
 
     /// A date that cannot succeed by retrying: record it as failed, keep the
-    /// archive copy, and let the pass continue with the next date.
+    /// archive copy, drop its renders (nothing will retry them), and let the
+    /// pass continue with the next date.
     private func drop(_ date: String, reason: String, sent: Int) -> UploadOutcome {
         let note = sent > 0 ? "\(reason) (after \(sent) file(s))" : reason
         do {
@@ -234,11 +262,30 @@ final class ImmichHandoff: @unchecked Sendable {
         } catch {
             log("immich: \(date): cannot record the failure: \(describe(error))")
         }
+        try? SyncStore.removeEdits(cfg: cfg, date: date)
         log("immich: \(date): skipped: \(note)")
         return .done
     }
 
     // MARK: - Failures
+
+    /// The docs' path for one item, so a log line or a failed record never
+    /// leaves it ambiguous whether a name is an archived original or a render.
+    private static func folder(of item: ImmichQueue.UploadItem, date: String) -> String {
+        switch item.kind {
+        case .original: return archiveFolder(date)
+        case .edit: return "\(SyncStore.editsFolderName)/\(date)"
+        }
+    }
+
+    private static func archiveFolder(_ date: String) -> String { "archive/\(date)" }
+
+    /// The upload client's local-file failure: the multipart body could not be
+    /// written (a full disk, a vanished spool) or the source could not be read.
+    private static func isLocalFileFailure(_ error: Error) -> Bool {
+        guard let immich = error as? ImmichError, case .file = immich else { return false }
+        return true
+    }
 
     /// Whether a failure can never succeed by retrying (§10's rule): a missing
     /// or unreadable local file, or a 4xx that is not 401, 403, 408 or 429.
@@ -287,8 +334,8 @@ final class ImmichHandoff: @unchecked Sendable {
 
     /// The source's modification time, read through a descriptor opened with
     /// `O_NOFOLLOW`: a symlink (or anything but a regular file) is refused, and
-    /// the open proves the archive original is readable before the client
-    /// streams it. `nil` means the source can never be uploaded.
+    /// the open proves the archive original (or the render) is readable before
+    /// the client streams it. `nil` means the source can never be uploaded.
     private static func sourceModified(_ file: URL) -> Date? {
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
@@ -302,10 +349,5 @@ final class ImmichHandoff: @unchecked Sendable {
         return Date(timeIntervalSince1970: TimeInterval(info.st_mtim.tv_sec)
             + TimeInterval(info.st_mtim.tv_nsec) / 1_000_000_000)
         #endif
-    }
-
-    /// PhotoCull's stable per-photo id, like the Mac hand-off (§10).
-    private static func stem(of file: URL) -> String {
-        file.deletingPathExtension().lastPathComponent.uppercased()
     }
 }

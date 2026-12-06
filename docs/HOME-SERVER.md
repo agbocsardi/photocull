@@ -47,12 +47,13 @@ chown -R "$PHOTOCULL_UID:$PHOTOCULL_GID" "$PHOTOCULL_DATA"
 
 The server never creates the root, the marker or the inbox. Session folders are
 `inbox/<YYYY-MM-DD>/`, holding photos plus the `.photocull.json` sidecar;
-`.photocull-previews/` (uploaded previews) and `.photocull-incoming/` (upload
-manifests and staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no
-extra volume mounts are needed. `archive/` and `trash/` appear beside them once
-a session is finalized on the server (§8); `dump/` is Mac-only and stays empty.
-With the Immich hand-off on, `.photocull-immich/` joins them: the pending and
-failed date records, and the client's upload spool (§10).
+`.photocull-previews/` (uploaded previews), `.photocull-edits/` (edited keepers
+rendered on the Mac, see §10) and `.photocull-incoming/` (upload manifests and
+staging) live beside `inbox/` inside `$PHOTOCULL_DATA`, so no extra volume mounts
+are needed. `archive/` and `trash/` appear beside them once a session is
+finalized on the server (§8); `dump/` is Mac-only and stays empty. With the
+Immich hand-off on, `.photocull-immich/` joins them: the pending and failed date
+records, and the client's upload spool (§10).
 
 ## 4. Token and Immich key files
 
@@ -194,16 +195,17 @@ git pull && docker compose -f deploy/compose.yaml build \
 A startup refusal (missing marker, bad token file) is permanent, so with
 `restart: unless-stopped` the container restarts in a loop; `logs` shows why.
 
-Still pending (later phases): two-way decision sync back to the Mac, Mac cache
-eviction (sessions the server has verified are marked “safe to wipe”; the Mac
-keeps every original until eviction ships), cropped keepers rendered on the Mac
-before upload, RAW+JPG stacking in Immich, and deleting PhotoCull's archived copy
-once Immich confirmed it.
+Still pending (later phases): Mac cache eviction (sessions the server has
+verified are marked “safe to wipe”; the Mac keeps every original until eviction
+ships), RAW+JPG stacking in Immich, and deleting PhotoCull's archived copy once
+Immich confirmed it.
 
 ## 10. Immich hand-off
 
 A successful server-side Finalize queues the date and a background worker
-uploads that date's archived keepers to Immich
+uploads that date's archived keepers — and, right after each keeper's originals,
+the edited JPEG the Mac rendered for it if the owner cropped, tilted or rotated
+it — to Immich
 ([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-and-server-hand-off)).
 It is opt-in and off by default: add the two flags to the `command:` list in
 `deploy/compose.yaml`, or neither.

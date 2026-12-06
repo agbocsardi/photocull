@@ -216,6 +216,25 @@ extension CullServer {
             return Response(status: .noContent)
         }
 
+        // §7: the Mac renders an edited keeper from its own sidecar and the
+        // server stores it for its own Finalize → Immich hand-off (§9).
+        router.put("api/sync/sessions/:date/edits/:stem") { request, context in
+            let date = try requiredParameter("date", context)
+            let stem = try requiredParameter("stem", context)
+            let body = try await collectBody(request, maxBytes: sync.maxEditBytes, overflow: .contentTooLarge)
+            try await sync.storeEdit(date: date, stem: stem, jpeg: body)
+            return Response(status: .noContent)
+        }
+
+        // An edit that returned to the identity, or a rejected photo, leaves the
+        // server: a stored render must never be uploaded for a reject.
+        router.delete("api/sync/sessions/:date/edits/:stem") { _, context in
+            let date = try requiredParameter("date", context)
+            let stem = try requiredParameter("stem", context)
+            try await sync.withdrawEdit(date: date, stem: stem)
+            return Response(status: .noContent)
+        }
+
         // Streams straight to the staging file: a RAW never sits in memory.
         router.put("api/sync/sessions/:date/files/:name") { request, context in
             let date = try requiredParameter("date", context)

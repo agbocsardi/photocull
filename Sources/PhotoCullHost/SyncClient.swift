@@ -199,6 +199,24 @@ public struct SyncClient: Sendable {
         // RAWs it still has to upload — and before its safe-to-wipe claim.
         try await reconcileDecisions(date: date, photos: photos, folder: folder)
 
+        // §7 "Edited keepers": the Mac renders, the server stores, the server's
+        // own Immich hand-off uploads after Finalize. Runs after the decision
+        // sync so a reject the phone just made already excludes the photo.
+        do {
+            try await syncEdits(date: date, manifest: manifest,
+                                serverEdits: initial.edits, cfg: cfg,
+                                ledger: ledger, progress: progress)
+        } catch is ServerFinalized {
+            // Finalized on the server mid-pass: the same skip every other
+            // upload for that date gets (§7).
+            throw ServerFinalized()
+        } catch {
+            try Task.checkCancellation()
+            // An edit is derived data: a failed render or upload is reported and
+            // retried next pass, and never withholds the wipe claim.
+            await progress("Edits · \(date): \(error.localizedDescription) · skipped")
+        }
+
         let ready = Set(initial.previews)
         for photo in manifest.photos where !ready.contains(photo.stem) {
             try Task.checkCancellation()
@@ -310,6 +328,108 @@ public struct SyncClient: Sendable {
                                            states: reported, checked: checked, unsyncable: unsyncable))
     }
 
+    // MARK: - Rendered edited keepers (§7)
+
+    /// What a cached render is still current for: the edit itself plus the
+    /// source JPG's size and modification time. Any change re-renders.
+    private struct EditFingerprint: Codable, Equatable {
+        var crop: [Double]?
+        var tilt: Double
+        var turns: Int
+        var sourceSize: Int64
+        var sourceMtimeNs: Int64
+    }
+
+    /// Renders and uploads one date's edited keepers, and withdraws the ones
+    /// that are no longer an edit (§7).
+    ///
+    /// A render is reused when `fingerprint` is unchanged and the server still
+    /// lists the stem, so an idle pass neither re-renders nor re-sends. The
+    /// fingerprints live beside this pass's hash ledger
+    /// (`.photocull-sync/<digest>/<date>.edits.json`); the renders themselves
+    /// use the Mac's Immich render cache, outside the inbox.
+    ///
+    /// `reject` is excluded (only keep/undecided reach the archive), a RAW-only
+    /// stem has no decodable source and is skipped, and a stem the server holds
+    /// but this date no longer wants is deleted there — an edit that returned to
+    /// the identity, a rejected photo, or a photo that left the manifest. A
+    /// single photo's failure is reported and skipped: edits are derived data
+    /// and never decide whether the pass or the wipe claim succeeds.
+    private func syncEdits(date: String, manifest: SyncManifest, serverEdits: [String],
+                           cfg: PCConfig, ledger: URL,
+                           progress: @Sendable (String) async -> Void) async throws {
+        let cacheURL = ledger.deletingLastPathComponent()
+            .appendingPathComponent(date + ".edits.json")
+        let cached = (try? Data(contentsOf: cacheURL))
+            .flatMap { try? JSONDecoder().decode([String: EditFingerprint].self, from: $0) } ?? [:]
+        // The same scan the Mac's single-machine hand-off uses (§10): keep and
+        // undecided photos only, RAW-only stems skipped, the render cache's own
+        // naming. Only stems this session declared on the server are uploaded.
+        let declared = Set(manifest.photos.map(\.stem))
+        var wanted: [String: (job: ImmichEdits.Job, fingerprint: EditFingerprint)] = [:]
+        // A source whose stamp cannot be read is "cannot tell", not "no longer
+        // an edit": its stored render is neither replaced nor withdrawn this
+        // pass, or a transiently unreadable JPG would delete a good render (L3).
+        var cannotTell = Set<String>()
+        for job in try ImmichEdits.plan(cfg: cfg, date: date) where declared.contains(job.stem) {
+            // `<STEM>-edit.jpg` must fit the host's 255-byte file-name limit;
+            // a longer stem can never have a stored edit, so rendering and
+            // sending one would only fail (and re-render) on every pass (L2).
+            guard job.stem.utf8.count <= SyncStore.maxEditStemBytes else { continue }
+            guard let stamp = try? SyncHash.stamp(fileAt: job.source.path) else {
+                cannotTell.insert(job.stem)
+                continue
+            }
+            let fingerprint = EditFingerprint(crop: job.crop.map { [$0.x, $0.y, $0.w, $0.h] },
+                                              tilt: job.tilt, turns: job.quarterTurns,
+                                              sourceSize: stamp.size, sourceMtimeNs: stamp.mtimeNs)
+            wanted[job.stem] = (job, fingerprint)
+        }
+        let route = ["api", "sync", "sessions", date, "edits"]
+        for stem in serverEdits where wanted[stem] == nil && !cannotTell.contains(stem) {
+            await progress("Withdrawing edits · \(date)")
+            _ = try await request(route + [stem], body: nil, type: nil, method: "DELETE")
+        }
+        guard !wanted.isEmpty else {
+            if !cached.isEmpty { try? Data("{}".utf8).write(to: cacheURL, options: .atomic) }
+            // Derived data: a date with no edits left keeps no renders.
+            try? ImmichEdits.remove(cfg: cfg, date: date)
+            return
+        }
+        // Only temporary files of an interrupted render go: renders whose
+        // fingerprint still matches are what make an idle pass cheap.
+        try ImmichEdits.prepare(cfg: cfg, date: date, keepingExisting: true)
+        var saved: [String: EditFingerprint] = [:]
+        for stem in wanted.keys.sorted() {
+            guard let item = wanted[stem] else { continue }
+            if serverEdits.contains(stem), cached[stem] == item.fingerprint {
+                saved[stem] = item.fingerprint
+                continue
+            }
+            do {
+                await progress("Rendering edits · \(date)")
+                try ImmichEdits.render(item.job)
+                let jpeg = try Data(contentsOf: item.job.destination)
+                guard jpeg.count <= SyncStore.maxEditBytes else {
+                    throw Issue("\(stem): the rendered edit is larger than \(SyncStore.maxEditBytes) bytes")
+                }
+                await progress("Sending edits · \(date)")
+                _ = try await request(route + [stem], body: jpeg, type: "image/jpeg")
+                saved[stem] = item.fingerprint
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch is ServerFinalized {
+                throw ServerFinalized()
+            } catch {
+                try Task.checkCancellation()
+                await progress("Edit for \(stem) · \(date): \(error.localizedDescription) · skipped")
+            }
+        }
+        if let data = try? JSONEncoder().encode(saved) {
+            try? data.write(to: cacheURL, options: .atomic)
+        }
+    }
+
     private func sendOriginal(_ file: SyncFile, from url: URL, status: SyncFileStatus, route: [String]) async throws {
         let verifyingExisting = status.state == "present"
         guard verifyingExisting || status.state == "partial" || status.state == "missing",
@@ -358,6 +478,7 @@ public struct SyncClient: Sendable {
             req.setValue(type, forHTTPHeaderField: "Content-Type")
             response = try await session.upload(for: req, from: body)
         } else {
+            if let method { req.httpMethod = method }
             response = try await session.data(for: req)
         }
         guard let http = response.1 as? HTTPURLResponse else { throw Issue("Invalid server response.") }

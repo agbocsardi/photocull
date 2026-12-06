@@ -11,9 +11,13 @@ import PhotoCullServer
 
 public struct CoreFinalizer: SessionFinalizer {
     public let cfg: PCConfig
+    /// True when a §9 Immich hand-off is configured: it uploads this date's
+    /// rendered edits after the finalize, so they must survive the cleanup.
+    private let keepsEditsForImmich: Bool
 
-    public init(cfg: PCConfig) {
+    public init(cfg: PCConfig, keepsEditsForImmich: Bool = false) {
         self.cfg = cfg
+        self.keepsEditsForImmich = keepsEditsForImmich
     }
 
     public func finalize(date: String) async throws -> SessionSummary {
@@ -50,10 +54,14 @@ public struct CoreFinalizer: SessionFinalizer {
 
     /// Nothing derived survives a finalized date: this date's upload staging
     /// (§7: manifest, partials, receipts) and its preview cache are disposable.
-    /// Best effort — a leftover folder is inert, and the host never fails a
-    /// finalize that already moved the photos for it.
+    /// The rendered edited keepers are the exception while a §9 hand-off is
+    /// configured — it uploads them with the archived originals, then deletes
+    /// them — so a host without a hand-off deletes them here. Best effort: a
+    /// leftover folder is inert, and the host never fails a finalize that
+    /// already moved the photos for it.
     private func dropDerivedData(date: String) {
         try? SyncStore.removeIncoming(cfg: cfg, date: date)
         try? PreviewStore.remove(cfg: cfg, date: date)
+        if !keepsEditsForImmich { try? SyncStore.removeEdits(cfg: cfg, date: date) }
     }
 }
