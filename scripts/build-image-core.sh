@@ -25,8 +25,8 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required to build image-c
 need cargo 'install Rust with rustup (https://rustup.rs)'
 need cmake 'install cmake (Homebrew: brew install cmake, Debian/Ubuntu: apt-get install cmake)'
 # libjpeg-turbo writes its x86_64 SIMD assembly with nasm; arm64 needs none.
-if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
-  need nasm 'install nasm (apt-get install nasm)'
+if [[ $(uname -m) == x86_64 || ${UNIVERSAL:-0} == 1 ]]; then
+  need nasm 'install nasm (Homebrew: brew install nasm, Debian/Ubuntu: apt-get install nasm)'
 fi
 
 # The package's platform is macOS 14, so the library must not demand more.

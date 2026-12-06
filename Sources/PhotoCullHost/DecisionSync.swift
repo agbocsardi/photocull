@@ -2,8 +2,8 @@ import Foundation
 import PhotoCullCore
 import PhotoCullServer
 
-// DecisionSync.swift — two-way decision and rotation sync between the Mac and a
-// home-server host (docs/REMOTE-CULL.md §7).
+// DecisionSync.swift — two-way decision, rotation, crop and tilt sync between
+// the Mac and a home-server host (docs/REMOTE-CULL.md §7).
 //
 // The server is a peer holding the same session sidecar, not a queue. Both
 // sides already merge per (stem, field) by stamp (§2), so a pass simply

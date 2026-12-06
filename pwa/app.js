@@ -53,6 +53,7 @@ const state = {
 const el = {};
 const views = {};
 const preloads = new Map();
+const cropDrag = { active: false, id: 0, handle: 'none', x0: 0, y0: 0, start: null };
 
 // ---------------------------------------------------------------- bootstrap
 
@@ -182,7 +183,11 @@ async function startWithToken(token) {
     onStatus: setSyncStatus,
     onSession: adoptFromSync,
     onAuthError: () => unpair({ revoked: true }),
-    onDropped: (info) => toast(`Couldn’t sync ${info.count} change${info.count === 1 ? '' : 's'} (${info.message})`),
+    onDropped: (info) => {
+      dropPendingKeys(info.removed);
+      toast(`Couldn’t sync ${info.count} change${info.count === 1 ? '' : 's'} (${info.message})`);
+      if (state.view === 'cull' && state.date === info.date) pollOnce();
+    },
   });
   postTokenToWorker(token);
   await state.sync.refresh();
@@ -228,7 +233,10 @@ function showPairing({ revoked = false } = {}) {
 
 function setView(name) {
   for (const [key, node] of Object.entries(views)) node.hidden = key !== name;
-  if (name !== 'cull') stopPoll();
+  if (name !== 'cull') {
+    stopPoll();
+    closeCropEditor();
+  }
 }
 
 // ------------------------------------------------------------------ routing
@@ -800,6 +808,9 @@ function exitCropMode({ apply = false } = {}) {
 function closeCropEditor() {
   state.cropMode = false;
   state.draft = null;
+  cropDrag.active = false;
+  cropDrag.handle = 'none';
+  cropDrag.start = null;
   if (el.cullControls) el.cullControls.hidden = false;
   if (el.cropControls) el.cropControls.hidden = true;
   if (el.cropLayer) el.cropLayer.hidden = true;
@@ -819,8 +830,9 @@ function resetDraft() {
 
 function setDraftTilt(value) {
   if (!state.draft) return;
-  const tilt = Math.round(Math.min(45, Math.max(-45, Number.isFinite(value) ? value : 0)) * 4) / 4;
-  state.draft.tilt = tilt === 0 ? 0 : tilt;
+  const tilt = normalizeTilt(value);
+  state.draft.tilt = tilt;
+  el.tiltRange.value = String(tilt);
   renderTiltReadout();
   // Only the cover scale and the angle change: the frame's fitted size does not.
   fitStage();
@@ -848,8 +860,8 @@ function draftAspectRatio() {
   const aspect = state.draft ? state.draft.aspect : 'free';
   if (aspect === 'free') return null;
   if (aspect === 'original') {
-    const img = el.stageImg;
-    return img && img.naturalHeight ? img.naturalWidth / img.naturalHeight : null;
+    const layout = state.layout;
+    return layout && layout.canvasHeight ? layout.canvasWidth / layout.canvasHeight : null;
   }
   const ratio = Number(aspect);
   return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
@@ -933,8 +945,6 @@ function handlePoints(x, y, w, h) {
 }
 
 // ------------------------------------------------------ crop gesture wiring
-
-const cropDrag = { active: false, id: 0, handle: 'none', x0: 0, y0: 0, start: null };
 
 function wireCropGestures() {
   el.cropLayer.addEventListener('pointerdown', (event) => {
@@ -1121,7 +1131,7 @@ function renderSync() {
   }
 }
 
-function adoptFromSync(date, body, removedKeys, seq) {
+function dropPendingKeys(removedKeys) {
   for (const key of removedKeys || []) {
     const first = key.indexOf('|');
     const last = key.lastIndexOf('|');
@@ -1131,6 +1141,10 @@ function adoptFromSync(date, body, removedKeys, seq) {
     if (key.slice(0, first) !== state.date) continue;
     state.pending.delete(`${key.slice(first + 1, last)}|${key.slice(last + 1)}`);
   }
+}
+
+function adoptFromSync(date, body, removedKeys, seq) {
+  dropPendingKeys(removedKeys);
   if (state.view === 'cull' && state.date === date && state.session) {
     applySession(body, { seq });
   }

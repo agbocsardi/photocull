@@ -185,7 +185,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
     public var crop: CropRect?
     /// Preview URL including the `?v=<etag>` cache buster.
     public var preview: String
-    /// Stamps for `decision` and `rotation`; absent when neither has one.
+    /// Per-field stamps for `decision`, `rotation`, `crop` and `tilt`; absent when none has one.
     public var stamps: SessionStamps?
 
     public init(stem: String, hasRaw: Bool, decision: DecisionValue, rotation: Int,

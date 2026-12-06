@@ -45,7 +45,7 @@ fn guarded(f: impl FnOnce() -> i32) -> i32 {
 }
 
 unsafe fn input<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
-    if bytes.is_null() || len == 0 {
+    if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         None
     } else {
         Some(std::slice::from_raw_parts(bytes, len))

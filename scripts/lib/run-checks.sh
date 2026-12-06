@@ -155,6 +155,9 @@ if [[ "$mode" == all ]] || $fixture; then
   build_package
 elif [[ ${group[0]} == core ]]; then
   build_package --product PhotoCullTests
+else
+  # Standalone checks skip `build_package` but still link `libphotocull_image.a`.
+  "$ROOT/scripts/build-image-core.sh"
 fi
 export TMPDIR="$RUN/"
 init_check_build

@@ -365,6 +365,93 @@ fn display_p3_icc() -> Vec<u8> {
     profile
 }
 
+/// A synthetic sRGB ICC profile (D50-adapted sRGB primaries + sRGB TRC) so the
+/// golden check verifies the `AlreadySrgb` fast path: previews must match an
+/// untagged JPEG of the same pixels byte for byte.
+fn srgb_icc() -> Vec<u8> {
+    let mut tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"bXYZ", xyz_tag([0.143_080_4, 0.060_616_9, 0.714_173_3])),
+        (b"bTRC", srgb_curve_tag()),
+        (b"gXYZ", xyz_tag([0.385_064_9, 0.716_878_6, 0.097_104_5])),
+        (b"gTRC", srgb_curve_tag()),
+        (b"rXYZ", xyz_tag([0.436_074_7, 0.222_504_5, 0.013_932_2])),
+        (b"rTRC", srgb_curve_tag()),
+        (b"wtpt", xyz_tag([0.964_200, 1.0, 0.824_900])),
+    ];
+    tags.sort_by(|a, b| a.0.cmp(b.0));
+
+    let table_start = 128 + 4;
+    let data_start = table_start + 12 * tags.len();
+    let mut profile = vec![0u8; 128];
+    let mut table = Vec::with_capacity(4 + 12 * tags.len());
+    table.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    let mut data = Vec::new();
+    for (signature, tag) in &tags {
+        table.extend_from_slice(*signature);
+        table.extend_from_slice(&((data_start + data.len()) as u32).to_be_bytes());
+        table.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+        data.extend_from_slice(tag);
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+    }
+    let size = (data_start + data.len()) as u32;
+    profile[..4].copy_from_slice(&size.to_be_bytes());
+    profile[4..8].copy_from_slice(b"phtc");
+    profile[8..12].copy_from_slice(&[4, 0x30, 0, 0]);
+    profile[12..16].copy_from_slice(b"mntr");
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    for (index, value) in [2026u16, 12, 6, 10, 0, 0].iter().enumerate() {
+        profile[24 + index * 2..26 + index * 2].copy_from_slice(&value.to_be_bytes());
+    }
+    profile[36..40].copy_from_slice(b"acsp");
+    for (index, value) in [0.964_200f64, 1.0, 0.824_900].iter().enumerate() {
+        profile[68 + index * 4..72 + index * 4].copy_from_slice(&sf32(*value));
+    }
+    profile.extend_from_slice(&table);
+    profile.extend_from_slice(&data);
+    profile
+}
+
+/// Move all DHT (0xC4) segments in a JPEG ahead of SOF0 (0xC0), matching
+/// cameras that emit Huffman tables before the frame header in RAW previews.
+fn move_dht_before_sof0(jpeg: &[u8]) -> Vec<u8> {
+    assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+    let mut before_sof = Vec::new();
+    let mut dht_segments = Vec::new();
+    let mut from_sof = Vec::new();
+    let mut seen_sof = false;
+    let mut i = 2;
+    while i + 1 < jpeg.len() && jpeg[i] == 0xFF {
+        let marker = jpeg[i + 1];
+        if marker == 0xDA {
+            from_sof.extend_from_slice(&jpeg[i..]);
+            break;
+        }
+        let len = ((jpeg[i + 2] as usize) << 8) | (jpeg[i + 3] as usize);
+        let seg = &jpeg[i..i + 2 + len];
+        if marker == 0xC4 {
+            dht_segments.extend_from_slice(seg);
+        } else if marker == 0xC0 {
+            seen_sof = true;
+            from_sof.extend_from_slice(seg);
+        } else if seen_sof {
+            from_sof.extend_from_slice(seg);
+        } else {
+            before_sof.extend_from_slice(seg);
+        }
+        i += 2 + len;
+    }
+    assert!(seen_sof && !dht_segments.is_empty(), "expected SOF0 and DHT segments");
+    let mut out = Vec::with_capacity(jpeg.len());
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    out.extend_from_slice(&before_sof);
+    out.extend_from_slice(&dht_segments);
+    out.extend_from_slice(&from_sof);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Synthetic RAW containers
 
@@ -501,6 +588,11 @@ fn sources() -> Vec<(String, Vec<u8>)> {
         "p3".into(),
         encode(64, 48, 20, 92, Some(&exif_for(Some(1), false, false)), Some(&p3)),
     ));
+    let srgb = srgb_icc();
+    out.push((
+        "srgb-icc".into(),
+        encode(64, 48, 22, 92, Some(&exif_for(Some(1), false, false)), Some(&srgb)),
+    ));
     out.push((
         "adobergb".into(),
         encode(64, 48, 21, 92, Some(&exif_for(None, true, false)), None),
@@ -508,9 +600,12 @@ fn sources() -> Vec<(String, Vec<u8>)> {
 
     // RAW containers. The RAF's embedded JPEG carries its own EXIF Orientation
     // (3), which must win; the RW2 preview has none, so the container's IFD0
-    // orientation (6) applies; the DNG's preview must beat the larger raw strip.
+    // orientation (6) applies; the DNG's preview must beat the larger raw strip;
+    // `raf-dht-first` puts DHT (0xC4) ahead of SOF0 like many real cameras do.
     let raf_preview = encode(48, 32, 30, 92, Some(&exif_for(Some(3), false, false)), None);
     out.push(("raf".into(), raf_container(&raf_preview)));
+    let raf_dht_preview = move_dht_before_sof0(&raf_preview);
+    out.push(("raf-dht-first".into(), raf_container(&raf_dht_preview)));
     let dng_preview = encode(40, 30, 31, 92, None, None);
     out.push(("dng".into(), dng_container(&dng_preview)));
     let rw2_preview = encode(40, 30, 32, 92, None, None);
@@ -675,7 +770,16 @@ fn collect() -> Recorder {
     // through an identity and a crop + turn edit (the profile must survive byte
     // for byte, and the hint must change nothing), and the two EXIF forms the
     // rewrite has to handle.
-    for name in ["p3", "adobergb"] {
+    // Also assert directly that an embedded sRGB ICC profile takes the fast path
+    // (byte-identical preview to an untagged JPEG of the same pixels), and that
+    // a RAW with DHT before SOF0 is recognised as a RAW preview.
+    let srgb_untagged = encode(64, 48, 22, 92, Some(&exif_for(Some(1), false, false)), None);
+    let srgb_prev = photocull_image::preview(get("srgb-icc"), 2048).expect("srgb-icc preview");
+    let untagged_prev = photocull_image::preview(&srgb_untagged, 2048).expect("untagged preview");
+    assert_eq!(srgb_prev, untagged_prev, "sRGB ICC profile must take the AlreadySrgb fast path");
+    let dht_probe = photocull_image::probe(get("raf-dht-first")).expect("raf-dht-first probe");
+    assert!(dht_probe.is_raw, "raf-dht-first must probe as a RAW preview");
+    for name in ["p3", "srgb-icc", "adobergb"] {
         render_case(&mut recorder, &format!("{name}/render"), get(name), &edit(0, 0.0, None));
     }
     render_case(

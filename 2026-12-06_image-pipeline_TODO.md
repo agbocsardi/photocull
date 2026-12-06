@@ -147,3 +147,26 @@ libraries only.
   `scripts/test.sh` 21/0 (491 core checks, 109 goldens), podman stopped, live-data find
   empty. All planned phases (1–3) complete on `t3/portable-image-pipeline-design`, ready
   for owner review and merge to `main`.
+- Full-branch correctness + code-quality audit (Gemini 4 Neon) applied on
+  `t3/portable-image-pipeline-design`:
+  - `image-core`: accept `0xC4` (DHT) / `0xC8` / `0xCC` (DAC) before SOF0 in RAW previews
+    (`raw.rs`), accept LONG IFD0 orientation in `raw.rs`, fix transposed `SRGB_TO_XYZ_D50`
+    comparison in `color.rs` `is_srgb`, accept TIFF `TYPE_IFD` (13) for ExifIFD + guard
+    `zero_thumbnail` against overlapping TIFF header/IFD0 (`jpeg.rs`), bound `len <= isize::MAX`
+    in `ffi.rs`, enable `turbojpeg` `require-simd`, add `srgb-icc` (asserting `AlreadySrgb`
+    fast path) and `raf-dht-first` golden cases (116 total, byte-identical on macOS + Linux).
+  - Swift/scripts/docs: `PreviewStore.previewStatus` is now `fstatat`-only (no whole-file
+    reads on 5 s polls) and sanitizes host paths in `PreviewError`; overflow-safe
+    `ImageCore.renderRGBA` guard; mod-4 `quarterTurns` in `ImagePipeline.export`; dead
+    `load(data:)`/`encodeJPEG` removed; `ImmichEdits.isEdited` removes dummy-path double
+    plan; `build-image-core.sh` requires `nasm` on x86_64/`UNIVERSAL=1`; `check-build.sh`
+    hashes `photocull_image.h` + staticlibs and `run-checks.sh` builds `image-core` for
+    standalone checks; stale comments/docs (`CORE-SPEC.md`, `DTO.swift`, `DecisionSync.swift`,
+    `PhotoCullImage.swift`) fixed.
+  - PWA: `Orig` preset uses turned canvas aspect; `setDraftTilt` syncs slider input value;
+    `closeCropEditor` resets `cropDrag` and runs on view exit (`setView`); `onDropped` clears
+    dropped 400/404 keys from `state.pending` and re-polls; `cropDrag` hoisted above `init()`.
+  - Verified: `scripts/check-all.sh --with-fixture-startup` (491 core checks, 116 goldens,
+    21/0 regular checks, 154 fixture-startup checks), standalone `scripts/check-edit-rendering.sh`,
+    Linux `swift:6.2-noble` (`photocull-serve` + 116/116 goldens + 312/312 `PhotoCullTests`),
+    headless Chrome E2E on PWA fixes, podman stopped, live-data find empty.

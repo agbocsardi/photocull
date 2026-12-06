@@ -23,7 +23,8 @@ public enum ImagePipeline {
         // Bytes in, bytes out: Finalize verifies the source's identity before
         // and after this call, so the path read is the one it already resolved.
         let source = try Data(contentsOf: src)
-        let edit = Edit(quarterTurns: Int32(quarterTurns), tiltDegrees: tilt,
+        let turns = ((quarterTurns % 4) + 4) % 4
+        let edit = Edit(quarterTurns: Int32(turns), tiltDegrees: tilt,
                         crop: crop.flatMap {
                             $0.isFullFrame ? nil : Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
                         })
@@ -137,34 +138,6 @@ extension ImagePipeline {
         pwid = min(max(pwid, 1), image.width - px)
         phei = min(max(phei, 1), image.height - py)
         return image.cropping(to: CGRect(x: px, y: py, width: pwid, height: phei))
-    }
-
-    /// Decode `data` downsampled so the longest edge is <= `maxPixel`,
-    /// with EXIF orientation already applied (never touches the filesystem).
-    public static func load(data: Data, maxPixel: Int) -> CGImage? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
-        else { return nil }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-    }
-
-    /// Encode a CGImage as JPEG bytes in memory (never touches the filesystem).
-    public static func encodeJPEG(_ image: CGImage, quality: Double) throws -> Data {
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil)
-        else { throw pipelineError("could not create JPEG data destination") }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            throw pipelineError("could not finalize JPEG data")
-        }
-        return data as Data
     }
 
     /// Write a CGImage as JPEG.

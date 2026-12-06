@@ -98,21 +98,27 @@ public enum ImmichEdits {
                     date: date, destinationFolder: cache)
     }
 
+    /// True when `stem` is a non-rejected photo with a non-identity edit.
+    public static func isEdited(session: Session, stem: String) -> Bool {
+        guard session.get(stem) != .reject else { return false }
+        let crop = session.crop(for: stem)
+        let tilt = session.tilt(for: stem)
+        let turns = session.quarterTurns(for: stem)
+        return !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0
+    }
+
     /// Plan directly from a session and scanned pairs already captured under a
     /// lock (used by server Finalize's `beforeMoves` hook so the rendered set
     /// describes the exact sidecar Finalize moves, never a racing re-read).
     public static func plan(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String,
                             destinationFolder: URL) -> [Job] {
         var jobs: [Job] = []
-        for pair in jpgPairs {
-            guard session.get(pair.stem) != .reject else { continue }
-            let crop = session.crop(for: pair.stem)
-            let tilt = session.tilt(for: pair.stem)
-            let turns = session.quarterTurns(for: pair.stem)
-            guard !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0 else { continue }
+        for pair in jpgPairs where isEdited(session: session, stem: pair.stem) {
             jobs.append(Job(date: date, stem: pair.stem, source: pair.jpg,
                             destination: destinationFolder.appendingPathComponent(pair.stem + "-edit.jpg"),
-                            crop: crop, tilt: tilt, quarterTurns: turns))
+                            crop: session.crop(for: pair.stem),
+                            tilt: session.tilt(for: pair.stem),
+                            quarterTurns: session.quarterTurns(for: pair.stem)))
         }
         return jobs
     }

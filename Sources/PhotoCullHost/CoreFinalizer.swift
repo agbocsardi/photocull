@@ -103,9 +103,7 @@ public struct CoreFinalizer: SessionFinalizer {
         }
         do {
             // Check whether anything needs a render before creating the folder.
-            let probeJobs = ImmichEdits.plan(session: session, jpgPairs: jpgPairs, date: date,
-                                             destinationFolder: URL(fileURLWithPath: "/"))
-            guard !probeJobs.isEmpty else {
+            guard jpgPairs.contains(where: { ImmichEdits.isEdited(session: session, stem: $0.stem) }) else {
                 return EditRenderPlan(rekeyJobs: [], keepingNames: [])
             }
             let folder = try SyncStore.prepareEditsDirectory(cfg: cfg, date: date)

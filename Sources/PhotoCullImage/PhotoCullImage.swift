@@ -36,7 +36,7 @@ public struct Edit: Sendable, Equatable {
 
     /// Any integer; the core normalises it mod 4. 1 = 90 degrees clockwise.
     public var quarterTurns: Int32
-    /// Positive = clockwise; |tilt| < 45. Rotate-to-fill, same canvas size.
+    /// Positive = clockwise; |tilt| <= 45. Rotate-to-fill, same canvas size.
     public var tiltDegrees: Double
     public var crop: Crop?
 
@@ -108,8 +108,11 @@ public enum ImageCore {
     public static func renderRGBA(_ pixels: Data, width: UInt32, height: UInt32,
                                   stride: Int, edit: Edit) throws -> RenderedPixels {
         // The core trusts `stride * height` as the readable length, so the
-        // buffer must really be that long.
-        guard height > 0, stride >= Int(width) * 4, pixels.count >= stride * Int(height) else {
+        // buffer must really be that long (checked without integer overflow).
+        let (rowBytes, rowOverflow) = Int(width).multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = stride.multipliedReportingOverflow(by: Int(height))
+        guard width > 0, height > 0, !rowOverflow, !totalOverflow,
+              stride >= rowBytes, pixels.count >= totalBytes else {
             throw ImageCoreError(status: Int32(PC_INVALID_ARGUMENT), message: statusMessage(Int32(PC_INVALID_ARGUMENT)))
         }
         var cEdit = edit.pcEdit

@@ -155,7 +155,10 @@ fn is_preview_jpeg(jpeg: &[u8]) -> bool {
             0xFF => { i += 1; continue; }                     // fill byte
             0x01 | 0xD0..=0xD7 => { i += 2; continue; }      // markers without a length
             0xC0..=0xC2 => return jpeg.get(i + 4) == Some(&8), // sample precision
-            0xC3..=0xCF | 0xD8..=0xDA => return false,         // other SOFs, SOI/EOI/SOS before a frame
+            // Other SOF markers (e.g. SOF3 lossless JPEG raw strips) and SOI/EOI/SOS
+            // before a frame are rejected. 0xC4 (DHT), 0xC8 (JPG) and 0xCC (DAC) are
+            // table/extension markers that real cameras commonly emit before SOF0.
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF | 0xD8..=0xDA => return false,
             _ => {}
         }
         let (Some(&hi), Some(&lo)) = (jpeg.get(i + 2), jpeg.get(i + 3)) else { return false };
@@ -242,11 +245,15 @@ impl Walker<'_> {
 
             match tag {
                 TAG_ORIENTATION => {
-                    // Only IFD0's orientation describes the RAW as a whole.
-                    if is_ifd0 && field_type == TYPE_SHORT && value_count == 1 {
-                        let value = read_u16(bytes, endian, value_at)?;
-                        if (1..=8).contains(&value) {
-                            orientation = Some(value as u8);
+                    // Only IFD0's orientation describes the RAW as a whole. Accept
+                    // both SHORT and LONG count-1, matching `jpeg::exif_facts`.
+                    if is_ifd0 {
+                        if let Some(value) =
+                            read_scalar(bytes, endian, value_at, field_type, value_count)
+                        {
+                            if (1..=8).contains(&value) {
+                                orientation = Some(value as u8);
+                            }
                         }
                     }
                 }

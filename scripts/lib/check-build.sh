@@ -69,7 +69,11 @@ compile_check() (
   local dest=$1 stamp=$1.key arg key previous= dir stage file
   local args=()
   shift
-  local inputs=("$ROOT/Package.swift")
+  local inputs=("$ROOT/Package.swift" "$ROOT/image-core/include/photocull_image.h"
+    "$ROOT/.build/image-core/lib/libphotocull_image.a")
+  if [[ "$dest" != "$IMAGE/libPhotoCullImage.a" && -f "$IMAGE/libPhotoCullImage.a.key" ]]; then
+    inputs+=("$IMAGE/libPhotoCullImage.a.key")
+  fi
   for arg in "$@"; do
     if [[ "$previous" == -I ]]; then
       inputs+=("$arg"/*.a.key)

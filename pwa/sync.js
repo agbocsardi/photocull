@@ -120,9 +120,9 @@ export class Sync {
             continue;
           }
           // 400/404: the session or stem is gone; replaying can never succeed.
-          await store.resolveSent(group);
+          const removed = await store.resolveSent(group);
           await this.refresh();
-          this.onDropped({ date, count: group.length, message: err.message });
+          this.onDropped({ date, count: group.length, message: err.message, removed });
         }
       }
       if (retry) this.schedule(this.nextDelay());

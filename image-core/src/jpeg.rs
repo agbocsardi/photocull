@@ -21,6 +21,7 @@ const ICC_PREFIX: &[u8] = b"ICC_PROFILE\0";
 /// TIFF field types whose single value fits inline in an entry.
 const TIFF_SHORT: u16 = 3;
 const TIFF_LONG: u16 = 4;
+const TIFF_IFD: u16 = 13;
 
 /// Facts a JPEG's markers give us.
 #[derive(Debug, Default)]
@@ -417,6 +418,19 @@ impl<'a> Tiff<'a> {
     fn inline_tag(&self, offset: usize, tag: u16) -> Option<u32> {
         self.inline_value(self.entry(offset, tag)?)
     }
+
+    /// An IFD pointer tag (LONG or TIFF-EP IFD type 13, count 1).
+    fn ifd_pointer(&self, offset: usize, tag: u16) -> Option<u32> {
+        let entry = self.entry(offset, tag)?;
+        let typ = self.u16(entry + 2)?;
+        if self.u32(entry + 4)? != 1 {
+            return None;
+        }
+        match typ {
+            TIFF_LONG | TIFF_IFD => self.u32(entry + 8),
+            _ => None,
+        }
+    }
 }
 
 /// The EXIF APP1 payload for an export of `width` x `height` pixels: the source
@@ -444,7 +458,7 @@ pub(crate) fn exported_exif(source: &[u8], width: u32, height: u32) -> Option<Ve
     rewrite_tag(&mut out, &tiff, ifd0, 0x0112, base, 1)?; // Orientation
     rewrite_tag(&mut out, &tiff, ifd0, 0x0100, base, width)?;
     rewrite_tag(&mut out, &tiff, ifd0, 0x0101, base, height)?;
-    if let Some(exif_ifd) = tiff.inline_tag(ifd0, 0x8769) {
+    if let Some(exif_ifd) = tiff.ifd_pointer(ifd0, 0x8769) {
         let exif_ifd = exif_ifd as usize;
         rewrite_tag(&mut out, &tiff, exif_ifd, 0xA002, base, width)?;
         rewrite_tag(&mut out, &tiff, exif_ifd, 0xA003, base, height)?;
@@ -453,8 +467,9 @@ pub(crate) fn exported_exif(source: &[u8], width: u32, height: u32) -> Option<Ve
     // Unlink IFD1 after zeroing what it points at: the thumbnail itself must not
     // survive in the file any more than a reference to it.
     // A zero link means there is no IFD1 (offset 0 would be the TIFF header).
+    let ifd0_end = next_ifd.checked_add(4)?;
     if let Some(ifd1) = tiff.u32(next_ifd).filter(|&offset| offset != 0) {
-        zero_thumbnail(&mut out, &tiff, ifd1 as usize, base);
+        zero_thumbnail(&mut out, &tiff, ifd1 as usize, base, ifd0, ifd0_end)?;
     }
     let link = base + next_ifd;
     out.get_mut(link..link + 4)?.fill(0);
@@ -509,9 +524,17 @@ fn rewrite_inline(
 }
 
 /// Zero the thumbnail bytes IFD1 references: the JPEGInterchangeFormat extent
-/// (0x0201/0x0202) or a single strip (0x0111/0x0117). Bounds-checked; an extent
-/// that points outside the payload zeroes nothing rather than failing the export.
-fn zero_thumbnail(out: &mut [u8], tiff: &Tiff, ifd1: usize, base: usize) {
+/// (0x0201/0x0202) or a single strip (0x0111/0x0117). Returns `None` (drop
+/// EXIF) if a non-empty thumbnail overlaps the TIFF header or IFD0; an extent
+/// pointing past the end of the payload zeroes nothing rather than failing.
+fn zero_thumbnail(
+    out: &mut [u8],
+    tiff: &Tiff,
+    ifd1: usize,
+    base: usize,
+    ifd0: usize,
+    ifd0_end: usize,
+) -> Option<()> {
     for (offset_tag, length_tag) in [(0x0201u16, 0x0202u16), (0x0111, 0x0117)] {
         let Some(start) = tiff.inline_tag(ifd1, offset_tag) else {
             continue;
@@ -519,17 +542,27 @@ fn zero_thumbnail(out: &mut [u8], tiff: &Tiff, ifd1: usize, base: usize) {
         let Some(length) = tiff.inline_tag(ifd1, length_tag) else {
             continue;
         };
-        let Some(from) = base.checked_add(start as usize) else {
-            return;
+        if length == 0 {
+            return Some(());
+        }
+        let start = start as usize;
+        let end = start.checked_add(length as usize)?;
+        // Never overwrite the 8-byte TIFF header or IFD0 (malformed EXIF).
+        if start < 8 || (start < ifd0_end && end > ifd0) {
+            return None;
+        }
+        let Some(from) = base.checked_add(start) else {
+            return Some(());
         };
-        let Some(to) = from.checked_add(length as usize) else {
-            return;
+        let Some(to) = base.checked_add(end) else {
+            return Some(());
         };
         if let Some(bytes) = out.get_mut(from..to) {
             bytes.fill(0);
         }
-        return;
+        return Some(());
     }
+    Some(())
 }
 
 // ---------------------------------------------------------------------------

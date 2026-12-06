@@ -173,23 +173,24 @@ public enum PreviewStore {
         lock.lock()
         defer { lock.unlock() }
 
-        if let dir = try existingCacheDirectory(cfg: cfg, date: date),
+        let dir = try existingCacheDirectory(cfg: cfg, date: date)
+        if let dir,
            let cachedETag = try cachedPreviewETag(in: dir, baseName: base, expected: stamp) {
             return (true, cachedETag)
         }
-        // A source already found unrenderable (CR3, ORF, a broken JPG) is not
-        // re-read: the PWA polls listings every few seconds and RAWs are large.
-        if let dir = try existingCacheDirectory(cfg: cfg, date: date),
+        // A source already found unrenderable (CR3, ORF, a broken JPG) is
+        // marked `.jpg.none` by `generate()` against its source stamp so we
+        // advertise `-pending` without touching the source again.
+        if let dir,
            try hasNoPreviewMarker(in: dir, baseName: base, expected: stamp) {
             return (false, "\(stamp.etag)-pending")
         }
-        // "Can this host make a preview?" is "does image-core recognise these
-        // bytes": the same test every platform, and the same one generation then
-        // relies on. A render that still fails is recorded and reported pending.
-        if allowGenerate, sourcePresent,
-           let loaded = try? readSource(at: source),
-           (try? ImageCore.probe(loaded.data)) != nil {
-            return (true, loaded.stamp.etag)
+        // Optimistic `fstatat`-only check: never read whole JPGs/RAWs into RAM
+        // on every 5 s listing poll. `generate()` probes and renders lazily on
+        // the first `GET /preview`, and writes `.jpg.none` (404 → `-pending`)
+        // if image-core cannot render the source.
+        if allowGenerate, sourcePresent {
+            return (true, stamp.etag)
         }
         return (false, "\(stamp.etag)-pending")
     }
@@ -629,12 +630,12 @@ public enum PreviewStore {
         let name = url.lastPathComponent
         try validate(name, name: "source")
         guard let parent = try openExistingDirectory(url.deletingLastPathComponent()) else {
-            throw PreviewError.sourceUnreadable(url.path)
+            throw PreviewError.sourceUnreadable(name)
         }
         var st = stat()
         guard fstatat(parent.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
               st.st_mode & S_IFMT == S_IFREG else {
-            throw PreviewError.sourceUnreadable(url.path)
+            throw PreviewError.sourceUnreadable(name)
         }
         return sourceStamp(from: st)
     }
@@ -649,18 +650,18 @@ public enum PreviewStore {
         let name = url.lastPathComponent
         try validate(name, name: "source")
         guard let parent = try openExistingDirectory(url.deletingLastPathComponent()) else {
-            throw PreviewError.sourceUnreadable(url.path)
+            throw PreviewError.sourceUnreadable(name)
         }
         let fd = openat(parent.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
-            throw PreviewError.sourceUnreadable(url.path)
+            throw PreviewError.sourceUnreadable(name)
         }
         defer { close(fd) }
         var before = stat()
         guard fstat(fd, &before) == 0,
               before.st_mode & S_IFMT == S_IFREG,
               Int64(before.st_size) <= SyncStore.maxFileBytes else {
-            throw PreviewError.sourceUnreadable(url.path)
+            throw PreviewError.sourceUnreadable(name)
         }
         var data = Data()
         if before.st_size > 0 && before.st_size <= 64 * 1024 * 1024 {
@@ -671,18 +672,18 @@ public enum PreviewStore {
             let n = read(fd, &buffer, buffer.count)
             if n < 0 {
                 if errno == EINTR { continue }
-                throw PreviewError.sourceUnreadable(url.path)
+                throw PreviewError.sourceUnreadable(name)
             }
             if n == 0 { break }
             guard Int64(data.count + n) <= SyncStore.maxFileBytes else {
-                throw PreviewError.sourceUnreadable(url.path)
+                throw PreviewError.sourceUnreadable(name)
             }
             data.append(contentsOf: buffer.prefix(n))
         }
         var after = stat()
         guard fstat(fd, &after) == 0,
               FinalizeIdentity(before) == FinalizeIdentity(after) else {
-            throw PreviewError.sourceUnreadable(url.path)
+            throw PreviewError.sourceUnreadable(name)
         }
         return (sourceStamp(from: before), data)
     }

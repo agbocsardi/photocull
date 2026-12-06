@@ -11,7 +11,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # Vendored libjpeg-turbo, built from source and linked statically (needs cmake; nasm on x86_64).
-turbojpeg = { version = "1.5", default-features = false, features = ["cmake"] }
+turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "require-simd"] }
 fast_image_resize = "6.2"
 # Pure-Rust libm: trigonometry must not depend on the platform libm (docs §5).
 libm = "0.2"

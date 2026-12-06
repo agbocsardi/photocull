@@ -209,9 +209,11 @@ fn srgb_decode(encoded: f64) -> f64 {
 /// only add quantisation noise: both the colourants and the tone curves match.
 /// The description text is deliberately ignored ("linear sRGB", "e-sRGB").
 fn is_srgb(colorants: &[[f64; 3]; 3], trc: &[Curve; 3]) -> bool {
-    for (have, want) in colorants.iter().zip(SRGB_TO_XYZ_D50.iter()) {
-        for i in 0..3 {
-            if libm::fabs(have[i] - want[i]) > 0.003 {
+    // `colorants` is indexed `[channel][axis]` (`[rXYZ, gXYZ, bXYZ]`), while
+    // `SRGB_TO_XYZ_D50` is row-major `[axis][channel]`.
+    for channel in 0..3 {
+        for axis in 0..3 {
+            if libm::fabs(colorants[channel][axis] - SRGB_TO_XYZ_D50[axis][channel]) > 0.003 {
                 return false;
             }
         }

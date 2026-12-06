@@ -178,7 +178,7 @@ macOS-only.
   and the same render `ImmichEdits.render` writes (the server's Finalize moves originals only).
 - `coverScale(width:height:degrees:)`: the core's `ImageCore.coverScale`. The GPU live
   tilt (`ImagePane.liveTiltImage`), the crop overlay and the exporter share it.
-- `load(url:/data:maxPixel:)`: `CGImageSourceCreateThumbnailAtIndex` with
+- `load(url:maxPixel:)`: `CGImageSourceCreateThumbnailAtIndex` with
   `kCGImageSourceCreateThumbnailFromImageAlways: true`,
   `kCGImageSourceThumbnailMaxPixelSize: maxPixel`,
   `kCGImageSourceCreateThumbnailWithTransform: true` (this applies EXIF orientation),
@@ -194,8 +194,8 @@ macOS-only.
   5 transpose, 6 rotate 90 CW, 7 transverse, 8 rotate 90 CCW).
 - `rotateQuarter`, `rotateToFill`: the CPU display helpers over those primitives
   (`EditRenderer` renders through the core instead).
-- `encodeJPEG`, `canDecode`, `writeJPEG`: `CGImageDestination`; used by the Mac's
-  preview store and the synthetic checks.
+- `writeJPEG`: `CGImageDestination`; used by the synthetic checks (`PreviewStore`
+  and `ImagePipeline.export` both encode through `image-core`).
 - `ImageCache`: LRU, capacity-bounded, `NSLock`-protected.
 
 ## Test expectations
