@@ -144,7 +144,7 @@ public enum ServerFinalize {
             // §7: a date is finished arriving when every declared file is
             // `complete`, except that RAW. Moving a half-synced session would
             // archive a subset and delete the sidecar decisions for the rest.
-            let arriving = try SyncStore.arrivingFiles(cfg: cfg, date: date,
+            let arriving = try SyncStore.arrivingFiles(cfg: cfg, date: date, manifest: manifest,
                                                        skippingRAWsOf: rejected)
             guard arriving.isEmpty else {
                 throw ServerFinalizeRefusal.stillArriving("\(arriving.count) file(s) still arriving "
