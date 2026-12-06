@@ -15,14 +15,14 @@ libraries only.
   `linkedLibrary("photocull_image")` plus `-L` pointing at the cargo output.
 
 ## Phase 1 — core and plumbing (parallel)
-- [ ] P1-jpeg: `src/jpeg.rs` (TurboJPEG decode with a fixed DCT-scaling rule, encode,
+- [x] P1-jpeg: `src/jpeg.rs` (TurboJPEG decode with a fixed DCT-scaling rule, encode,
   APP1/APP2 parsing: orientation, ICC reassembly, Adobe RGB hint, EXIF rewrite with
   Orientation = 1 and the thumbnail dropped), `probe`, `preview` (orientation remap,
   Lanczos3, sRGB), and `color.rs` (fixed-point matrix/TRC → sRGB)
-- [ ] P1-geometry: `src/geometry.rs` — `crop_rect` (ImagePipeline.crop rounding), fused
+- [x] P1-geometry: `src/geometry.rs` — `crop_rect` (ImagePipeline.crop rounding), fused
   sampler (EXIF orientation → quarter turns → tilt rotate-to-fill → crop; bilinear,
   8-bit fixed-point weights; matrix quantized to 2⁻²⁰) on RGB8/RGBA8 buffers, `render_rgba`
-- [ ] P1-raw: `src/raw.rs` — RAF header plus TIFF IFD walk (IFD0 chain, SubIFDs, EXIF
+- [x] P1-raw: `src/raw.rs` — RAF header plus TIFF IFD walk (IFD0 chain, SubIFDs, EXIF
   IFD, 0x0201/0x0202, RW2 0x002E, Compression 6/7 strips), largest candidate, IFD0
   orientation, bounds-checked and capped
 - [ ] P1-plumbing: `scripts/build-image-core.sh` (host / universal macOS / Linux),
@@ -70,3 +70,10 @@ libraries only.
   written; live-data find empty). Later briefs forbid reading ~/Pictures at all.
 - P1-jpeg done (`d4220c9`), in review. Planned tweak: DCT-scaling rule to "scaled long
   edge >= max_edge" so 24 MP previews take the ½-scale fast path.
+- P1-geometry merged (`ca73e1d`): tilt valid at exactly ±45 (the slider reaches it),
+  CropRect doc says turned+tilted frame. P1-jpeg merged (`2509aa0`): DCT rule changed to
+  "scaled long edge >= target" (24 MP preview 130 ms incl. decode/resize/encode),
+  colorimetric-only sRGB detection, RAW orientation only when the embedded JPEG has no tag,
+  oversize ICC/EXIF dropped not truncated. P2-render launched. Found by P1-plumbing:
+  the runtime image lacks libcurl, so photocull-serve cannot start (pre-existing since the
+  Immich hand-off); fix on the plumbing merge.
