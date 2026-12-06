@@ -228,6 +228,24 @@ event: bump `PreviewStore.formatVersion` and the render version, then regenerate
 golden. If the owner prefers, the alternative is a perceptual-diff check (e.g. SSIM ≥
 0.995) against ImageIO output, which is weaker but tolerates library updates.
 
+**The golden check (approved, owner decision 4).** `image-core/examples/golden.rs` builds
+every input in code — JPEGs at a few sizes with each EXIF orientation and odd edges, a
+Display P3 ICC source (its profile bytes are built there too), an Adobe RGB
+(InteropIndex "R03") source, and RAF/DNG/RW2-shaped containers whose embedded preview it
+must pick — then hashes the output of `probe`, `preview` (2048 and 256), `render` (each
+quarter turn, ±3.5°, ±45°, a crop, crop+tilt+turn, and every EXIF orientation through all
+three stages), `render_rgba`, `crop_rect` and `cover_scale` with SHA-256. The hashes are
+committed in `image-core/golden.txt`, and the check reads and writes nothing else.
+
+- `scripts/check-image-core.sh` checks it (needs cargo + cmake, nasm on x86_64).
+- `cargo run --release --locked --manifest-path image-core/Cargo.toml --example golden --
+  --write image-core/golden.txt` regenerates it.
+- **Any change to `golden.txt` requires a `RENDER_VERSION` bump**, in a commit that says
+  why the bytes changed. The check also renders a few tilt cases through 1, 3 and 7 bands
+  and fails if the bytes differ, so a thread count can never change an output.
+- The file is byte-identical on arm64 macOS, arm64 Linux (the pinned Debian container)
+  and x86_64 (Rosetta), which is what makes it an alarm rather than a formality.
+
 **Existing artefacts:**
 
 | Artefact | What happens |

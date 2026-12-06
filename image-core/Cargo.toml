@@ -16,6 +16,10 @@ fast_image_resize = "6.2"
 # Pure-Rust libm: trigonometry must not depend on the platform libm (docs §5).
 libm = "0.2"
 
+[dev-dependencies]
+# SHA-256 for the golden-hash check (`examples/golden.rs`); examples may use dev-deps.
+sha2 = "0.10"
+
 [profile.release]
 opt-level = 3
 panic = "unwind"
