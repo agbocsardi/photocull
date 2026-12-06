@@ -466,17 +466,18 @@ verified copy.
 
 ### Edited keepers travel through the server
 
-A home-server owner finalizes on the server, which has no ImageIO and never
-receives crop or tilt (§3). So a cropped, tilted or rotated keeper is rendered
-on the Mac during the same sync pass, uploaded to the server, and uploaded from
-there to Immich after the server's Finalize (§9):
+A home-server owner finalizes on the server, which never receives crop or tilt
+(§3) and, while the edit contract is still Mac-side, does not render edits
+itself. So a cropped, tilted or rotated keeper is rendered on the Mac during
+the same sync pass, uploaded to the server, and uploaded from there to Immich
+after the server's Finalize (§9):
 
 - **What the Mac renders.** For every photo the manifest declares with a JPG,
   whose local sidecar decision is not `reject` and whose edit is not the
   identity (non-full-frame crop, non-zero tilt, non-zero rotation), the pass
   renders `<parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg`
-  through the Mac's own `ImmichEdits`/`ImagePipeline.export` path at
-  `ImagePipeline.exportQuality` — the same render §10 uploads directly. A
+  through `ImmichEdits`/`ImagePipeline.export` — image-core's q95 export, the
+  same bytes the server would write and the same render §10 uploads directly. A
   RAW-only stem has no decodable source and is skipped, a render for a photo
   that is not a keeper is never made, and a stem longer than 246 UTF-8 bytes is
   skipped because `<STEM>-edit.jpg` would exceed the host's 255-byte file-name
@@ -484,7 +485,9 @@ there to Immich after the server's Finalize (§9):
 - **Re-render only on a change.** The pass keeps a cheap fingerprint per date in
   `<parent of inbox>/.photocull-sync/<digest>/<date>.edits.json`: the crop
   values, tilt and quarter turns plus the source JPG's size and modification
-  time. A stem whose fingerprint is unchanged and that the host's `edits` list
+  time and image-core's `renderVersion` (a version bump re-renders every pending
+  edit once, so a stored render never survives a pipeline change). A stem whose
+  fingerprint is unchanged and that the host's `edits` list
   still names is neither re-rendered nor re-sent, so a pass with nothing new
   only scans the folder and sidecar (`ImmichEdits.plan`), stats the planned
   sources and sweeps leftover temporary files (`ImmichEdits.prepare`) — no
@@ -638,9 +641,11 @@ What moves, where, and with what guarantees:
   removes it after every asset of the date was confirmed or the date was
   dropped, and a host with no hand-off deletes it here. It is derived data
   either way — losing it costs the edited copy, never a photo.
-- No crop, tilt or rotation is rendered, and no `dump`/exports are written: that
-  needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. The Mac does render
-  edited keepers, but before upload — during its §7 sync pass, never here.
+- No crop, tilt or rotation is rendered, and no `dump`/exports are written. That
+  is a policy choice, not a platform limit: rendering is portable (`ImagePipeline`
+  calls image-core on Linux too, §8 of CORE-SPEC.md), but the server's Finalize
+  runs `.original` with no dump, so keepers keep their own bytes. The Mac does
+  render edited keepers, but before upload — during its §7 sync pass, never here.
   Nothing deletes or evicts Mac files here, and nothing deletes
   `archive/<date>/` either: those keepers are the durable second copy, and §9
   only reads them.
@@ -845,10 +850,10 @@ photo that will be archived (the Mac rule archives keep and undecided; only
 rejects are excluded) and whose crop is not full-frame, tilt is non-zero or
 rotation is non-zero. Only JPG pairs can be rendered: a RAW-only stem has no
 decodable source, so its original uploads without an edit. Each job goes through
-the same `ImagePipeline.export` Finalize uses for `.applyCrop` dump output (the
-same order: rotate, tilt, crop) at `ImagePipeline.exportQuality` — one constant
-shared with Finalize, so the render is that export rather than a second
-interpretation of it — into
+the same `ImagePipeline.export` Finalize uses for `.applyCrop` dump output: the
+same core call (order: rotate, tilt, crop), the same q95 encode and the same
+EXIF policy, so the render is that export rather than a second interpretation of
+it — into
 
     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
 

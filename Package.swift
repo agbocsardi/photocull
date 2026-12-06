@@ -7,7 +7,7 @@ import PackageDescription
 let appProducts: [Product] = [.executable(name: "PhotoCull", targets: ["PhotoCullApp"])]
 let appTargets: [Target] = [
     .executableTarget(name: "PhotoCullApp",
-                      dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullImmich"],
+                      dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullImmich", "PhotoCullImage"],
                       swiftSettings: [.swiftLanguageMode(.v5)]),
 ]
 #else
@@ -85,7 +85,7 @@ let package = Package(
         // The host: a library behind the HTTP API. Kept out of PhotoCullServer so
         // the server stays usable by a headless host.
         .target(name: "PhotoCullHost",
-                dependencies: ["PhotoCullCore", "PhotoCullServer"],
+                dependencies: ["PhotoCullCore", "PhotoCullServer", "PhotoCullImage"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         // Immich's upload API for the later server-side Finalize hand-off:
         // ping and one streamed multipart upload. Deliberately free of

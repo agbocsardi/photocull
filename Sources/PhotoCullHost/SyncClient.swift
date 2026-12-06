@@ -3,6 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import PhotoCullCore
+import PhotoCullImage
 import PhotoCullServer
 
 /// One Mac → server pass. The app runs this at utility priority, never on the UI actor.
@@ -330,14 +331,17 @@ public struct SyncClient: Sendable {
 
     // MARK: - Rendered edited keepers (§7)
 
-    /// What a cached render is still current for: the edit itself plus the
-    /// source JPG's size and modification time. Any change re-renders.
+    /// What a cached render is still current for: the edit itself, the source
+    /// JPG's size and modification time, and image-core's `renderVersion`. A
+    /// version bump re-renders every pending edit once, so a stored render is
+    /// never left behind the pipeline that now writes exports.
     private struct EditFingerprint: Codable, Equatable {
         var crop: [Double]?
         var tilt: Double
         var turns: Int
         var sourceSize: Int64
         var sourceMtimeNs: Int64
+        var renderVersion: UInt32
     }
 
     /// Renders and uploads one date's edited keepers, and withdraws the ones
@@ -382,7 +386,8 @@ public struct SyncClient: Sendable {
             }
             let fingerprint = EditFingerprint(crop: job.crop.map { [$0.x, $0.y, $0.w, $0.h] },
                                               tilt: job.tilt, turns: job.quarterTurns,
-                                              sourceSize: stamp.size, sourceMtimeNs: stamp.mtimeNs)
+                                              sourceSize: stamp.size, sourceMtimeNs: stamp.mtimeNs,
+                                              renderVersion: ImageCore.renderVersion)
             wanted[job.stem] = (job, fingerprint)
         }
         let route = ["api", "sync", "sessions", date, "edits"]

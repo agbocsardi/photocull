@@ -113,15 +113,15 @@ func suiteRotation() throws {
     }
 
     let outQ = tmp.appendingPathComponent("outQ.JPG")
-    try ImagePipeline.export(src: src, crop: nil, to: outQ, quality: 0.9, quarterTurns: 1)
+    try ImagePipeline.export(src: src, crop: nil, to: outQ, quarterTurns: 1)
     check(dims(outQ) == (20, 40), "exported quarter turn swaps dimensions, got \(dims(outQ))")
 
     let outT = tmp.appendingPathComponent("outT.JPG")
-    try ImagePipeline.export(src: src, crop: nil, to: outT, quality: 0.9, tilt: 5)
+    try ImagePipeline.export(src: src, crop: nil, to: outT, tilt: 5)
     check(dims(outT) == (40, 20), "exported tilt keeps dimensions, got \(dims(outT))")
 
     let outNone = tmp.appendingPathComponent("outNone.JPG")
-    try ImagePipeline.export(src: src, crop: nil, to: outNone, quality: 0.9)
+    try ImagePipeline.export(src: src, crop: nil, to: outNone)
     check(fm.contentsEqual(atPath: src.path, andPath: outNone.path),
           "no edits → bytes copied unchanged")
 }

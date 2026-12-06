@@ -46,12 +46,12 @@ scratch crate outside the repository.
 | `ImagePipeline.rotateQuarter` / `applyOrientation` | `CGContext` + affine, `interpolationQuality = .none` | Lossless quarter turns and flips; RGBA premultiplied in the source colour space. | Exact (a pure pixel shuffle). |
 | `ImagePipeline.coverScale` | Swift math | Scale so a rotated canvas stays covered. Shared with the GPU live-tilt view (`ImagePane.liveTiltImage`). | **Exact formula** (the editor overlay depends on it). |
 | `ImagePipeline.rotateToFill` | `CGContext.rotate/scale/draw`, default interpolation | Tilt about the centre, scaled up by `coverScale`, same canvas size, source colour space. | Geometry exact. Interpolation may change (tilt always magnifies, so bilinear is enough). |
-| `ImagePipeline.export` | the above + `writeJPEG` | Order: quarter turns → tilt → crop → JPEG at `exportQuality` 0.9. With no edit, a byte copy. Used by Finalize `.applyCrop` and `ImmichEdits.render` (Mac, and the Mac-rendered server edits in §7 of REMOTE-CULL). | Order and geometry exact; byte copy when there is no edit. |
+| `ImagePipeline.export` | the above + `writeJPEG` *(now `ImageCore.render`, q95)* | Order: quarter turns → tilt → crop → JPEG at `exportQuality` 0.9. With no edit, a byte copy. Used by Finalize `.applyCrop` and `ImmichEdits.render` (Mac, and the Mac-rendered server edits in §7 of REMOTE-CULL). | Order and geometry exact; byte copy when there is no edit. |
 | `ImagePipeline.encodeJPEG` / `writeJPEG` | `CGImageDestination`, `LossyCompressionQuality` | JPEG encode. **Metadata: none is copied** (verified: DateTimeOriginal, Make and Orientation are all absent from today's edited export). The **ICC profile is kept** (a Display P3 source stays P3). | Owner decision (§7 Q2). Proposal: keep the ICC and carry EXIF with orientation reset to 1. |
 | `PreviewStore.generate` + `sRGB()` | `load(data:)` at 2048, then a `CGContext` redraw into sRGB when the source is not sRGB, quality 0.8 | Remote-cull previews: long edge ≤ 2048, orientation applied, no edits, sRGB, `formatVersion = 1`. Mac only; Linux serves cached or uploaded previews. | 2048 rule, orientation, sRGB, the cache/ETag/stamp machinery. The pixels can change (bump `formatVersion`). |
 | `PreviewStore.previewStatus` | `ImagePipeline.canDecode` (64 px decode) | "Can this host make a preview?" | Semantics only. |
 | `ExifReader` (`Exif.swift`) | `CGImageSourceCopyPropertiesAtIndex` | Inspector fields, orientation, and **`captureDate` for Ingest date folders**. Linux: file size only. | `captureDate` must agree exactly with today's (it names folders). Ingest is Mac-only, so keep ImageIO there. |
-| `EditRenderer` (App) | `rotateQuarter`, `rotateToFill`, `crop` on the displayed image | "Exact pipeline" preview of the edit at **display resolution** (not full-size). | Geometry matches the export. Pixels can only match at the same input resolution (§5). |
+| `EditRenderer` (App) | `rotateQuarter`, `rotateToFill`, `crop` on the displayed image *(now `ImageCore.renderRGBA`)* | "Exact pipeline" preview of the edit at **display resolution** (not full-size). | Geometry matches the export. Pixels can only match at the same input resolution (§5). |
 | `RemoteCullSupport.QRCode` | CoreImage `CIQRCodeGenerator` | Pairing QR. | Unrelated. Keep. |
 | Tests/Harness | `CGContext`, `CGImageDestination` | The synthetic fixture `20240503-DSCF2771.jpeg` (2048×1365, Fuji EXIF) and pattern images. | The repo ships **no fixture image files**; every check generates its own images. |
 
@@ -451,6 +451,13 @@ ImageIO 0.8 sits near turbo q92–95, and ImageIO 0.9 near q95. Chroma 4:4:4 add
 
 The quality constants live in the core (`PreviewQuality`, `ExportQuality`), not in
 Swift, so every host uses the same values.
+
+### Accepted limitations
+
+- **CMYK/YCCK JPEGs** are not decoded (`Unsupported`): they get no preview, and an
+  edited CMYK keeper fails its export. ImageIO handled them; cameras never write them.
+- **Adobe RGB by EXIF hint only** (no ICC): previews convert, exports keep the pixels
+  unconverted with no profile (§5 rule 5), as the ImageIO export did.
 
 ### RAW-only previews
 

@@ -4,10 +4,6 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
-#if canImport(ImageIO)
-import CoreGraphics
-#endif
-
 // ImmichEdits.swift — the rendered "edited keeper" copies the Mac app's Immich
 // hand-off uploads beside the archived originals (docs/REMOTE-CULL.md §10).
 //
@@ -25,12 +21,6 @@ import CoreGraphics
 public enum ImmichEdits {
     /// `<parent of inbox>/.photocull-immich-renders`.
     public static let folderName = ".photocull-immich-renders"
-    #if canImport(ImageIO)
-    /// Finalize's own export quality: the render must stay the edited keeper's
-    /// exported copy, not a second interpretation of it. Same constant Finalize's
-    /// `.applyCrop` dump output uses.
-    public static let quality = ImagePipeline.exportQuality
-    #endif
 
     /// One keeper that needs a rendered copy.
     public struct Job: Sendable, Equatable {
@@ -56,7 +46,6 @@ public enum ImmichEdits {
 
     public enum EditError: Error, LocalizedError, Equatable {
         case unsafePath(String)
-        case unsupportedPlatform
         /// A render could not be given its archive name; it was dropped rather
         /// than left on a stem Finalize may have reused for another photo.
         case cannotName(String)
@@ -64,7 +53,6 @@ public enum ImmichEdits {
         public var errorDescription: String? {
             switch self {
             case .unsafePath(let detail): return "Immich edits: unsafe cache path — \(detail)"
-            case .unsupportedPlatform: return "Immich edits: editing is unsupported on this platform"
             case .cannotName(let detail): return "Immich edits: could not name a render — \(detail)"
             }
         }
@@ -145,13 +133,8 @@ public enum ImmichEdits {
         let temporaryName = ".tmp-" + UUID().uuidString + ".jpg"
         let temporary = folder.appendingPathComponent(temporaryName)
         defer { _ = try? FileManager.default.removeItem(at: temporary) }
-        #if canImport(ImageIO)
         try ImagePipeline.export(src: job.source, crop: job.crop, to: temporary,
-                                 quality: quality, tilt: job.tilt,
-                                 quarterTurns: job.quarterTurns)
-        #else
-        throw EditError.unsupportedPlatform
-        #endif
+                                 tilt: job.tilt, quarterTurns: job.quarterTurns)
         try directory.verifyVisible()
         // Replaces an existing render of the same stem atomically: the upload
         // pass never sees the file missing or half-written.

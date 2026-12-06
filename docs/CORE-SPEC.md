@@ -129,7 +129,8 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 3. Otherwise (keep **or** undecided) → archive `jpg` and `raw` into
    `cfg.paths.archive/{date}/`, and when `dump == true` write the JPG into the dump
    folder. With `.original` copy bytes; with `.applyCrop` and a non-full-frame crop,
-   write a re-encoded cropped JPEG via `ImagePipeline.export` and count it in `cropped`.
+   write a re-encoded cropped JPEG via `ImagePipeline.export` (image-core, so a Linux
+   host renders the same bytes) and count it in `cropped`.
 4. Orphan RAWs → archive, whatever their decision. (A host may opt in to sending a
    RAW-only stem decided `reject` to its trash seam instead; the Mac never does.)
 5. `FinalizeHooks.allMoved` runs once every move succeeded, before the cleanup below;
@@ -161,21 +162,40 @@ sorted first date for one date, else `"<first> to <last>"`.
 
 ## 8. Image pipeline (`ImagePipeline.swift`)
 
-- `load`: `CGImageSourceCreateThumbnailAtIndex` with
+The file has two halves. The portable half (`export`, `coverScale`) compiles and runs
+on every host and calls image-core (`PhotoCullImage`, docs/IMAGE-PIPELINE.md §4); the
+rest is ImageIO/CoreGraphics display machinery, behind `#if canImport(ImageIO)` and
+macOS-only.
+
+- `export(src:crop:to:tilt:quarterTurns:)`: nil or full-frame crop and a zero tilt and
+  rotation → byte copy (`FileManager.copyItem`). Otherwise read the source bytes, hand
+  them with the edit to `ImageCore.render`, and write the returned JPEG to `dst`.
+  Order: quarter turns → tilt → crop. Quality and the metadata policy are the core's,
+  not Swift's: exports are q95 4:2:0, EXIF is carried with Orientation reset to 1 and
+  ImageWidth/ImageLength/PixelXDimension/PixelYDimension rewritten to the output size
+  (a thumbnail is dropped, and an EXIF that cannot be made truthful is dropped whole),
+  and the source ICC profile is copied verbatim. Byte-identical on macOS and Linux,
+  and the same render `ImmichEdits.render` writes (the server's Finalize moves originals only).
+- `coverScale(width:height:degrees:)`: the core's `ImageCore.coverScale`. The GPU live
+  tilt (`ImagePane.liveTiltImage`), the crop overlay and the exporter share it.
+- `load(url:/data:maxPixel:)`: `CGImageSourceCreateThumbnailAtIndex` with
   `kCGImageSourceCreateThumbnailFromImageAlways: true`,
   `kCGImageSourceThumbnailMaxPixelSize: maxPixel`,
   `kCGImageSourceCreateThumbnailWithTransform: true` (this applies EXIF orientation),
   `kCGImageSourceShouldCacheImmediately: true`.
 - `thumbnail`: same but allow `kCGImageSourceCreateThumbnailFromImageIfAbsent`.
+- `embeddedThumbnail`: only the embedded EXIF thumbnail, never a synthesized one.
 - `orientedPixelSize`: EXIF PixelWidth/PixelHeight swapped when orientation is 5...8.
 - `crop`: rect is normalized in oriented space with **origin top-left**; convert to
   CGImage pixel space (which is top-left origin for CGImage cropping with
   `cropping(to:)`) and guard against zero/out-of-range sizes. Full-frame → return input.
+  The display-resolution crop; the export uses the core's identical integer math.
 - `applyOrientation`: the 8 EXIF cases (1 none, 2 flip H, 3 rotate 180, 4 flip V,
   5 transpose, 6 rotate 90 CW, 7 transverse, 8 rotate 90 CCW).
-- `writeJPEG`: `CGImageDestinationCreateWithURL` with `kUTTypeJPEG`/`UTType.jpeg.identifier`.
-- `export`: nil or full-frame crop → byte copy (`FileManager.copyItem`); else decode at
-  full resolution, crop, write JPEG at the given quality.
+- `rotateQuarter`, `rotateToFill`: the CPU display helpers over those primitives
+  (`EditRenderer` renders through the core instead).
+- `encodeJPEG`, `canDecode`, `writeJPEG`: `CGImageDestination`; used by the Mac's
+  preview store and the synthetic checks.
 - `ImageCache`: LRU, capacity-bounded, `NSLock`-protected.
 
 ## Test expectations

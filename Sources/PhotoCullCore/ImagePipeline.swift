@@ -1,13 +1,66 @@
-#if canImport(ImageIO)
 import Foundation
+import PhotoCullImage
+
+// ImagePipeline.swift — the edited export and the shared geometry.
+//
+// This part is portable (docs/IMAGE-PIPELINE.md §7c): Finalize's `.applyCrop`
+// dump output and the Immich render of an edited keeper (Mac-made, or synced
+// to the server) all call image-core, so every host writes the same bytes at the
+// same quality (q95, docs §8). The ImageIO display helpers below stay on macOS.
+
+public enum ImagePipeline {
+    /// Read `src`, apply `quarterTurns`, then `tilt`, then `crop` (whichever are
+    /// set), and write the core's JPEG to `dst`. When nothing is set, the file
+    /// bytes are copied unchanged. This is the single edit pipeline the editor
+    /// preview also renders, so what you see while culling is what gets exported.
+    public static func export(src: URL, crop: CropRect?, to dst: URL,
+                              tilt: Double = 0, quarterTurns: Int = 0) throws {
+        let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
+        guard edited else {
+            try FileManager.default.copyItem(at: src, to: dst)
+            return
+        }
+        // Bytes in, bytes out: Finalize verifies the source's identity before
+        // and after this call, so the path read is the one it already resolved.
+        let source = try Data(contentsOf: src)
+        let edit = Edit(quarterTurns: Int32(quarterTurns), tiltDegrees: tilt,
+                        crop: crop.flatMap {
+                            $0.isFullFrame ? nil : Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                        })
+        let rendered: Data
+        do { rendered = try ImageCore.render(source, edit: edit) }
+        catch { throw pipelineError("could not render \(src.path): \(error)") }
+        // Atomic = temp file + rename in the destination folder: a symlink
+        // planted at `dst` is replaced, never written through, and a failed
+        // write leaves no partial file (the old ImageIO writer behaved the same).
+        try rendered.write(to: dst, options: .atomic)
+    }
+
+    /// The scale factor that keeps a `width` × `height` canvas covered when
+    /// its content is rotated by `degrees` about the center. Single-sourced
+    /// with the core, so the GPU live-tilt view, the editor overlay and the
+    /// exporter render the exact same normalized geometry.
+    public static func coverScale(width: Double, height: Double, degrees: Double) -> Double {
+        ImageCore.coverScale(width, height, degrees)
+    }
+
+    /// A pipeline failure with a caller-readable message (ImageCoreError is not
+    /// a LocalizedError, and Finalize surfaces `localizedDescription`).
+    static func pipelineError(_ msg: String) -> NSError {
+        NSError(domain: "PhotoCullCore.ImagePipeline", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+}
+
+#if canImport(ImageIO)
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-// ImagePipeline.swift — decode, downsample, orient, crop, encode.
-// ImageIO-backed: macOS only. A host without it serves cached previews only.
+// Display and inspection helpers: the Mac's interactive path only. A host
+// without ImageIO serves cached previews and renders edits through the core.
 
-public enum ImagePipeline {
+extension ImagePipeline {
     /// Decode `url` downsampled so the longest edge is <= `maxPixel`,
     /// with EXIF orientation already applied.
     public static func load(url: URL, maxPixel: Int) -> CGImage? {
@@ -131,40 +184,6 @@ public enum ImagePipeline {
         }
     }
 
-    /// Quality of every edited export: Finalize's `.applyCrop` dump output and
-    /// the Immich render of an edited keeper (`ImmichEdits`). One constant, so
-    /// "byte-identical to Finalize's export" holds by construction.
-    public static let exportQuality = 0.9
-
-    /// Read `src`, apply `quarterTurns` then `tilt` then `crop` (whichever are
-    /// set), write JPEG to `dst`. When nothing is set, copies the file bytes
-    /// unchanged. This is the single edit pipeline the preview also renders,
-    /// so what you see while culling is what gets exported.
-    public static func export(src: URL, crop: CropRect?, to dst: URL, quality: Double,
-                              tilt: Double = 0, quarterTurns: Int = 0) throws {
-        let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
-        guard edited else {
-            try FileManager.default.copyItem(at: src, to: dst)
-            return
-        }
-        guard let size = orientedPixelSize(url: src) else {
-            throw pipelineError("could not read dimensions of \(src.path)")
-        }
-        let maxPixel = max(size.width, size.height)
-        guard var image = load(url: src, maxPixel: maxPixel) else {
-            throw pipelineError("could not decode \(src.path)")
-        }
-        image = rotateQuarter(image, turns: quarterTurns)
-        image = rotateToFill(image, degrees: tilt)
-        if let crop, !crop.isFullFrame {
-            guard let cropped = ImagePipeline.crop(image, to: crop) else {
-                throw pipelineError("invalid crop rect \(crop)")
-            }
-            image = cropped
-        }
-        try writeJPEG(image, to: dst, quality: quality)
-    }
-
     /// Rotate `image` by quarter turns (1 = 90° clockwise on screen).
     /// Reuses the EXIF orientation machinery: rotating an upright image 90°
     /// CW on screen is the same pixel rearrangement as applying EXIF 6, etc.
@@ -175,17 +194,6 @@ public enum ImagePipeline {
         case 3: return applyOrientation(image, orientation: 8)
         default: return image
         }
-    }
-
-    /// The scale factor that keeps a `width` × `height` canvas covered when
-    /// its content is rotated by `degrees` about the center. Shared by the
-    /// CPU `rotateToFill` and the GPU live-tilt preview, so both paths render
-    /// the exact same normalized geometry.
-    public static func coverScale(width: Double, height: Double, degrees: Double) -> Double {
-        let theta = degrees * .pi / 180
-        let w = width, h = height
-        let c = abs(cos(theta)), s = abs(sin(theta))
-        return max((w * c + h * s) / w, (w * s + h * c) / h)
     }
 
     /// Rotate `image` by `degrees` (positive = clockwise on screen), scaling
@@ -252,11 +260,6 @@ public enum ImagePipeline {
         ctx.interpolationQuality = .none
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
         return ctx.makeImage() ?? image
-    }
-
-    static func pipelineError(_ msg: String) -> NSError {
-        NSError(domain: "PhotoCullCore.ImagePipeline", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: msg])
     }
 }
 

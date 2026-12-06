@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import CoreFoundation
 import PhotoCullCore
+import PhotoCullImage
 @testable import PhotoCullAppChecks
 
 private var checks = 0
@@ -29,11 +30,35 @@ private func bytes(_ image: CGImage) -> [UInt8] {
     return Array(UnsafeBufferPointer(start: ptr, count: CFDataGetLength(data)))
 }
 
-private func expected(_ source: CGImage, turns: Int, tilt: Double, crop: CropRect?) -> CGImage {
+/// The geometry reference the preview must still match: the app's CPU helpers
+/// give the dimensions and the colour space of the same edit.
+private func geometry(_ source: CGImage, turns: Int, tilt: Double, crop: CropRect?) -> CGImage {
     var result = ImagePipeline.rotateQuarter(source, turns: turns)
     if tilt != 0 { result = ImagePipeline.rotateToFill(result, degrees: tilt) }
     if let crop { result = ImagePipeline.crop(result, to: crop) ?? result }
     return result
+}
+
+/// The pixels the preview must be: image-core's fused sampler over the same
+/// packed RGBA8 buffer (the preview is that sampler, so this pins the
+/// CGImage -> buffer -> CGImage plumbing rather than duplicating geometry).
+private func coreReference(_ source: CGImage, turns: Int, tilt: Double, crop: CropRect?) -> CGImage {
+    let space = source.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
+    let width = source.width, height = source.height
+    let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                        bytesPerRow: width * 4, space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+    let edit = Edit(quarterTurns: Int32(((turns % 4) + 4) % 4), tiltDegrees: tilt,
+                    crop: crop.map { Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h) })
+    let pixels = try! ImageCore.renderRGBA(Data(bytes: ctx.data!, count: ctx.bytesPerRow * height),
+                                           width: UInt32(width), height: UInt32(height),
+                                           stride: ctx.bytesPerRow, edit: edit)
+    return CGImage(width: Int(pixels.width), height: Int(pixels.height), bitsPerComponent: 8,
+                   bitsPerPixel: 32, bytesPerRow: Int(pixels.width) * 4, space: space,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                   provider: CGDataProvider(data: pixels.data as CFData)!, decode: nil,
+                   shouldInterpolate: false, intent: .defaultIntent)!
 }
 
 private final class StageAffinity: @unchecked Sendable {
@@ -104,15 +129,33 @@ struct EditRenderingChecks {
                             try? await Task.sleep(for: .milliseconds(5))
                         }
                         guard let actual = renderer.ready?.image else { fatalError("render timed out") }
-                        let reference = expected(source, turns: turns, tilt: tilt, crop: crop)
+                        let reference = geometry(source, turns: turns, tilt: tilt, crop: crop)
                         check(actual.width == reference.width && actual.height == reference.height,
                               "dimensions \(spaceName) \(width)x\(height), turns=\(turns), tilt=\(tilt)")
                         check(actual.colorSpace?.name == reference.colorSpace?.name, "color profile retained")
-                        check(bytes(actual) == bytes(reference), "pixels match existing pipeline")
+                        check(bytes(actual) == bytes(coreReference(source, turns: turns, tilt: tilt, crop: crop)),
+                              "pixels are the core's render of the same edit")
                     }
                 }
             }
         }
+
+        // A grayscale display image (monochrome JPEG) renders in sRGB instead of
+        // failing: an RGBA8 buffer cannot live in a gray colour space.
+        let grayCtx = CGContext(data: nil, width: 21, height: 13, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        grayCtx.setFillColor(gray: 0.4, alpha: 1)
+        grayCtx.fill(CGRect(x: 0, y: 0, width: 21, height: 13))
+        let gray = grayCtx.makeImage()!
+        let grayKey = EditRenderKey(source: gray, url: nil, quarterTurns: 1, cpuTilt: 2,
+                                    crop: CropRect(x: 0.1, y: 0.1, w: 0.8, h: 0.8))
+        let grayRenderer = EditRenderer()
+        grayRenderer.submit(EditRenderRequest(key: grayKey, source: gray))
+        let grayDeadline = ContinuousClock.now + .seconds(5)
+        while grayRenderer.ready?.key != grayKey && ContinuousClock.now < grayDeadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        check(grayRenderer.ready?.image.colorSpace?.model == .rgb, "grayscale source renders (in sRGB)")
 
         let src = image(width: 8, height: 5, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
         let idle = EditRenderKey(source: src, url: URL(fileURLWithPath: "/a"), quarterTurns: 0,
@@ -135,8 +178,8 @@ struct EditRenderingChecks {
         }
         check(actualRenderer.ready?.key == actualKey, "default renderer completed")
         check(actualRenderer.ready?.source === src, "ready result retains its identified source")
-        check(affinity.snapshot.map(\.0) == ["quarter", "tilt", "crop"],
-              "affinity observed in each actual default transform stage")
+        check(affinity.snapshot.map(\.0) == ["render"],
+              "affinity observed at the core render stage")
         check(affinity.snapshot.allSatisfy { !$0.1 }, "all actual transform stages run off main thread")
 
         let gate = Gate()
