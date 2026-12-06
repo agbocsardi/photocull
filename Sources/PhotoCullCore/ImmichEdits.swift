@@ -18,8 +18,9 @@ import CoreGraphics
 //     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
 //
 // The render is what reaches Immich as that photo's JPG, under the archived
-// JPG's own name, so the archive's original JPG stays the only full copy and
-// Immich gets one JPG per photo rather than a second edited one.
+// JPG's own name, so Immich gets one JPG per photo rather than a second edited
+// one. A keeper with a RAW is archived as this same render (`CORE-SPEC.md` §7):
+// the archive holds the edit, and the RAW its original pixels.
 //
 // The dot-folder is the same shape as `.photocull-previews/` and
 // `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and

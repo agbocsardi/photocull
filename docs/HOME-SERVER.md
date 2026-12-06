@@ -158,18 +158,28 @@ curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
   "http://127.0.0.1:$PORT/api/sessions/2026-11-20/finalize"
 ```
 
-Keepers move byte for byte to `archive/<date>/`, rejects and their RAWs (a
-rejected RAW-only stem included) to `trash/<date>/`, and the emptied session
-folder with its `.photocull.json` goes away along with that date's
-`.photocull-incoming/` and `.photocull-previews/` folders. The route is a 409
+Keepers move to `archive/<date>/`, rejects and their RAWs (a rejected RAW-only
+stem included) to `trash/<date>/`, and the emptied session folder with its
+`.photocull.json` goes away along with that date's `.photocull-incoming/` and
+`.photocull-previews/` folders. An **edited keeper with a RAW** (the Mac
+cropped, tilted or rotated it and uploaded its render under
+`.photocull-edits/<date>/`, §7 of
+[REMOTE-CULL.md](REMOTE-CULL.md#7-mac--server-upload)) is archived as that
+render under the original JPG's name, and its uncropped original JPG goes to
+`trash/<date>/` with the rejects — the RAW is the untouched copy. A render that
+is missing, unreadable or older than the session's last rotation is refused: the
+original JPG is archived instead, and the server logs the reason and how many
+keepers kept their original. A JPG-only edited
+keeper always keeps its original. The route is a 409
 while any photo is still undecided, while the date is still syncing (§7: every
 declared file it still requires must be `complete`; the RAW of a photo rejected
 on the server is excused (see
 [REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)), or when a
-destination name is taken, in `archive/<date>/` or in `trash/<date>/`; it never
-renders crops, tilt or rotation — that needs macOS, so edited keepers stay a
-Mac-side job. The date is then recorded in `.photocull-finalized/` beside the
-inbox as soon as the last photo has moved, so the Mac's later upload passes skip
+destination name is taken, in `archive/<date>/` or in `trash/<date>/`. It
+renders nothing itself — editing needs macOS — so edited keepers only ever
+arrive as the Mac's renders. The date is then recorded in
+`.photocull-finalized/` beside the inbox as soon as the last photo has moved, so
+the Mac's later upload passes skip
 it instead of recreating the session it just emptied. Keepers are then handed
 to Immich if §10 is configured; without it nothing changes.
 
@@ -207,8 +217,14 @@ Immich confirmed it.
 A successful server-side Finalize queues the date and a background worker
 uploads that date's archived keepers — with the edited JPEG the Mac rendered for
 a keeper the owner cropped, tilted or rotated going up in place of that keeper's
-JPG, under the JPG's own name — to Immich
+JPG, under the JPG's own name and capture date — to Immich
 ([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-and-server-hand-off)).
+So a photo reaches Immich as exactly one JPG, the edited frame. A render that
+cannot be read, or that Immich refuses for good, is replaced by the archived JPG
+so the photo still arrives. What the archive keeps under that name differs: a
+keeper with a RAW is already archived as the render (§8 above), so the archived
+JPG and the render are the same bytes; a JPG-only edited keeper's archive keeps
+its original, and Immich gets the render from the edits folder.
 It is opt-in and off by default: add the two flags to the `command:` list in
 `deploy/compose.yaml`, or neither.
 

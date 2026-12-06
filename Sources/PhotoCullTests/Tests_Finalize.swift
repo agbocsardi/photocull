@@ -151,7 +151,13 @@ func suiteFinalize() throws {
                                     cropMode: .applyCrop, dumpOverride: dump3, hooks: hooks)
         checkEqual(res3.dumped, 1, "applyCrop dumps one JPG")
         checkEqual(res3.cropped, 1, "applyCrop counts the re-encoded crop")
-        checkEqual(res3.archived, 1, "applyCrop still archives the original")
+        checkEqual(res3.archived, 1, "applyCrop still archives one JPG")
+        checkEqual(res3.archivedEdits, 0, "a JPG-only edited keeper keeps its original in the archive")
+        checkEqual(res3.trashed, 0, "a JPG-only edited keeper is never trashed (nothing backs it up)")
+        let archivedOriginal = tmp.appendingPathComponent("archive").appendingPathComponent(date3)
+            .appendingPathComponent("H0001.JPG")
+        checkEqual(try? Data(contentsOf: archivedOriginal), try Data(contentsOf: fx),
+                   "JPG-only edited keeper is archived as the original bytes")
 
         let out = dump3.appendingPathComponent("H0001.JPG")
         check(exists(out), "cropped dump written")

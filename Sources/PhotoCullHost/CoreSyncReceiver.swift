@@ -39,8 +39,10 @@ public struct CoreSyncReceiver: SyncReceiver {
         try mapped { try SyncStore.storePreview(jpeg, cfg: cfg, date: date, stem: stem) }
     }
 
-    public func storeEdit(date: String, stem: String, jpeg: Data) async throws {
-        try mapped { try SyncStore.storeEdit(jpeg, cfg: cfg, date: date, stem: stem) }
+    public func storeEdit(date: String, stem: String, jpeg: Data, renderedRotation: Int?) async throws {
+        try mapped {
+            try SyncStore.storeEdit(jpeg, cfg: cfg, date: date, stem: stem, renderedRotation: renderedRotation)
+        }
     }
 
     public func withdrawEdit(date: String, stem: String) async throws {

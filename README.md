@@ -11,7 +11,7 @@ PhotoCull runs on macOS 14 or later, on Apple silicon and Intel Macs. Download t
 1. **Ingest.** Choose your SD card or a folder. PhotoCull copies the photos into the inbox, grouped by capture date. Each date is a session in the sidebar.
 2. **Cull.** Open a session. Use `→` and `←` to browse the JPGs, `z` to keep and `x` to reject. Press the same letter again to undo the mark. The decision covers the matching RAW too.
 3. **Adjust if needed.** Press `c` to crop or straighten a photo, then `Return` to apply. You can also rotate it using the photo toolbar.
-4. **Finalize.** Right-click a session and choose **Finalize** to review the counts. When you confirm, keepers move to the archive and rejects move to the Mac Trash, each with their paired RAWs. **Undecided photos count as keepers.** You can also export keeper JPG copies, cropped or original, ready to import into Apple Photos.
+4. **Finalize.** Right-click a session and choose **Finalize** to review the counts. When you confirm, keepers move to the archive and rejects move to the Mac Trash, each with their paired RAWs. **Undecided photos count as keepers.** A keeper you cropped, tilted or rotated is archived as that edit, and its uncropped original JPG goes to the Trash — the RAW beside it keeps those pixels. You can also export keeper JPG copies, cropped or original, ready to import into Apple Photos.
 
 PhotoCull works with local files. It isn't a catalog, RAW editor or video tool: you judge the camera's JPG, not a rendering of the RAW. PhotoCull doesn't upload your photos.
 

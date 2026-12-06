@@ -277,18 +277,27 @@ settings. The server is designed for one source library per data root.
   `image/jpeg`, at most 64 MiB and structurally checked like a preview but with
   dimensions up to 65535 px (it is the full-resolution export, not a preview).
   The stem must be a photo the manifest declares a `jpg` for; anything else is a
-  404. A stem longer than 246 UTF-8 bytes is a 400: `<STEM>-edit.jpg` would not
-  fit a 255-byte file-name component, so that photo can store only originals
-  (the Mac skips its edit; §7). Returns 204, is refused with 409
+  404. A stem longer than 245 UTF-8 bytes is a 400: `<STEM>-edit.json` (the
+  render's fingerprint, stored beside `<STEM>-edit.jpg`) would not fit a
+  255-byte file-name component, so that photo can store only originals (the Mac
+  skips its edit; §7). Returns 204, is refused with 409
   `"finalized": true` once the date was finalized, and replaces this stem's
   previous render atomically. Stored at
   `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, outside the inbox. The
   write takes the session-folder lock like a manifest PUT (§7), so a render
   cannot land after a server-side Finalize's in-lock check; another writer
   holding that lock is the existing 409 `locked`.
+  **Render fingerprint.** `X-Photocull-Edit-Rotation: 0…3` is the quarter-turn
+  count the Mac rendered the photo with; anything else is a 400. It is stored
+  beside the JPEG, after it, as `<STEM>-edit.json` (`{"rotation":n}`), and
+  replaces an older fingerprint atomically; a PUT without the header drops any
+  existing fingerprint rather than let it describe a newer render. A host cannot
+  render and never receives crop or tilt (§3), so this one field is what its own
+  Finalize can check a render against (§8) — it is optional because a client may
+  not know it, and a render without it is still stored for the §9 hand-off.
 - **DELETE S/edits/{stem}** — withdraws that render: the photo's edit returned
   to the identity, or it was decided `reject`. Returns 204, also when nothing
-  was stored — including a stem longer than 246 bytes, whose render name could
+  was stored — including a stem longer than 245 bytes, whose render name could
   never exist; 409 `"finalized": true` once the date was finalized like every
   other write here, and 409 `locked` while another writer holds the session
   folder lock, which it takes like the PUT.
@@ -471,8 +480,11 @@ receives crop or tilt (§3). So a cropped, tilted or rotated keeper is rendered
 on the Mac during the same sync pass, uploaded to the server, and uploaded from
 there to Immich after the server's Finalize (§9). In Immich the render takes
 that photo's JPG place: the edited JPEG goes up under the original JPG's name,
-so the photo is exactly two assets (edited JPG + RAW) and the archive keeps the
-original JPG.
+so the photo is exactly two assets (edited JPG + RAW) and never a second JPG.
+The server's Finalize archives it in that JPG slot too when the keeper has a
+RAW — the two are the same bytes and the uncropped original goes to
+`trash/<date>/` (§8); a JPG-only keeper's archive keeps its original, because
+nothing would back up a replacement.
 
 - **What the Mac renders.** For every photo the manifest declares with a JPG,
   whose local sidecar decision is not `reject` and whose edit is not the
@@ -481,8 +493,8 @@ original JPG.
   through the Mac's own `ImmichEdits`/`ImagePipeline.export` path at
   `ImagePipeline.exportQuality` — the same render §10 uploads directly. A
   RAW-only stem has no decodable source and is skipped, a render for a photo
-  that is not a keeper is never made, and a stem longer than 246 UTF-8 bytes is
-  skipped because `<STEM>-edit.jpg` would exceed the host's 255-byte file-name
+  that is not a keeper is never made, and a stem longer than 245 UTF-8 bytes is
+  skipped because `<STEM>-edit.json` would exceed the host's 255-byte file-name
   limit (§3) — that photo syncs only its originals.
 - **Re-render only on a change.** The pass keeps a cheap fingerprint per date in
   `<parent of inbox>/.photocull-sync/<digest>/<date>.edits.json`: the crop
@@ -506,7 +518,10 @@ original JPG.
 - **Derived data.** Edits are a render of the originals, exactly like previews:
   a failed render or upload is reported in the pass's progress text, retried by
   the next pass, and never fails the pass or withholds the safe-to-wipe badge.
-  The badge's required files are still the session's JPGs and RAWs only.
+  The badge's required files are still the session's JPGs and RAWs only. The
+  server's Finalize archives a RAW-backed edited keeper's render under the
+  original JPG's name (§8); the fingerprint stored with it is what lets that
+  Finalize tell a current render from a stale one.
 
 The server stores manifests, per-file lock files, partials and verification
 records under `<parent of inbox>/.photocull-incoming/<date>/` on the same
@@ -576,7 +591,8 @@ nothing:
   treats undecided as keep: a phone-driven Finalize must not archive photos the
   owner never looked at.
 - 409 `collision`: a destination name is already taken in `archive/<date>/`, or
-  a name this run would put in `trash/<date>/` is already there. The Mac
+  a name this run would put in `trash/<date>/` is already there — rejects, and
+  the original JPG of a keeper whose stored render this run verified. The Mac
   suffixes `_2` while the owner watches; a host has nobody to ask, so it refuses
   — silently renaming an archived photo would be worse.
 - 409 `locked`: another Finalize owns the session lock. Retry later.
@@ -616,7 +632,8 @@ resumable session; the date stays finalized for uploads either way.
 What moves, where, and with what guarantees:
 
 - Keepers — whole JPG+RAW pairs, and kept orphan RAWs — →
-  `<data root>/archive/<date>/`, byte for byte. Rejects, their RAWs and rejected
+  `<data root>/archive/<date>/`, byte for byte, except the JPG of an edited
+  keeper with a RAW (next bullet). Rejects, their RAWs and rejected
   orphan RAWs → `<data root>/trash/<date>/`; Linux has no Trash, so the server
   owns one, and `--trash-retention-days` (§6) decides how long it lives. The two
   policies differ on RAW-only stems: the Mac archives an orphan RAW whatever its
@@ -625,6 +642,36 @@ What moves, where, and with what guarantees:
   leaves an empty `archive/<date>/` behind. `<data root>` is the inbox's parent,
   exactly like `.photocull-incoming/` and `.photocull-previews/`, so DEV writes
   under the dev root.
+- **An edited keeper's JPG** is the one the Mac rendered, under the original
+  JPG's name, and the original JPG joins this run's trash moves: the archive
+  holds the crop once, with the RAW as the untouched copy (`CORE-SPEC.md` §7 has
+  the Mac's rule). The render is taken from
+  `.photocull-edits/<date>/<STEM>-edit.jpg`, copied into Finalize's own staging
+  area, and exclusive-renamed into place — the same guarantees as every other
+  move, and the original's file modification time is kept. Only the host's
+  stored renders decide which keepers were edited: crop and tilt never reach it
+  (§3), so it checks every keeper that has a RAW and replaces exactly the ones
+  it holds a usable render for.
+  **Refusing a render.** A render is used only when its fingerprint's rotation
+  is the session's current rotation (both §7): a render made at rotation 1 for a
+  photo the session now says 0 is stale, and a render stored before fingerprints
+  existed is unverified. An unreadable, stale or unverified render leaves the
+  original JPG in the archive, logs the reason, and never fails the Finalize —
+  a hosted archive always has a JPG. So does a keeper the session rotates with
+  no render at all. A keeper with neither a render nor a rotation cannot be told
+  from an unedited photo (crop and tilt never reach the host), so that case is
+  silent. The residual window is exactly those unseen fields: a **rotation-valid
+  but stale render** (the crop or tilt changed on the Mac after the last sync
+  pass, so the fingerprint still matches) *is* archived as the keeper, and that
+  photo's true original goes to `trash/<date>/` — recoverable until the
+  retention window ends, and the next sync pass uploads the correct render. A
+  render whose rotation changed is always caught. A **cleared edit** is the same
+  window from the other side: an edit withdrawn on the Mac but not yet
+  `DELETE`d here leaves a session that shows no edit at all, while the render
+  this host holds still verifies — it is archived as the keeper, with the same
+  trash recovery, and the run logs that the archived JPG is a render rather
+  than the camera's file. JPG-only edited keepers keep their original JPG here
+  exactly as they do on the Mac, and their render stays for the §9 hand-off.
 - The moves are the Mac's: the same session lock (`flock`), claims directory,
   per-file identity checks, exclusive renames that never replace a destination,
   recovery record and progress journal, plus one destination inventory per run.
@@ -643,10 +690,10 @@ What moves, where, and with what guarantees:
   either way — losing it costs the edited copy, never a photo.
 - No crop, tilt or rotation is rendered, and no `dump`/exports are written: that
   needs ImageIO (§8 of CORE-SPEC.md) and stays Mac-side. The Mac does render
-  edited keepers, but before upload — during its §7 sync pass, never here.
-  Nothing deletes or evicts Mac files here, and nothing deletes
-  `archive/<date>/` either: those keepers are the durable second copy, and §9
-  only reads them.
+  edited keepers, but before upload — during its §7 sync pass, never here; this
+  host only moves a stored render it can verify. Nothing deletes or evicts Mac
+  files here, and nothing deletes `archive/<date>/` either: those keepers are
+  the durable second copy, and §9 only reads them.
 
 ## 9. Immich upload (library and server hand-off)
 
@@ -723,8 +770,12 @@ JPG's own name (`IMG_0001.JPG`), with the photo's stem as `deviceAssetId`, its
 own time is the photo's date — the edited frame sorts with its RAW instead of to
 the day it was rendered — and the render's time says when PhotoCull made it,
 where §10 has the capture date. The RAW follows as today, so
-an edited keeper is exactly two assets — the edited JPG and the RAW — and the
-archive keeps the original JPG, PhotoCull's only full copy. A render is used
+an edited keeper is exactly two assets — the edited JPG and the RAW — and never a
+second JPG beside its own. What the archive keeps under that name differs: a
+keeper with a RAW is already archived as the render (§8 above), so the archived
+JPG and the render are the same bytes; a JPG-only edited keeper's archive keeps
+its original, PhotoCull's only full copy, and Immich takes the render from the
+edits folder instead. A render is used
 only when `<archive>/<date>/` holds exactly one JPG with its stem — the keeper
 it was made for. A stem with no archived JPG (rejected),
 or with more than one, is skipped and logged instead of being attached to
@@ -735,9 +786,9 @@ replaced by that archived JPG instead — one line per substituted photo — so 
 photo never reaches Immich without a JPG. A render that merely cannot be opened
 *now* (`EMFILE`, `EIO`, `EACCES`…) keeps the date pending instead: derived data,
 expected to be readable on the next pass, never a reason to substitute a frame
-the owner edited away. The edit folder is never read for rejects, and `trash/`
-is never read at all. An empty archive folder (a rejects-only date) has nothing
-to send, completes at once and drops that date's edits.
+the owner edited away. The edit folder is never read for rejects, and `trash/` is
+never read at all. An empty archive folder (a rejects-only date) has nothing to
+send, completes at once and drops that date's edits.
 
 **Rendered-edit cleanup.** Edits are derived data (§7): a date's
 `.photocull-edits/<date>/` is removed once every asset of the session was
@@ -843,10 +894,13 @@ ids, so a capture goes up as two assets.
 Owners without a home server finalize on the Mac. When they configure an
 Immich server, each successful Mac Finalize sends that session's keepers to it:
 the archived originals, with a keeper the owner cropped, tilted or rotated going
-up as its edited JPEG instead of the original JPG — under that JPG's own name,
-beside the RAW, so the photo is exactly two assets and the archive keeps the
-original JPG. Everything else stays as before: the Mac keeps its accepted copy,
-nothing is deleted or moved, and no route or phone flow exposes an upload.
+up as its edited JPEG in its JPG's place — under that JPG's own name, beside the
+RAW, so the photo is exactly two assets. A keeper with a RAW is archived as its
+render, so its archived JPG is the edit and its uncropped original is in the
+Trash (`CORE-SPEC.md` §7); a JPG-only keeper's archive keeps the original JPG,
+and the render is the only copy of its edit. Everything else stays as before:
+the upload itself moves and trashes nothing, and no route or phone flow exposes
+it.
 
 **Settings.** Settings ▸ Finalize ▸ Immich holds the server address and API
 key. The address is stored in the mode-scoped preferences (`AppDefaults`), the
@@ -912,17 +966,16 @@ JPG's EXIF date, else its modification date — and its `fileModifiedAt` is the
 render file's own modification time, i.e. when PhotoCull made it. A render that
 can never be read (gone, a symlink loop, not a regular file), or that Immich
 refuses for good (a 4xx that is not worth retrying), falls back to the archived
-original JPG: the photo still reaches Immich with a JPG, and the section's
-status line reports each substitution in one line at the end of the pass. That
-render is then deleted, so a later pass for the same date cannot upload the
-edited frame beside the original — Immich dedupes by checksum, not by name, so a
-second upload would stay as a second JPG asset for the same photo. A failure
+JPG: the photo still reaches Immich with a JPG, and the section's status line
+reports each substitution in one line at the end of the pass. That render is
+then deleted, so a later pass for the same date cannot upload the edited frame
+beside the archive's JPG — Immich dedupes by checksum, not by name, so a second
+upload would stay as a second JPG asset for the same photo. A failure
 that may clear — a transport error, a 5xx, a spool that cannot be written —
 keeps the date queued instead of substituting, and an `EMFILE`, `EIO` or
 `EACCES` on the render is not treated as "the render is gone". A retried date
-whose renders are gone simply uploads its originals. The archive keeps the
-original JPG either way — it is PhotoCull's only durable copy of the unedited
-frame.
+whose renders are gone simply uploads what the archive holds: for a keeper with
+a RAW that JPG is the render itself, for a JPG-only keeper the original frame.
 
 **Rendered-copy cleanup.** Renders are PhotoCull's own derived data. A date's
 render folder is removed only after every asset of that session was confirmed

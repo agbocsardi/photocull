@@ -1,6 +1,7 @@
 #if canImport(ImageIO)  // needs CoreGraphics + ImageIO
 import Foundation
 import CoreGraphics
+import Darwin
 import ImageIO
 import PhotoCullCore
 
@@ -101,11 +102,24 @@ func suiteEndToEnd() throws {
     checkEqual(stats.keepRAW, 1, "summary keep RAW count")
 
     // ---- 5. Finalize -------------------------------------------------------
+    // The keeper's original JPG, before Finalize replaces it in the archive
+    // with the crop: its bytes go to the trash and its mtime is kept.
+    let keeperJPG = inboxFolder.appendingPathComponent("DSCF0001.JPG")
+    let keeperBytes = try Data(contentsOf: keeperJPG)
+    func fileMTime(_ url: URL) -> (sec: Int64, nsec: Int64)? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return (Int64(st.st_mtimespec.tv_sec), Int64(st.st_mtimespec.tv_nsec))
+    }
+    let keeperMTime = fileMTime(keeperJPG)
+
     let fin = try Finalize.run(cfg: cfg, date: captureDate, dump: true,
                                cropMode: .applyCrop, dumpOverride: dump, hooks: hooks)
     checkEqual(fin.sessions, 1, "one session finalized")
-    checkEqual(fin.archived, 2, "keeper JPG + its RAW archived")
-    checkEqual(fin.trashed, 1, "rejected JPG trashed (DSCF0002 has no RAW)")
+    checkEqual(fin.archived, 2, "keeper JPG (the edit) + its RAW archived")
+    checkEqual(fin.trashed, 2, "reject JPG and the edited keeper's uncropped original are trashed")
+    checkEqual(fin.archivedEdits, 1, "one keeper archived as its edit")
+    checkEqual(fin.editFallbacks, 0, "no edit render fell back to the original")
     checkEqual(fin.cropped, 1, "one cropped JPEG written")
     check(!FileManager.default.fileExists(atPath: inboxFolder.path),
           "sidecar-only inbox folder removed by finalize")
@@ -114,6 +128,36 @@ func suiteEndToEnd() throws {
         archive.appendingPathComponent(captureDate).path).sorted()
     checkEqual(archivedFiles, ["DSCF0001.JPG", "DSCF0001.RAF"],
                "archive holds exactly the keeper pair")
+
+    // …where the JPG is now the crop itself, under the original's name, with
+    // the original's capture metadata and modification time (CORE-SPEC §7).
+    let archivedKeeper = archive.appendingPathComponent(captureDate).appendingPathComponent("DSCF0001.JPG")
+    let archivedSource = CGImageSourceCreateWithURL(archivedKeeper as CFURL, nil)
+    let archivedProps = archivedSource.flatMap {
+        CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any]
+    }
+    let aw = archivedProps?[kCGImagePropertyPixelWidth] as? Int ?? 0
+    let ah = archivedProps?[kCGImagePropertyPixelHeight] as? Int ?? 0
+    let originalSize = ImagePipeline.orientedPixelSize(url: fixture)
+    checkEqual(aw, (originalSize?.width ?? 0) / 2, "archived keeper JPG is the half-width crop")
+    check(abs(ah - (originalSize?.height ?? 0) / 2) <= 1,
+          "archived keeper JPG is the half-height crop (got \(ah))")
+    checkEqual(ExifReader.captureDate(url: archivedKeeper), captureDate,
+               "archived edit keeps the original's capture date")
+    check(fileMTime(archivedKeeper)?.sec == keeperMTime?.sec
+          && fileMTime(archivedKeeper)?.nsec == keeperMTime?.nsec,
+          "archived edit keeps the original's modification time (nanoseconds)")
+    // The uncropped original left only in the synthetic trash, byte for byte.
+    let trashRoot = root.appendingPathComponent("synthetic-trash")
+    var trashedOriginals: [URL] = []
+    if let walk = FileManager.default.enumerator(at: trashRoot, includingPropertiesForKeys: nil) {
+        for case let entry as URL in walk where entry.lastPathComponent == "DSCF0001.JPG" {
+            trashedOriginals.append(entry)
+        }
+    }
+    checkEqual(trashedOriginals.count, 1, "the edited keeper's original JPG is in the trash")
+    checkEqual(trashedOriginals.first.flatMap { try? Data(contentsOf: $0) }, keeperBytes,
+               "the trashed original is the uncropped JPG, unchanged")
 
     let dumped = try FileManager.default.contentsOfDirectory(atPath: dump.path).sorted()
     checkEqual(dumped, ["DSCF0001.JPG"], "dump holds only the keeper JPG")

@@ -1035,7 +1035,7 @@ final class AppState: ObservableObject {
                 discardPreviews(Set(dates), cfg: cfg)
                 finalizeStats = []
                 let retained = result.retainedFolders.isEmpty ? "" : " — retained: \(result.retainedFolders.joined(separator: ", "))"
-                toastMessage("Finalized \(result.sessions) session(s) — \(result.archived) archived, \(result.trashed) trashed\(retained)\(Self.editNote(edits))")
+                toastMessage("Finalized \(result.sessions) session(s) — \(result.archived) archived, \(result.trashed) trashed\(retained)\(Self.archiveEditNote(result))\(Self.editNote(edits))")
                 // The archive now holds this run's keepers; Immich reads them in
                 // the background when the owner configured a target. Nothing
                 // is deleted or moved, and fixture/server-owned setups refuse.
@@ -1047,6 +1047,17 @@ final class AppState: ObservableObject {
                 fail("Finalize failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// The archive half of the Finalize toast: edited keepers archived as their
+    /// crop/tilt/rotation, and those whose render failed so the uncropped
+    /// original was archived instead — never silent, because the RAW is then
+    /// the only copy of the edit (`docs/CORE-SPEC.md` §7).
+    private static func archiveEditNote(_ result: FinalizeResult) -> String {
+        var parts: [String] = []
+        if result.archivedEdits > 0 { parts.append("\(result.archivedEdits) edit(s) archived") }
+        if result.editFallbacks > 0 { parts.append("\(result.editFallbacks) edit(s) kept as original") }
+        return parts.isEmpty ? "" : " · " + parts.joined(separator: ", ")
     }
 
     /// The Immich half of the Finalize toast: what the render pass made or could

@@ -14,10 +14,18 @@ public struct CoreFinalizer: SessionFinalizer {
     /// True when a §9 Immich hand-off is configured: it uploads this date's
     /// rendered edits after the finalize, so they must survive the cleanup.
     private let keepsEditsForImmich: Bool
+    /// Where a finalize reports a decision that is not an error — today, a
+    /// keeper whose stored render is unreadable, stale, or missing for a photo
+    /// the session rotates, so its original JPG stays in the archive, and the
+    /// opposite case: a keeper archived as its stored render while this host's
+    /// session shows no edit at all (§8).
+    private let log: @Sendable (String) -> Void
 
-    public init(cfg: PCConfig, keepsEditsForImmich: Bool = false) {
+    public init(cfg: PCConfig, keepsEditsForImmich: Bool = false,
+                log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.cfg = cfg
         self.keepsEditsForImmich = keepsEditsForImmich
+        self.log = log
     }
 
     public func finalize(date: String) async throws -> SessionSummary {
@@ -25,7 +33,7 @@ public struct CoreFinalizer: SessionFinalizer {
         _ = try knownSessionFolder(cfg: cfg, date: date)
         let result: ServerFinalizeResult
         do {
-            result = try ServerFinalize.run(cfg: cfg, date: date)
+            result = try ServerFinalize.run(cfg: cfg, date: date, log: log)
         } catch let error as ServerFinalizeRefusal {
             switch error {
             case .locked(let message):

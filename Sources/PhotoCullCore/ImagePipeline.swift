@@ -119,16 +119,54 @@ public enum ImagePipeline {
         load(data: data, maxPixel: 64) != nil
     }
 
-    /// Write a CGImage as JPEG.
-    public static func writeJPEG(_ image: CGImage, to url: URL, quality: Double) throws {
+    /// Write a CGImage as JPEG. `metadata` is the property dictionary to write
+    /// beside the pixels (`preservedMetadata`); nil writes none.
+    public static func writeJPEG(_ image: CGImage, to url: URL, quality: Double,
+                                 metadata: [CFString: Any]? = nil) throws {
         guard let dest = CGImageDestinationCreateWithURL(
             url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { throw pipelineError("could not create JPEG destination at \(url.path)") }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        var opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        if let metadata { opts.merge(metadata) { _, new in new } }
         CGImageDestinationAddImage(dest, image, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             throw pipelineError("could not finalize JPEG at \(url.path)")
         }
+    }
+
+    /// The original's EXIF / TIFF / GPS / IPTC properties, ready to write into
+    /// a re-encoded JPEG of `pixelWidth` × `pixelHeight`. The rendered pixels
+    /// are already upright and cropped, so every orientation tag is normalised
+    /// to 1 and the EXIF pixel dimensions describe the render. Reads only the
+    /// source's properties; the image data is not decoded.
+    public static func preservedMetadata(url: URL, pixelWidth: Int, pixelHeight: Int) -> [CFString: Any]? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        else { return nil }
+        var out: [CFString: Any] = [kCGImagePropertyOrientation: 1]
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            var copy = tiff
+            copy[kCGImagePropertyTIFFOrientation] = 1
+            out[kCGImagePropertyTIFFDictionary] = copy
+        }
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            var copy = exif
+            // Orientation is a top-level/TIFF key, not an EXIF-dictionary one:
+            // setting it here would be silently ignored.
+            copy[kCGImagePropertyExifPixelXDimension] = pixelWidth
+            copy[kCGImagePropertyExifPixelYDimension] = pixelHeight
+            out[kCGImagePropertyExifDictionary] = copy
+        }
+        if let aux = props[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] {
+            out[kCGImagePropertyExifAuxDictionary] = aux
+        }
+        if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any] {
+            out[kCGImagePropertyGPSDictionary] = gps
+        }
+        if let iptc = props[kCGImagePropertyIPTCDictionary] as? [CFString: Any] {
+            out[kCGImagePropertyIPTCDictionary] = iptc
+        }
+        return out
     }
 
     /// Quality of every edited export: Finalize's `.applyCrop` dump output and
@@ -140,8 +178,15 @@ public enum ImagePipeline {
     /// set), write JPEG to `dst`. When nothing is set, copies the file bytes
     /// unchanged. This is the single edit pipeline the preview also renders,
     /// so what you see while culling is what gets exported.
+    ///
+    /// `requireMetadata` turns an unreadable source's property dictionary into a
+    /// failure instead of writing a metadata-less re-encode. Finalize's archive
+    /// copy sets it: that JPEG stands in for the original, so losing the capture
+    /// date, camera and GPS is a render failure, not a silent downgrade (review
+    /// L3). Dump and Immich exports keep the permissive behaviour.
     public static func export(src: URL, crop: CropRect?, to dst: URL, quality: Double,
-                              tilt: Double = 0, quarterTurns: Int = 0) throws {
+                              tilt: Double = 0, quarterTurns: Int = 0,
+                              requireMetadata: Bool = false) throws {
         let edited = (crop?.isFullFrame == false) || tilt != 0 || quarterTurns != 0
         guard edited else {
             try FileManager.default.copyItem(at: src, to: dst)
@@ -162,7 +207,14 @@ public enum ImagePipeline {
             }
             image = cropped
         }
-        try writeJPEG(image, to: dst, quality: quality)
+        // The edit is a copy of the photo, not a new one: capture date, camera,
+        // lens and GPS travel with the re-encoded pixels (Finalize archives
+        // this JPEG in place of the original, docs/CORE-SPEC.md §7).
+        let metadata = preservedMetadata(url: src, pixelWidth: image.width, pixelHeight: image.height)
+        if requireMetadata, metadata == nil {
+            throw pipelineError("could not read the metadata of \(src.path)")
+        }
+        try writeJPEG(image, to: dst, quality: quality, metadata: metadata)
     }
 
     /// Rotate `image` by quarter turns (1 = 90° clockwise on screen).
