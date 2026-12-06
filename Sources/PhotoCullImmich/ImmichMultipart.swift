@@ -25,7 +25,11 @@ enum ImmichMultipart {
     /// Writes `<dir>/photocull-immich-<uuid>/body`: the form fields, the file's
     /// bytes, then the closing boundary. `dir` is the client's spool directory:
     /// the system temp directory unless the caller passed a disk-backed one.
-    static func spool(fileAt source: URL, boundary: String,
+    ///
+    /// `filename` is the name Immich stores the asset under; nil keeps the
+    /// source file's own name (an edited keeper is sent under its original
+    /// JPG's name, §10).
+    static func spool(fileAt source: URL, filename: String? = nil, boundary: String,
                       createdAt: String, modifiedAt: String,
                       in dir: URL = FileManager.default.temporaryDirectory) throws -> Body {
         let folder = dir
@@ -34,7 +38,8 @@ enum ImmichMultipart {
             // 0700: the body holds photo bytes until the request has read it.
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
-            return try write(fileAt: source, into: folder, boundary: boundary,
+            return try write(fileAt: source, name: filename ?? source.lastPathComponent,
+                             into: folder, boundary: boundary,
                              createdAt: createdAt, modifiedAt: modifiedAt)
         } catch {
             try? FileManager.default.removeItem(at: folder)
@@ -47,7 +52,7 @@ enum ImmichMultipart {
         }
     }
 
-    private static func write(fileAt source: URL, into folder: URL, boundary: String,
+    private static func write(fileAt source: URL, name: String, into folder: URL, boundary: String,
                               createdAt: String, modifiedAt: String) throws -> Body {
         let target = folder.appendingPathComponent("body")
         guard FileManager.default.createFile(atPath: target.path, contents: nil) else {
@@ -68,15 +73,15 @@ enum ImmichMultipart {
             try output.write(contentsOf: Data(text.utf8))
         }
 
-        for (name, value) in [("filename", quoted(source.lastPathComponent)),
-                              ("fileCreatedAt", createdAt), ("fileModifiedAt", modifiedAt)] {
+        for (field, value) in [("filename", quoted(name)),
+                               ("fileCreatedAt", createdAt), ("fileModifiedAt", modifiedAt)] {
             try append("--\(boundary)\r\n")
-            try append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
+            try append("Content-Disposition: form-data; name=\"\(field)\"\r\n\r\n")
             try append("\(value)\r\n")
         }
         try append("--\(boundary)\r\n")
         try append("Content-Disposition: form-data; name=\"assetData\";"
-            + " filename=\"\(quoted(source.lastPathComponent))\"\r\n")
+            + " filename=\"\(quoted(name))\"\r\n")
         try append("Content-Type: application/octet-stream\r\n\r\n")
 
         while true {

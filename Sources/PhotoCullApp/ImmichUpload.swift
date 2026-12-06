@@ -402,6 +402,9 @@ final class ImmichUploads: ObservableObject {
         }
         var sent = 0
         var skipped: [String] = []
+        /// Photos whose render could not be sent, so the archived original JPG
+        /// went instead. One line for the whole pass, not one per photo.
+        var replaced: [String] = []
         var attempted: Set<String> = []
         while true {
             guard gen == generation, !Task.isCancelled else { return }
@@ -432,7 +435,20 @@ final class ImmichUploads: ObservableObject {
                     // The same flip, checked between files: a session already in
                     // flight stops instead of racing the server for it.
                     if self.ownedByServer { throw CancellationError() }
-                    try await sender.upload(item)
+                    do {
+                        try await sender.upload(item)
+                    } catch {
+                        // An edited keeper is this photo's JPG in Immich, so a
+                        // render that can never be sent — gone, unreadable or
+                        // refused for good — is replaced by the archived original
+                        // JPG rather than leaving the photo without its JPG. A
+                        // retryable failure keeps the date queued instead.
+                        guard !(error is CancellationError),
+                              let original = ImmichArchive.original(for: item),
+                              ImmichArchive.isTerminal(ImmichReport.kind(of: error)) else { throw error }
+                        replaced.append(item.deviceAssetId)
+                        try await sender.upload(original)
+                    }
                 }, progress: { done, total in
                     await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
                 })
@@ -468,9 +484,13 @@ final class ImmichUploads: ObservableObject {
         guard gen == generation else { return }
         pending = retries.dates
         if sent > 0, retries.isEmpty {
-            status = skipped.isEmpty
+            var text = skipped.isEmpty
                 ? "Sent \(sent) to Immich"
                 : "Sent \(sent) to Immich; skipped \(skipped.joined(separator: ", "))"
+            if !replaced.isEmpty {
+                text += "; sent the original JPG for \(replaced.joined(separator: ", "))"
+            }
+            status = text
         }
     }
 
@@ -488,9 +508,10 @@ final class ImmichUploads: ObservableObject {
         status = text
     }
 
-    /// One session's assets: the archived originals plus any rendered edits in
-    /// the date's cache folder. `nonisolated async`, so the scan and the EXIF
-    /// reads run off the main actor (SE-0338) whatever actor called it.
+    /// One session's assets: the archived originals, with an edited keeper's
+    /// render in place of its JPG, from the date's cache folder. `nonisolated
+    /// async`, so the scan and the EXIF reads run off the main actor (SE-0338)
+    /// whatever actor called it.
     private nonisolated static func prepare(cfg: PCConfig, date: String) async throws -> [ImmichArchive.Item] {
         let folder = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
             .appendingPathComponent(date)

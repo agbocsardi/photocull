@@ -163,14 +163,15 @@ final class ImmichHandoff: @unchecked Sendable {
         return .idle
     }
 
-    /// One date, one file at a time — originals and, right after its capture's
-    /// files, that keeper's rendered edit (§7/§9). Stops at the first retryable
+    /// One date, one file at a time — originals, with an edited keeper's render
+    /// in the place of that photo's JPG (§7/§9). Stops at the first retryable
     /// failure and leaves the record pending; Immich's checksum dedupe makes
     /// re-sending the files that already arrived a cheap `duplicate`.
     ///
-    /// A render is derived data: when it cannot be read or its upload fails on
-    /// the local side, it is logged and skipped and the date's originals still
-    /// go. Only an archive original can make a date terminal.
+    /// A render is derived data: when it is missing or cannot be read, or its
+    /// upload fails for good on the local side, the archived JPG it stands in
+    /// for is sent instead — a photo never reaches Immich without a JPG. Only an
+    /// archive original can make a date terminal.
     private func upload(_ date: String) async -> UploadOutcome {
         let items: [ImmichQueue.UploadItem]
         do {
@@ -190,46 +191,71 @@ final class ImmichHandoff: @unchecked Sendable {
             return .done
         }
         var sent = 0
-        for item in items {
+        // Front first. A render that cannot be sent is replaced at the front by
+        // the archived JPG it stands in for, so the photo still goes up.
+        var pending = items
+        while !pending.isEmpty {
+            let item = pending.removeFirst()
             if Task.isCancelled { return .cancelled }
+            let path = Self.folder(of: item, date: date) + "/" + item.file.lastPathComponent
             // The source is opened with O_NOFOLLOW right before the upload:
             // a symlink planted in the archive or the edits folder is refused,
             // and the same open proves the source itself is readable — the one
             // local failure that can never succeed, as opposed to a spool that
             // cannot be written (M2).
-            let path = Self.folder(of: item, date: date) + "/" + item.file.lastPathComponent
-            guard let modified = Self.sourceModified(item.file) else {
-                if item.kind == .edit {
-                    log("immich: \(date): skipped the edit \(path): not a readable regular file")
-                    continue
+            let source: ImmichQueue.UploadItem
+            let stamp: Date
+            if let modified = Self.sourceModified(item.file) {
+                source = item
+                stamp = modified
+            } else if let original = Self.original(of: item) {
+                log("immich: \(date): \(path) is not a readable regular file; "
+                    + "sending the archived JPG instead")
+                guard let originalStamp = Self.sourceModified(original.file) else {
+                    let originalPath = Self.folder(of: original, date: date)
+                        + "/" + original.file.lastPathComponent
+                    return drop(date, reason: "cannot read \(originalPath) (not a readable regular file)",
+                                sent: sent)
                 }
+                source = original
+                stamp = originalStamp
+            } else if item.kind == .edit {
+                log("immich: \(date): skipped the edit \(path): not a readable regular file")
+                continue
+            } else {
                 return drop(date, reason: "cannot read \(path) (not a readable regular file)",
                             sent: sent)
             }
             do {
                 // No EXIF reader on this host: the modification time is both
-                // timestamps (§9).
-                try await client.upload(fileAt: item.file, deviceAssetId: item.deviceAssetId,
-                                        fileCreatedAt: modified, fileModifiedAt: modified)
+                // timestamps (§9). An edited keeper keeps its photo's id and
+                // goes up under the archived JPG's name.
+                try await client.upload(fileAt: source.file, deviceAssetId: source.deviceAssetId,
+                                        fileCreatedAt: stamp, fileModifiedAt: stamp,
+                                        filename: source.filename)
                 sent += 1
             } catch is CancellationError {
                 return .cancelled
             } catch {
                 let reason = describe(error)
-                if item.kind == .edit {
-                    // Never a terminal date: a render that can never upload (a
-                    // local-file failure, or a permanent rejection) is logged
-                    // and skipped, and a transient one keeps the date pending
-                    // so the render gets another pass.
-                    guard Self.isLocalFileFailure(error)
-                        || Self.isTerminal(error, source: item.file) else {
-                        log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
-                        return .retry
-                    }
+                if let original = Self.original(of: source),
+                   Self.isLocalFileFailure(error) || Self.isTerminal(error, source: source.file) {
+                    // A render that can never upload — a local-file failure or a
+                    // permanent rejection — is replaced by the archived JPG: the
+                    // photo still arrives. A transient failure keeps the date
+                    // pending so the render gets another pass.
+                    log("immich: \(date): skipped the edit \(path): \(reason); "
+                        + "sending the archived JPG instead")
+                    pending.insert(original, at: 0)
+                    continue
+                }
+                if source.kind == .edit {
+                    // A render with no archived JPG to replace it: derived data,
+                    // skipped while the rest of the date continues.
                     log("immich: \(date): skipped the edit \(path): \(reason)")
                     continue
                 }
-                if Self.isTerminal(error, source: item.file) {
+                if Self.isTerminal(error, source: source.file) {
                     return drop(date, reason: "\(path): \(reason)", sent: sent)
                 }
                 log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
@@ -276,6 +302,15 @@ final class ImmichHandoff: @unchecked Sendable {
         case .original: return archiveFolder(date)
         case .edit: return "\(SyncStore.editsFolderName)/\(date)"
         }
+    }
+
+    /// The archived JPG a render stands in for, as its own asset: its own name,
+    /// its photo's id. `nil` for an original, and for a render the archive holds
+    /// no JPG for (nothing to fall back to).
+    private static func original(of item: ImmichQueue.UploadItem) -> ImmichQueue.UploadItem? {
+        guard item.kind == .edit, let file = item.fallback else { return nil }
+        return ImmichQueue.UploadItem(file: file, kind: .original,
+                                      deviceAssetId: item.deviceAssetId)
     }
 
     private static func archiveFolder(_ date: String) -> String { "archive/\(date)" }

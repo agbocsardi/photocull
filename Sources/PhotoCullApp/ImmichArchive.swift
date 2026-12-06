@@ -45,11 +45,20 @@ enum ImmichArchive {
 
     /// One original and the timestamps Immich stores for it.
     struct Item: Sendable, Equatable {
-        /// JPG or RAW, still in the archive folder.
+        /// JPG or RAW, still in the archive folder — or, for an edited keeper,
+        /// the render in the edits cache that takes that keeper's JPG place.
         var file: URL
         var deviceAssetId: String
         var createdAt: Date
         var modifiedAt: Date
+        /// The name Immich stores the asset under; nil keeps `file`'s own name.
+        /// An edited keeper is sent under its original JPG's name, so it is
+        /// that photo's JPG in Immich rather than a second copy beside it.
+        var filename: String? = nil
+        /// The archived original an edited keeper replaces. When the render
+        /// cannot be uploaded, this file goes up instead, so a photo is never
+        /// left without its JPG in Immich.
+        var fallback: URL? = nil
     }
 
     // MARK: - Addressing
@@ -145,12 +154,17 @@ enum ImmichArchive {
 
     /// The session's archived originals plus its rendered edits.
     ///
-    /// An edit is `<edits>/<STEM>-edit.jpg`; it goes immediately after the
-    /// originals of its stem, so the order stays stem, JPG before RAW, then
-    /// that capture's edited copy. It keeps the capture's `fileCreatedAt` (the
-    /// JPG original's EXIF date, else the first original's); `fileModifiedAt`
-    /// is the render's own modification time, which records when PhotoCull
-    /// made it. An edit without an archived original is never sent.
+    /// An edited keeper's render is `<edits>/<STEM>-edit.jpg`. It is sent in the
+    /// place of that keeper's original JPG and under the JPG's own name (§10),
+    /// so the photo reaches Immich as exactly two assets — the edited JPG and the
+    /// RAW — and the archive's original JPG stays PhotoCull's only full copy. Its
+    /// `deviceAssetId` is the photo's stem like the original's, `fileCreatedAt`
+    /// the capture's date (the JPG original's EXIF date, else its modification
+    /// time) and `fileModifiedAt` the render's own modification time, which
+    /// records when PhotoCull made it. `fallback` keeps the original JPG, so a
+    /// render that cannot be uploaded is replaced by it instead of skipped. A
+    /// stem without an archived JPG (RAW only) has no JPG place to take and is
+    /// uploaded as today.
     static func items(in folder: URL, edits: URL?, jpgExts: Set<String>, rawExts: Set<String>,
                       captureDate: (URL) -> Date?) throws -> [Item] {
         let originals = try files(in: folder, jpgExts: jpgExts, rawExts: rawExts)
@@ -167,19 +181,40 @@ enum ImmichArchive {
         }
         var result: [Item] = []
         for group in groups {
-            result.append(contentsOf: group.items)
-            guard let edit = editByStem[group.stem] else { continue }
+            guard let edit = editByStem[group.stem],
+                  let index = group.items.firstIndex(where: {
+                      jpgExts.contains($0.file.pathExtension.uppercased())
+                  }) else {
+                result.append(contentsOf: group.items)
+                continue
+            }
+            var items = group.items
+            let original = items[index]
             let attributes = try? FileManager.default.attributesOfItem(atPath: edit.path)
             let rendered = (attributes?[.modificationDate] as? Date) ?? Date()
-            let captured = group.items.first {
-                jpgExts.contains($0.file.pathExtension.uppercased())
-            } ?? group.items[0]
-            result.append(Item(file: edit,
-                               deviceAssetId: group.stem + "-EDIT",
-                               createdAt: captured.createdAt,
-                               modifiedAt: rendered))
+            items[index] = Item(file: edit,
+                                deviceAssetId: group.stem,
+                                createdAt: original.createdAt,
+                                modifiedAt: rendered,
+                                filename: original.file.lastPathComponent,
+                                fallback: original.file)
+            result.append(contentsOf: items)
         }
         return result
+    }
+
+    /// `item`'s archived original as its own asset: its own name, the same
+    /// capture date and photo id. `nil` when the item is not an edited keeper.
+    /// Used when the render cannot be uploaded — missing, unreadable or refused
+    /// for good — so the photo still reaches Immich as its original JPG.
+    static func original(for item: Item) -> Item? {
+        guard let file = item.fallback else { return nil }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let modified = (attributes?[.modificationDate] as? Date) ?? item.modifiedAt
+        return Item(file: file,
+                    deviceAssetId: item.deviceAssetId,
+                    createdAt: item.createdAt,
+                    modifiedAt: modified)
     }
 
     /// `<STEM>-edit.jpg` files in the render cache, keyed by uppercased stem.

@@ -205,9 +205,9 @@ Immich confirmed it.
 ## 10. Immich hand-off
 
 A successful server-side Finalize queues the date and a background worker
-uploads that date's archived keepers — and, right after each keeper's originals,
-the edited JPEG the Mac rendered for it if the owner cropped, tilted or rotated
-it — to Immich
+uploads that date's archived keepers — with the edited JPEG the Mac rendered for
+a keeper the owner cropped, tilted or rotated going up in place of that keeper's
+JPG, under the JPG's own name — to Immich
 ([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-and-server-hand-off)).
 It is opt-in and off by default: add the two flags to the `command:` list in
 `deploy/compose.yaml`, or neither.
@@ -237,7 +237,10 @@ Immich.
 
 What it does: after a successful finalize the keepers are uploaded from
 `archive/<date>/` — each JPG and RAW as a separate asset, JPG before its RAW,
-both timestamps from the file's modification time. The finalize response does
+both timestamps from the file's modification time. A keeper with a rendered edit
+(see above) is uploaded as that edited JPG instead of its archived original,
+under the original's file name, so the photo is two assets: the edited JPG and
+the RAW. The finalize response does
 not wait for the upload. Rejects in `trash/` are never sent. The archive copy is
 not deleted: it stays as the second copy (deleting it after Immich confirms the
 asset is a later, opt-in step).

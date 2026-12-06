@@ -8,14 +8,18 @@ import Glibc
 import CoreGraphics
 #endif
 
-// ImmichEdits.swift — the rendered "edited keeper" copies the Mac app's Immich
-// hand-off uploads beside the archived originals (docs/REMOTE-CULL.md §10).
+// ImmichEdits.swift — the rendered "edited keeper" JPEGs the Mac app's Immich
+// hand-off uploads in place of the archived originals (docs/REMOTE-CULL.md §10).
 //
 // A session's cropped, tilted or rotated keepers are rendered to JPEG *before*
 // Finalize, while the inbox sidecar still exists, into a derived cache outside
 // the inbox, archive and dump:
 //
 //     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+//
+// The render is what reaches Immich as that photo's JPG, under the archived
+// JPG's own name, so the archive's original JPG stays the only full copy and
+// Immich gets one JPG per photo rather than a second edited one.
 //
 // The dot-folder is the same shape as `.photocull-previews/` and
 // `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and
