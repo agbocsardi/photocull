@@ -914,14 +914,24 @@ public enum SyncStore {
     /// session folder — missing, partial, or present but unverified. Empty when
     /// this date has no manifest, which is the case for a session that never
     /// synced. A server-side Finalize refuses to move such a session (§8).
-    static func arrivingFiles(cfg: PCConfig, date: String) throws -> [String] {
+    ///
+    /// A declared RAW is not waited for when its stem is in `rejectedStems`:
+    /// §7 never uploads the RAW of a photo decided `reject`, because the Mac
+    /// keeps that original. Only the RAW is excused — the JPG of a rejected
+    /// photo is still required, and so is every file of a keep or undecided
+    /// photo. Callers pass the decisions from the snapshot they already hold
+    /// under the session lock, never from a separate read (§8).
+    static func arrivingFiles(cfg: PCConfig, date: String,
+                              skippingRAWsOf rejectedStems: Set<String> = []) throws -> [String] {
         guard let incoming = try existingIncomingDirectory(cfg: cfg, date: date),
               let manifest = try readManifestWithBytes(in: incoming, cfg: cfg)?.manifest else {
             return []
         }
+        let excused = Set(manifest.photos.filter { rejectedStems.contains($0.stem) }
+            .compactMap { $0.raw?.name })
         let session = try existingSessionDirectory(cfg: cfg, date: date)
         let stemKinds = try session.map { try scanStemKinds(in: $0, cfg: cfg) } ?? [:]
-        return try manifest.files.compactMap { file in
+        return try manifest.files.filter { !excused.contains($0.name) }.compactMap { file in
             try fileState(file, in: session, incoming: incoming, stemKinds: stemKinds, cfg: cfg)
                 .state == .complete ? nil : file.name
         }
