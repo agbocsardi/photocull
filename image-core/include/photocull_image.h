@@ -46,7 +46,7 @@ typedef struct {
 // Order applied: EXIF orientation -> quarter_turns -> tilt -> crop.
 typedef struct {
     int32_t quarter_turns;   // any integer, normalised mod 4; 1 = 90 degrees clockwise on screen
-    double tilt_degrees;     // positive = clockwise on screen, |tilt| < 45; rotate-to-fill (cover scale)
+    double tilt_degrees;     // positive = clockwise on screen, |tilt| <= 45 (the slider's ends); rotate-to-fill (cover scale)
     uint8_t has_crop;        // 0 = full frame
     double crop_x, crop_y, crop_w, crop_h; // normalised 0...1, origin top-left, in the turned+tilted frame
 } PcEdit;

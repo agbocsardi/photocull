@@ -9,8 +9,9 @@ public enum Decision: String, Codable, Sendable, CaseIterable {
     case keep, reject, undecided
 }
 
-/// Normalized crop rectangle in *oriented display space*, origin top-left.
-/// Values are 0...1 fractions of the oriented image's width/height.
+/// Normalized crop rectangle, origin top-left, in the frame the photo is shown
+/// in after EXIF orientation, quarter turns and tilt (the export applies it
+/// last). Values are 0...1 fractions of that frame's width/height.
 public struct CropRect: Codable, Sendable, Equatable {
     public var x: Double
     public var y: Double
