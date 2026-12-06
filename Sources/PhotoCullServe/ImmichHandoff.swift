@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import PhotoCullCore
 import PhotoCullHost
 import PhotoCullImmich
@@ -41,6 +46,8 @@ final class ImmichHandoff: @unchecked Sendable {
 
     private let cfg: PCConfig
     private let client: ImmichClient
+    /// The API key, held only to scrub it from anything logged or recorded.
+    private let secret: String
     private let stream: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
     private let log: (String) -> Void
@@ -48,10 +55,14 @@ final class ImmichHandoff: @unchecked Sendable {
 
     init(cfg: PCConfig, target: ServeGate.ImmichTarget, log: @escaping (String) -> Void) throws {
         self.cfg = cfg
-        self.log = log
+        self.secret = target.apiKey
+        // Every line this worker logs is scrubbed, so a server echoing the key
+        // back in an error body cannot put it on stderr.
+        let scrubLog: (String) -> Void = { log(Self.scrub($0, secret: target.apiKey)) }
+        self.log = scrubLog
         // A disk-backed spool under the data root: the container's TMPDIR is
         // tmpfs, and a RAW must not be written into RAM.
-        let spool = try ImmichQueue.prepareSpool(cfg: cfg, log: log)
+        let spool = try ImmichQueue.prepareSpool(cfg: cfg, log: scrubLog)
         self.client = ImmichClient(baseURL: target.origin, apiKey: target.apiKey,
                                    spoolDirectory: spool)
         let pair = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
@@ -80,7 +91,7 @@ final class ImmichHandoff: @unchecked Sendable {
         do {
             try ImmichQueue.enqueue(cfg: cfg, date: date)
         } catch {
-            log("immich: could not queue \(date): \(Self.describe(error))")
+            log("immich: could not queue \(date): \(describe(error))")
             return
         }
         log("immich: queued \(date)")
@@ -135,7 +146,7 @@ final class ImmichHandoff: @unchecked Sendable {
         do {
             dates = try ImmichQueue.pendingDates(cfg: cfg)
         } catch {
-            log("immich: cannot read the queue: \(Self.describe(error))")
+            log("immich: cannot read the queue: \(describe(error))")
             return .retry
         }
         for date in dates {
@@ -160,12 +171,12 @@ final class ImmichHandoff: @unchecked Sendable {
         do {
             files = try ImmichQueue.originals(cfg: cfg, date: date)
         } catch {
-            return drop(date, reason: "cannot read archive/\(date): \(Self.describe(error))",
+            return drop(date, reason: "cannot read archive/\(date): \(describe(error))",
                         sent: 0)
         }
         guard !files.isEmpty else {
             do { try ImmichQueue.complete(cfg: cfg, date: date) } catch {
-                log("immich: \(date): cannot clear the queue record: \(Self.describe(error))")
+                log("immich: \(date): cannot clear the queue record: \(describe(error))")
                 return .retry
             }
             log("immich: \(date): no archived originals to upload")
@@ -174,13 +185,14 @@ final class ImmichHandoff: @unchecked Sendable {
         var sent = 0
         for file in files {
             if Task.isCancelled { return .cancelled }
-            let modified: Date
-            do {
-                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-                modified = (attributes[.modificationDate] as? Date) ?? Date()
-            } catch {
-                return drop(date, reason: "cannot read archive/\(date)/\(file.lastPathComponent): "
-                    + error.localizedDescription, sent: sent)
+            // The source is opened with O_NOFOLLOW right before the upload:
+            // a symlink planted in the archive is refused, and the same open
+            // proves the original itself is readable — the one local failure
+            // that can never succeed, as opposed to a spool that cannot be
+            // written (M2).
+            guard let modified = Self.sourceModified(file) else {
+                return drop(date, reason: "cannot read archive/\(date)/\(file.lastPathComponent) "
+                    + "(not a readable regular file)", sent: sent)
             }
             do {
                 // No EXIF reader on this host: the modification time is both
@@ -191,8 +203,8 @@ final class ImmichHandoff: @unchecked Sendable {
             } catch is CancellationError {
                 return .cancelled
             } catch {
-                let reason = Self.describe(error)
-                if Self.isTerminal(error) {
+                let reason = describe(error)
+                if Self.isTerminal(error, source: file) {
                     return drop(date, reason: reason, sent: sent)
                 }
                 log("immich: \(date): stopping after \(sent)/\(files.count) file(s): \(reason)")
@@ -202,9 +214,12 @@ final class ImmichHandoff: @unchecked Sendable {
         do {
             try ImmichQueue.complete(cfg: cfg, date: date)
         } catch {
+            // Still pending: the next pass re-reads the record and re-sends
+            // the date (a cheap dedupe) instead of leaving it stuck until a
+            // restart's resume.
             log("immich: \(date): uploaded \(sent) file(s), but cannot clear the queue record: "
-                + Self.describe(error))
-            return .done
+                + describe(error))
+            return .retry
         }
         log("immich: \(date): uploaded \(sent) file(s)")
         return .done
@@ -217,7 +232,7 @@ final class ImmichHandoff: @unchecked Sendable {
         do {
             try ImmichQueue.fail(cfg: cfg, date: date, reason: note)
         } catch {
-            log("immich: \(date): cannot record the failure: \(Self.describe(error))")
+            log("immich: \(date): cannot record the failure: \(describe(error))")
         }
         log("immich: \(date): skipped: \(note)")
         return .done
@@ -228,14 +243,18 @@ final class ImmichHandoff: @unchecked Sendable {
     /// Whether a failure can never succeed by retrying (§10's rule): a missing
     /// or unreadable local file, or a 4xx that is not 401, 403, 408 or 429.
     /// Transport errors, 5xx and those four statuses are worth another pass.
-    private static func isTerminal(_ error: Error) -> Bool {
+    ///
+    /// `ImmichError.file` covers both an archive copy the multipart writer
+    /// cannot read and a spool it cannot write (a full disk, a vanished spool
+    /// folder), so it is terminal only while the source itself is unreadable.
+    private static func isTerminal(_ error: Error, source file: URL) -> Bool {
         guard let immich = error as? ImmichError else {
             // Anything the client did not produce is a local scan or read.
             return true
         }
         switch immich {
         case .file:
-            return true
+            return Self.sourceModified(file) == nil
         case .transport, .unexpectedResponse:
             return false
         case .http(let status, _):
@@ -244,11 +263,45 @@ final class ImmichHandoff: @unchecked Sendable {
         }
     }
 
-    /// The client's own wording; it never carries the API key.
-    private static func describe(_ error: Error) -> String {
-        if let immich = error as? ImmichError { return immich.description }
-        if let sync = error as? SyncError { return sync.description }
-        return error.localizedDescription
+    /// The client's own wording, with the key scrubbed: this text is logged and
+    /// can become a failed record's reason.
+    private func describe(_ error: Error) -> String {
+        let text: String
+        if let immich = error as? ImmichError {
+            text = immich.description
+        } else if let sync = error as? SyncError {
+            text = sync.description
+        } else {
+            text = error.localizedDescription
+        }
+        return Self.scrub(text, secret: secret)
+    }
+
+    /// `text` with every occurrence of the API key replaced, like the Mac's
+    /// `ImmichReport.text`: a rejected key echoed back in an Immich error body
+    /// must not reach a log line or a failed record.
+    private static func scrub(_ text: String, secret: String) -> String {
+        guard !secret.isEmpty else { return text }
+        return text.replacingOccurrences(of: secret, with: "••••")
+    }
+
+    /// The source's modification time, read through a descriptor opened with
+    /// `O_NOFOLLOW`: a symlink (or anything but a regular file) is refused, and
+    /// the open proves the archive original is readable before the client
+    /// streams it. `nil` means the source can never be uploaded.
+    private static func sourceModified(_ file: URL) -> Date? {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        #if canImport(Darwin)
+        return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        #else
+        return Date(timeIntervalSince1970: TimeInterval(info.st_mtim.tv_sec)
+            + TimeInterval(info.st_mtim.tv_nsec) / 1_000_000_000)
+        #endif
     }
 
     /// PhotoCull's stable per-photo id, like the Mac hand-off (§10).

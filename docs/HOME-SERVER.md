@@ -243,10 +243,15 @@ resumed after a restart. A missing or unreadable archive folder, or a permanent
 Immich rejection (any 4xx except 401, 403, 408 and 429), moves that date to
 `.photocull-immich/failed/<date>` with the reason and the server moves on;
 transport errors, 5xx, 401, 403, 408 and 429 keep the date pending and are
-retried with a 1-to-30-minute backoff while the server runs. The upload body is
-spooled to `$PHOTOCULL_DATA/.photocull-immich/tmp/` on the data disk, not to the
-container's RAM-backed `/tmp`; stale `photocull-immich-*` folders are swept at
-startup. `GET /api/health` then carries
+retried with a 1-to-30-minute backoff while the server runs. A full disk or a
+missing spool folder keeps the date pending too: only an original that cannot be
+read is terminal. The key is never logged or written to a record — Immich error
+text that echoes it is scrubbed. The upload body is spooled to
+`$PHOTOCULL_DATA/.photocull-immich/tmp/` on the data disk, not to the container's
+RAM-backed `/tmp`; stale `photocull-immich-*` folders are swept at startup. A
+symlinked `.photocull-immich/`, `pending/`, `failed/` or `tmp/` refuses startup
+(exit 1) instead of leaving the host running with a queue that never fills.
+`GET /api/health` then carries
 `"immich": {"pending": N, "failed": M}` for a monitoring check:
 
 ```bash
@@ -256,6 +261,10 @@ curl -s -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
 
 A wrong key shows up in `docker compose logs` as HTTP 401 and the date stays
 queued; fix the key file and restart the service to retry at once (or wait for
-the backoff). Immich keeps owning its upload library: PhotoCull sends bytes over
-HTTP and never writes into it (§3). RAW+JPG stacking is not done: Immich v3 has
-no automatic stacker and the client returns no asset ids.
+the backoff). To retry a date that reached `failed/<date>`, remove that record
+and put an empty regular file back as `pending/<date>` (keep the pending one if
+it is still there), then restart the service — startup resumes pending dates.
+Finalizing another date also wakes the worker, but nothing notices a hand-made
+record on a timer. Immich keeps owning its upload library: PhotoCull sends bytes
+over HTTP and never writes into it (§3). RAW+JPG stacking is not done: Immich v3
+has no automatic stacker and the client returns no asset ids.

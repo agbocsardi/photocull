@@ -133,9 +133,13 @@ public enum ImmichQueue {
 
     // MARK: - Spool
 
-    /// `<data root>/.photocull-immich/tmp`, created mode 700 on the data disk,
-    /// with every stale `photocull-immich-*` spool folder removed. The client
-    /// writes each multipart body here, so a RAM-backed `TMPDIR` (the container's
+    /// Prepares the whole queue and returns its spool folder
+    /// (`<data root>/.photocull-immich/tmp`, mode 700 on the data disk, with
+    /// every stale `photocull-immich-*` spool folder removed). Each folder is
+    /// opened through the same real-directory check as the root, so a symlinked
+    /// `pending/` or `failed/` is refused at startup rather than leaving the
+    /// host running and silently doing nothing. The client writes each
+    /// multipart body into the spool, so a RAM-backed `TMPDIR` (the container's
     /// tmpfs) never holds a RAW.
     public static func prepareSpool(cfg: PCConfig, log: (String) -> Void) throws -> URL {
         guard let root = try directory(try root(cfg: cfg), create: true) else {
@@ -162,33 +166,55 @@ public enum ImmichQueue {
             }
         }
         if swept > 0 { log("immich: removed \(swept) stale spool folder(s)") }
+        // Created and pinned here as well: a symlinked record folder is a
+        // startup refusal (exit 1), never a queue that quietly never fills.
+        guard try pendingDirectory(cfg, create: true) != nil,
+              try failedDirectory(cfg, create: true) != nil else {
+            throw SyncError.failure("cannot create the Immich queue folders")
+        }
         return spool.url
     }
 
     // MARK: - What to upload
 
     /// The archived originals of one date: top-level JPGs and RAWs in
-    /// `<archive>/<date>/`, dotfiles and subfolders skipped, sorted by stem,
-    /// then a capture's JPG before its RAW, then by name — the order §9
-    /// promises. Only the archive is read; `trash/` is never touched.
+    /// `<archive>/<date>/`, dotfiles, subfolders and symlinks skipped, sorted
+    /// by stem, then a capture's JPG before its RAW, then by name — the order
+    /// §9 promises. Only the archive is read; `trash/` is never touched.
     public static func originals(cfg: PCConfig, date: String) throws -> [URL] {
         guard SyncStore.validDate(date) else { throw SyncError.badRequest("invalid date") }
         let archive = PCConfig.expandHome(cfg.paths.archive)
         guard archive.utf8.first == UInt8(ascii: "/") else {
             throw SyncError.failure("archive path is not absolute: \(cfg.paths.archive)")
         }
-        let folder = URL(fileURLWithPath: archive).appendingPathComponent(date)
-        let entries = try FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.isDirectoryKey])
+        let folder: FinalizeDirectory
+        do {
+            folder = try FinalizeDirectory(
+                URL(fileURLWithPath: archive).appendingPathComponent(date))
+        } catch {
+            throw SyncError.failure("not a readable directory: \(error.localizedDescription)")
+        }
+        try folder.verifyVisible()
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
+        } catch {
+            throw SyncError.failure("cannot list the folder: \(error.localizedDescription)")
+        }
         let jpgExts = cfg.jpgExtSet
         let rawExts = cfg.rawExtSet
-        let originals = entries.filter { url in
-            let name = url.lastPathComponent
-            guard name.utf8.first != UInt8(ascii: ".") else { return false }
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            guard !isDirectory else { return false }
+        var originals: [URL] = []
+        for name in names {
+            guard name.utf8.first != UInt8(ascii: ".") else { continue }
+            let url = folder.url.appendingPathComponent(name)
             let ext = url.pathExtension.uppercased()
-            return jpgExts.contains(ext) || rawExts.contains(ext)
+            guard jpgExts.contains(ext) || rawExts.contains(ext) else { continue }
+            // lstat relative to the pinned folder: an entry that is a symlink,
+            // or anything but a regular file, is never uploaded.
+            var info = stat()
+            guard fstatat(folder.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG else { continue }
+            originals.append(url)
         }
         return originals.sorted { left, right in
             let leftStem = Array(left.deletingPathExtension().lastPathComponent.utf8)

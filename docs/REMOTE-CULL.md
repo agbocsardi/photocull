@@ -206,8 +206,10 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
   configured. SIGINT/SIGTERM stop the listener cleanly.
 - Exit codes: 2 for a usage error (unknown flag, missing value, bad `--port`,
   `--pwa` not a directory, `--data-root` without `--real`, only one of the
-  Immich flags), 1 for a refused data root, an unacceptable token or key file,
-  an invalid `--immich-url`, or a non-loopback Immich in DEV.
+  Immich flags), 1 for a refused data root, a refused Immich queue folder (a
+  symlinked `.photocull-immich/`, `pending/`, `failed/` or `tmp/`), an
+  unacceptable token or key file, an invalid `--immich-url`, or a non-loopback
+  Immich in DEV.
 
 ## 7. Mac → server upload
 
@@ -540,7 +542,9 @@ read, and nothing is deleted — the archive copy stays as the second copy.
 
 **What is sent.** Top-level JPGs and RAWs in `<data root>/archive/<date>/`, each
 as a separate asset, sorted by stem with a capture's JPG before its RAW, then by
-name; dotfiles and subfolders are skipped. `fileCreatedAt` and
+name; dotfiles, subfolders and symlinks are skipped, and every entry is
+`lstat`ed through the pinned archive folder, so a symlink planted there is never
+followed or uploaded. `fileCreatedAt` and
 `fileModifiedAt` are both the file's modification time: this host has no EXIF
 reader on Linux, and Immich re-reads the original's metadata anyway.
 `deviceAssetId` is the uppercased stem. An empty archive folder (a rejects-only
@@ -553,18 +557,49 @@ time), written atomically and refusing a symlinked folder, like
 confirmed `created` or `duplicate`. Pending dates are resumed once at startup,
 so a restart or a container stop never loses a date.
 
+The queue's own folders are opened at startup through the same real-directory
+check as the data root, so a symlinked `.photocull-immich/`, `pending/`,
+`failed/` or `tmp/` is a startup refusal (exit 1) — never a host that runs and
+silently does nothing.
+
+The one gap is a hard kill in the milliseconds between a successful Finalize
+and the queue write: the date is finalized on disk but has no record, so it is
+never uploaded. Re-queue it by hand — create an empty regular
+`<data root>/.photocull-immich/pending/<date>` (`touch` is enough; the record's
+contents are not read) and restart the host, or finalize another date to wake
+the worker. Only dates that are already finalized belong there.
+
 **Failure classification**, the same rule as the Mac hand-off (§10): a missing
 or unreadable archive folder or file, and a permanent rejection — any 4xx except
 401, 403, 408 and 429 — can never succeed by retrying. The date's record moves
 to `<data root>/.photocull-immich/failed/<date>` with the reason, that outcome is
-logged (counts, never the key), and the pass continues with the next date.
-Transport errors, 5xx, 401, 403, 408 and 429 keep the date pending: the pass
-stops at that date — a server that is down or a key that was rejected is not
-worth hammering — and retries after a backoff that starts at 1 minute and
-doubles to 30 minutes. There is no per-file ledger and no byte-offset resume:
-Immich's checksum dedupe makes re-sending a finished file a cheap `duplicate`,
-so a date is retried whole. The backoff is an in-process timer and lives only
-while the server runs; a restart retries at once.
+logged, and the pass continues with the next date. Transport errors, 5xx, 401,
+403, 408 and 429 keep the date pending: the pass stops at that date — a server
+that is down or a key that was rejected is not worth hammering — and retries
+after a backoff that starts at 1 minute and doubles to 30 minutes. There is no
+per-file ledger and no byte-offset resume: Immich's checksum dedupe makes
+re-sending a finished file a cheap `duplicate`, so a date is retried whole. The
+backoff is an in-process timer and lives only while the server runs; a restart
+retries at once.
+
+The client reports both an archive copy it cannot read and a spool it cannot
+write (a full disk, a missing `tmp/`) as one local-file failure, so the hand-off
+re-opens each source with `O_NOFOLLOW` before the upload: a local-file failure
+for a source that is still readable is a spool problem and keeps the date
+pending, and only an unreadable original is terminal.
+
+Every occurrence of the API key is scrubbed from what is logged and from a
+record's reason (`••••`), so an Immich error body that echoes the rejected key
+back never reaches stderr or `failed/<date>`.
+
+**Retrying a failed date.** Put the record back: delete
+`<data root>/.photocull-immich/failed/<date>` and create
+`<data root>/.photocull-immich/pending/<date>` (empty is fine; keep the old
+pending file if it is still there — a failed record wins over it). Then restart
+the host, which resumes pending dates at startup, or finalize another date so
+its enqueue wakes the worker. Nothing scans for a hand-made record on a timer,
+so while the worker is idle a new `pending/<date>` alone is not noticed. Records
+are `lstat`ed, so move a real file in rather than symlinking one.
 
 **Spool.** The worker gives the client its own spool directory,
 `<data root>/.photocull-immich/tmp/` (mode 700, on the data disk), so the
