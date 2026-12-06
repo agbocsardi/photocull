@@ -330,7 +330,9 @@ answers 404). Before RAWs it re-reads the reject set and skips RAWs rejected on
 either device (including rejected RAW-only stems), and checks again on
 subsequent passes. It also reconciles decisions and rotations with the server
 on every pass (next subsection). Unrejecting a photo makes its RAW eligible
-again; rejecting one never deletes an already-uploaded RAW. Sessions with
+again; rejecting one never deletes an already-uploaded RAW. A RAW skipped this
+way stays declared and never arrives, so the server's Finalize does not wait for
+the RAW of a photo its own sidecar has decided `reject` (§8). Sessions with
 same-stem same-kind duplicates fail the pass rather than reporting "Up to
 date"; entries that are not syncable photos never fail it, they block that
 session's wipe claim (below) and are counted in the status line.
@@ -555,7 +557,15 @@ nothing:
 - 409 `still arriving`: the date has a §7 manifest and at least one declared
   file is not `complete` yet (still missing, partial, or unverified). The body
   names the count. Finalizing now would move a subset and delete the sidecar's
-  decisions for the rest, so finish the upload pass first.
+  decisions for the rest, so finish the upload pass first. One declaration is
+  exempt: the RAW of a photo the session's own sidecar has decided `reject` at
+  finalize time, read from the same in-lock snapshot the moves are planned
+  from. §7 never uploads that RAW — the Mac keeps the original — so waiting for
+  it would refuse the date forever. The exemption covers the RAW only: a
+  declared JPG of a rejected photo must still be `complete` (it goes to
+  `trash/<date>/`), as must the RAW of a keep or undecided photo. A partially
+  staged RAW of a rejected photo is not required either; the leftover partial
+  leaves with the rest of that date's staging folder after the move.
 - 409 `undecided`: at least one photo in the session is still **undecided**; the
   body names the count. The photo set is the one every other route serves: the
   files on disk (orphan RAWs included) unioned with the manifest's declarations,
@@ -581,6 +591,10 @@ replaces a file, and nothing is ever renamed around it.
 The response is the summary (`GET /api/sessions` shape) of what Finalize moved —
 the whole session, because a date with a manifest only finalizes once all of it
 has arrived: `keep` + `reject` = `total`, `undecided` 0, `status` `complete`.
+The counts come from the photo set the other routes serve, so a rejected photo
+counts once even when nothing but its declaration is left — a rejected RAW-only
+stem whose RAW never arrived has no file to move and is still a `reject`, exactly
+as `GET /api/sessions` lists it.
 Then the date is recorded as finalized (§7's
 `.photocull-finalized/<date>` marker, written as soon as the last photo has moved
 and before the session folder, its sidecar and the staging folder go; a crash in

@@ -130,18 +130,26 @@ public enum ServerFinalize {
     private static func readiness(preparation: FinalizePreparation, cfg: PCConfig,
                                   date: String) throws -> (total: Int, keep: Int, reject: Int) {
         do {
-            // §7: a date is finished arriving when every declared file is
-            // `complete`. Moving a half-synced session would archive a subset
-            // and delete the sidecar decisions for the rest.
-            let arriving = try SyncStore.arrivingFiles(cfg: cfg, date: date)
-            guard arriving.isEmpty else {
-                throw ServerFinalizeRefusal.stillArriving("\(arriving.count) file(s) still arriving "
-                    + "for \(date); finish syncing first")
-            }
             // The same photo set every other route serves (`SyncStore.sessionPhotos`):
             // the files on disk — orphan RAWs included — unioned with the
             // manifest's declarations, which may still add stems.
             let manifest = try SyncStore.manifest(cfg: cfg, date: date)
+            // §7 declares every photo's files but deliberately never uploads
+            // the RAW of a photo decided `reject` (the Mac keeps that original),
+            // so waiting for that RAW would refuse this date forever. The
+            // decisions come from the snapshot Finalize read under the session
+            // lock (`preparation.session`), not from a second read.
+            let rejected = Set((manifest?.photos ?? []).map(\.stem)
+                .filter { preparation.session.get($0) == .reject })
+            // §7: a date is finished arriving when every declared file is
+            // `complete`, except that RAW. Moving a half-synced session would
+            // archive a subset and delete the sidecar decisions for the rest.
+            let arriving = try SyncStore.arrivingFiles(cfg: cfg, date: date,
+                                                       skippingRAWsOf: rejected)
+            guard arriving.isEmpty else {
+                throw ServerFinalizeRefusal.stillArriving("\(arriving.count) file(s) still arriving "
+                    + "for \(date); finish syncing first")
+            }
             var stems = Set(preparation.stems)
             for photo in manifest?.photos ?? [] { stems.insert(photo.stem) }
             var keep = 0, reject = 0, undecided = 0
