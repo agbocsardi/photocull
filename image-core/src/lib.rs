@@ -67,8 +67,8 @@ pub fn preview(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>> {
 }
 
 /// Full-resolution edited export JPEG (see `pc_render` in the header).
-pub fn render(_bytes: &[u8], _edit: &Edit) -> Result<Vec<u8>> {
-    Err(Error::Unsupported)
+pub fn render(bytes: &[u8], edit: &Edit) -> Result<Vec<u8>> {
+    jpeg::render(bytes, edit)
 }
 
 /// Edit geometry on oriented RGBA8 pixels; returns (pixels, width, height), tightly packed.
@@ -88,4 +88,41 @@ pub fn cover_scale(width: f64, height: f64, degrees: f64) -> f64 {
 /// Normalised crop -> integer pixel rect, with `ImagePipeline.crop`'s rounding.
 pub fn crop_rect(width: u32, height: u32, x: f64, y: f64, w: f64, h: f64) -> Result<[u32; 4]> {
     crate::geometry::crop_rect(width, height, x, y, w, h)
+}
+
+// ---------------------------------------------------------------------------
+// Seams for `examples/golden.rs` only. Not part of the C ABI, not a supported
+// API, and nothing in the app calls them: they exist so the golden check can
+// build its own inputs with the core's encoder and prove that the fused
+// sampler's output bytes never depend on the band (thread) count.
+
+/// Encode packed RGB8 exactly as the preview and export paths do, with optional
+/// APP1 EXIF and APP2 ICC segments. Test seam for `examples/golden.rs`.
+#[doc(hidden)]
+pub fn encode_test_jpeg(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: i32,
+    exif: Option<&[u8]>,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    jpeg::encode_jpeg(rgb, width, height, quality, exif, icc)
+}
+
+/// The fused sampler on packed RGB8 with an explicit band count. Test seam for
+/// `examples/golden.rs`, which runs the same edits through different band counts
+/// and requires byte-identical output.
+#[doc(hidden)]
+pub fn render_test_bands(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+    orientation: u8,
+    edit: &Edit,
+    bands: usize,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let stride = width as usize * channels;
+    crate::geometry::render_pixels_bands(pixels, width, height, stride, channels, orientation, edit, bands)
 }
