@@ -190,9 +190,9 @@ GPU live tilt keep their current speed. How the editor matches the export:
 1. One library build everywhere: vendored libjpeg-turbo pinned by `Cargo.lock`, built
    with `--locked`, the same crate versions on Mac and in Docker.
 2. Decode: TurboJPEG `RGB` output, accurate DCT (never `TJFLAG_FASTDCT`), fancy
-   upsampling on (the default). For previews, DCT scaling is chosen by a fixed rule: the
-   largest of ½/¼/⅛ that keeps the long edge ≥ 2× the target (any fixed rule works, as
-   long as there is only one).
+   upsampling on (the default). For previews, DCT scaling is chosen by one fixed rule: the
+   smallest of ⅛/¼/½ whose decoded long edge is still ≥ the target, else full size (the
+   libvips shrink-on-load rule; a 24 MP file decodes at ½, then Lanczos3 3000 → 2048).
 3. Orientation: the 8 EXIF cases as an index remap fused into sampling. Quarter turns are
    lossless.
 4. Resample: Lanczos3 via fast_image_resize for downscaling. Tilt uses bilinear with

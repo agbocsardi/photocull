@@ -21,7 +21,7 @@ enum {
     PC_INTERNAL = 5,           // caught panic or encoder failure
 };
 
-// Decoded-pixel ceiling (a 24 MP photo is far below it).
+// Decoded-pixel ceiling, counted after DCT scaling (a 24 MP photo is far below it).
 #define PC_MAX_PIXELS 150000000u
 
 // Bytes owned by the core. Release with pc_free.

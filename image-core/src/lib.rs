@@ -8,7 +8,9 @@
 pub mod color;
 pub mod ffi;
 pub mod geometry;
+pub mod jpeg;
 pub mod raw;
+mod orient;
 
 /// Bumped whenever a preview's or a render's bytes can change (docs §5).
 pub const RENDER_VERSION: u32 = 1;
@@ -55,13 +57,13 @@ pub struct Edit {
 }
 
 /// Probe a JPEG or a RAW's embedded JPEG.
-pub fn probe(_bytes: &[u8]) -> Result<Probe> {
-    Err(Error::Unsupported)
+pub fn probe(bytes: &[u8]) -> Result<Probe> {
+    jpeg::probe(bytes)
 }
 
 /// Remote-cull preview JPEG (see `pc_preview` in the header).
-pub fn preview(_bytes: &[u8], _max_edge: u32) -> Result<Vec<u8>> {
-    Err(Error::Unsupported)
+pub fn preview(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>> {
+    jpeg::preview(bytes, max_edge)
 }
 
 /// Full-resolution edited export JPEG (see `pc_render` in the header).
