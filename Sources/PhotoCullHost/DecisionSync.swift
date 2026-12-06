@@ -13,7 +13,7 @@ import PhotoCullServer
 // idempotent, so an interrupted pass costs a retry, never a lost decision.
 
 extension SyncClient {
-    /// Reconcile one date's `decision` and `rotation` fields.
+    /// Reconcile one date's `decision`, `rotation`, `crop` and `tilt` fields.
     ///
     /// Runs after the manifest `PUT` — by then the server session exists — and
     /// before any RAW is sent, so a reject the phone made is already in the Mac
@@ -23,8 +23,7 @@ extension SyncClient {
     ///
     /// Nothing is written on either side when the two agree: only strictly
     /// newer fields move, and a request is sent only when there are any. Stems
-    /// this Mac does not have locally are ignored, never created, and crop/tilt
-    /// stay Mac-only (§3) — not sent, not applied.
+    /// this Mac does not have locally are ignored, never created.
     func reconcileDecisions(date: String, photos: [SyncLocalPhoto], folder: URL) async throws {
         let route = ["api", "sessions", date]
         let known = Set(photos.map(\.stem))
@@ -37,17 +36,44 @@ extension SyncClient {
             guard !pushes.isEmpty else { return }
             // At most `CullServer.maxChanges` per request (§3), so a Mac that culled
             // a whole session while offline still reconciles in a few batches.
+            var hostAcceptsCropTilt = true
             while !pushes.isEmpty {
-                let batch = Array(pushes.prefix(CullServer.maxChanges))
-                pushes.removeFirst(batch.count)
-                let body = try JSONEncoder().encode(ChangesBody(changes: batch))
-                detail = try await decode(route + ["changes"], body: body,
-                                          type: "application/json", method: "POST")
+                let batch: [Push]
+                if hostAcceptsCropTilt {
+                    let slice = Array(pushes.prefix(CullServer.maxChanges))
+                    pushes.removeFirst(slice.count)
+                    batch = slice
+                } else {
+                    pushes.removeAll { $0.isCropOrTilt }
+                    guard !pushes.isEmpty else { break }
+                    let slice = Array(pushes.prefix(CullServer.maxChanges))
+                    pushes.removeFirst(slice.count)
+                    batch = slice
+                }
+                let sent: [Push]
+                do {
+                    let body = try JSONEncoder().encode(ChangesBody(changes: batch))
+                    detail = try await decode(route + ["changes"], body: body,
+                                              type: "application/json", method: "POST")
+                    sent = batch
+                } catch let issue as Issue where issue.statusCode == 400
+                    && hostAcceptsCropTilt && batch.contains(where: \.isCropOrTilt) {
+                    // Older servers accept only `decision` and `rotation` (§7):
+                    // drop `crop`/`tilt` for this pass and retry the batch with
+                    // the two fields they know so the date still converges.
+                    hostAcceptsCropTilt = false
+                    let fallback = batch.filter { !$0.isCropOrTilt }
+                    guard !fallback.isEmpty else { continue }
+                    let body = try JSONEncoder().encode(ChangesBody(changes: fallback))
+                    detail = try await decode(route + ["changes"], body: body,
+                                              type: "application/json", method: "POST")
+                    sent = fallback
+                }
                 // The host clamps `at` to its own now + 60 s (§3), so a Mac clock
                 // that runs ahead lands a *smaller* stamp than it sent. Adopting the
                 // host's stamp for a value it reports as ours keeps the next pass
                 // from sending the same field again.
-                try adopt(from: detail, pushed: batch, date: date, folder: folder)
+                try adopt(from: detail, pushed: sent, date: date, folder: folder)
             }
             // A value that came back different was overruled by a newer write while
             // the push was in flight; that writer's stamp wins, so pull it.
@@ -70,27 +96,40 @@ extension SyncClient {
     /// One field the Mac stamped later than the server, in wire form.
     private struct Push: Encodable {
         var stem: String
-        /// `decision` or `rotation` — the only fields API v1 accepts (§3).
+        /// `decision`, `rotation`, `crop` or `tilt` (§3).
         var field: String
         var value: Value
         /// Unix milliseconds of the Mac's change; the host clamps it (§3).
         var at: Int64
 
-        /// A decision's string or a rotation's integer.
+        /// A decision's string, a rotation's integer, a tilt's number, or a crop
+        /// rectangle / null.
         enum Value: Encodable {
             case decision(DecisionValue)
             case rotation(Int)
+            case crop(PhotoCullServer.CropRect?)
+            case tilt(Double)
 
             func encode(to encoder: any Encoder) throws {
                 var container = encoder.singleValueContainer()
                 switch self {
                 case .decision(let decision): try container.encode(decision.rawValue)
                 case .rotation(let turns): try container.encode(turns)
+                case .crop(let rect):
+                    if let rect { try container.encode(rect) } else { try container.encodeNil() }
+                case .tilt(let degrees): try container.encode(degrees)
                 }
             }
         }
 
         /// The same field as a sidecar change, stamped with `stamp`.
+        var isCropOrTilt: Bool {
+            switch value {
+            case .crop, .tilt: return true
+            case .decision, .rotation: return false
+            }
+        }
+
         func change(at stamp: Int64) -> PhotoCullCore.SessionChange {
             switch value {
             case .decision(let decision):
@@ -98,6 +137,14 @@ extension SyncClient {
                              value: .decision(SyncClient.decision(decision)), at: stamp)
             case .rotation(let turns):
                 return .init(stem: stem, field: .rotation, value: .rotation(turns), at: stamp)
+            case .crop(let rect):
+                return .init(stem: stem, field: .crop,
+                             value: .crop(rect.map {
+                                 PhotoCullCore.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                             }),
+                             at: stamp)
+            case .tilt(let degrees):
+                return .init(stem: stem, field: .tilt, value: .tilt(degrees), at: stamp)
             }
         }
     }
@@ -122,6 +169,19 @@ extension SyncClient {
                 try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .rotation,
                                      value: .rotation(photo.rotation), at: at))
+            }
+            if let at = photo.stamps?.crop, at > local.stamp(photo.stem, .crop) {
+                try checkClock(at, date: date, stem: photo.stem)
+                changes.append(.init(stem: photo.stem, field: .crop,
+                                     value: .crop(photo.crop.map {
+                                         PhotoCullCore.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                     }),
+                                     at: at))
+            }
+            if let at = photo.stamps?.tilt, at > local.stamp(photo.stem, .tilt) {
+                try checkClock(at, date: date, stem: photo.stem)
+                changes.append(.init(stem: photo.stem, field: .tilt,
+                                     value: .tilt(photo.tilt), at: at))
             }
         }
         guard !changes.isEmpty else { return }
@@ -166,6 +226,21 @@ extension SyncClient {
                 out.append(Push(stem: photo.stem, field: "rotation",
                                 value: .rotation(local.quarterTurns(for: photo.stem)), at: rotation))
             }
+            let crop = local.stamp(photo.stem, .crop)
+            if crop > (photo.stamps?.crop ?? 0) {
+                let normalized = Session.normalizedCrop(local.crop(for: photo.stem))
+                out.append(Push(stem: photo.stem, field: "crop",
+                                value: .crop(normalized.map {
+                                    PhotoCullServer.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                }),
+                                at: crop))
+            }
+            let tilt = local.stamp(photo.stem, .tilt)
+            if tilt > (photo.stamps?.tilt ?? 0) {
+                out.append(Push(stem: photo.stem, field: "tilt",
+                                value: .tilt(Session.normalizedTilt(local.tilt(for: photo.stem))),
+                                at: tilt))
+            }
         }
         return out
     }
@@ -182,6 +257,8 @@ extension SyncClient {
             switch push.value {
             case .decision: stamp = photo.stamps?.decision ?? 0
             case .rotation: stamp = photo.stamps?.rotation ?? 0
+            case .crop: stamp = photo.stamps?.crop ?? 0
+            case .tilt: stamp = photo.stamps?.tilt ?? 0
             }
             guard stamp > 0 else { continue }
             alignments.append(.init(change: push.change(at: stamp), pushedAt: push.at))
@@ -203,6 +280,14 @@ extension SyncClient {
         switch push.value {
         case .decision(let decision): return photo.decision == decision
         case .rotation(let turns): return photo.rotation == ((turns % 4) + 4) % 4
+        case .crop(let rect):
+            guard let rect else { return photo.crop == nil }
+            guard let mine = photo.crop else { return false }
+            return abs(mine.x - rect.x) < 1e-9 && abs(mine.y - rect.y) < 1e-9
+                && abs(mine.w - rect.w) < 1e-9 && abs(mine.h - rect.h) < 1e-9
+        case .tilt(let degrees):
+            // The host stores the tilt on the Mac's 0.25° grid (§3).
+            return abs(photo.tilt - Session.normalizedTilt(degrees)) < 1e-9
         }
     }
 

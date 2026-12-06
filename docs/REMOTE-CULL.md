@@ -101,12 +101,14 @@ When a host cannot serve a preview yet (e.g. a Linux server before the source
 has arrived, or a RAW with no embedded JPEG), `preview` carries a `-pending`
 suffix on `?v=`; once the preview arrives it switches to `?v=<etag>`, matching
 the preview's `ETag`.
-`decision` is always present (`undecided` when unset). `crop` is
-`{"x","y","w","h"}` or null. `stamps` is additive:
-`{"decision": <unix ms>, "rotation": <unix ms>}` carries the sidecar's own
-per-field stamps (§2), so another writer can tell which side last changed a
-field of the shared session (§7). A field without a stamp is omitted, and the
-key is absent when neither has one; a client that does not use it ignores it.
+`decision` is always present (`undecided` when unset). `rotation` is quarter
+turns 0–3, `tilt` degrees (−45…45, 0 when none) and `crop` is
+`{"x","y","w","h"}` in the turned-and-tilted frame or null. `stamps` is
+additive: `{"decision": <unix ms>, "rotation": <unix ms>, "crop": <unix ms>,
+"tilt": <unix ms>}` carries the sidecar's own per-field stamps (§2), so another
+writer can tell which side last changed a field of the shared session (§7). A
+field without a stamp is omitted, and the key is absent when none of them has
+one; a client that does not use it ignores it.
 
 ### GET /api/sessions/{date}/photos/{stem}/preview
 `image/jpeg`, long edge ≤ 2048 px, EXIF orientation already applied, no crop,
@@ -119,10 +121,24 @@ immutable` (the URL carries `?v=<etag>`).
 {"changes": [{"stem": "DSCF0001", "field": "decision", "value": "keep",
               "at": 1763650000000}]}
 ```
-- `field`: `decision` (value `keep` | `reject` | `undecided`) or `rotation`
-  (value integer quarter turns 0–3). v1 accepts only these two; `crop` and
-  `tilt` stay Mac-only for now.
+- `field`: one of the four shared fields (§2).
+  - `decision`: value `keep` | `reject` | `undecided`.
+  - `rotation`: value integer quarter turns 0–3 (0 clears).
+  - `crop`: value `{"x","y","w","h"}` of four **finite** numbers, each in
+    0…1 with `w` and `h` above 0, or `null` to clear. The server applies the
+    Mac's own rule to it (`AppState.commitCrop`): clamp with
+    `CropRect.clamped(minSize: 0.02)`, and a rect that is full-frame within
+    the sidecar's 0.005 tolerance clears the crop instead of storing it.
+  - `tilt`: value degrees as a number, finite and |tilt| ≤ 45. It is rounded
+    to the Mac's 0.25° grid, and |tilt| < 0.05 clears the tilt, exactly as the
+    Mac's slider and `AppState.commitCrop` do — the sidecar stores what the Mac
+    would store.
+  Anything else — a missing field, another field name, a non-finite or
+  out-of-range number, a rect with a non-positive side, a string where a number
+  belongs — is a 400 with a message naming the field.
 - `at`: client Unix ms. The server clamps `at` to at most its own now + 60 s.
+- One stamp per field, as §2: a batch may carry `decision`, `rotation`, `crop`
+  and `tilt` changes for the same stem in any order; they merge independently.
 - Applied with the merge rule above, so replaying a queue is idempotent —
   approximately: when a client's `at` is ahead of the server clock, the clamp
   stores `now + 60 s`, so a later replay of the same request can stamp the
@@ -282,7 +298,7 @@ settings. The server is designed for one source library per data root.
   Decisions already work via the usual sidecar API. Listing and detail show the
   union of the manifest and the files on disk (including RAW-only stems);
   `hasRaw` also reflects a declared but unreceived RAW.
-- **PUT S/edits/{stem}** — the Mac-rendered edited keeper of a manifest photo,
+- **PUT S/edits/{stem}** — a Mac-rendered edited keeper of a manifest photo,
   `image/jpeg`, at most 64 MiB and structurally checked like a preview but with
   dimensions up to 65535 px (it is the full-resolution export, not a preview).
   The stem must be a photo the manifest declares a `jpg` for; anything else is a
@@ -295,6 +311,11 @@ settings. The server is designed for one source library per data root.
   write takes the session-folder lock like a manifest PUT (§7), so a render
   cannot land after a server-side Finalize's in-lock check; another writer
   holding that lock is the existing 409 `locked`.
+  This upload is compatibility-only: a server that renders its own edits at
+  Finalize (§8) overwrites the stem's render with its own at the authoritative
+  sidecar and drops the ones it does not reproduce, so a Mac-uploaded render
+  never decides what reaches Immich. Keep sending it — an older server that does
+  not render still needs it.
 - **DELETE S/edits/{stem}** — withdraws that render: the photo's edit returned
   to the identity, or it was decided `reject`. Returns 204, also when nothing
   was stored — including a stem longer than 246 bytes, whose render name could
@@ -352,20 +373,22 @@ session's wipe claim (below) and are counted in the status line.
 
 ### Decisions travel both ways
 
-`decision` and `rotation` are shared state, not upload bookkeeping: the phone
-culls against the server's sidecar, the Mac culls against its own, and each
-pass reconciles the two. Crop and tilt stay Mac-only (§3) — never sent, never
-applied. There is no queue on either side. Per date, after the manifest `PUT`
-(so the server session exists) and **before** any RAW is sent:
+`decision`, `rotation`, `crop` and `tilt` are shared state, not upload
+bookkeeping: the phone culls and edits against the server's sidecar, the Mac
+against its own, and each pass reconciles the two. There is no queue on either
+side. Per date, after the manifest `PUT` (so the server session exists) and
+**before** any RAW is sent:
 
 1. **Pull** — `GET /api/sessions/{date}` names a stamp for every field (§3).
    Every field whose server stamp is newer than the Mac's is written into the
    Mac sidecar through the same locked read→merge→write the embedded API uses
    (the `SessionStore` merge), so an open session reloads through its sidecar
-   watch and a closed one through the sidebar.
+   watch and a closed one through the sidebar. A crop arrives as the rect the
+   phone stored (already clamped by the server, §3) and a tilt as the stored
+   degrees, so both sides hold byte-identical values.
 2. **Push** — every field whose Mac stamp is newer goes out as
    `POST /api/sessions/{date}/changes` with `at` set to that stamp, at most
-   1,000 changes per request.
+   1,000 changes per request (fields and stems counted together).
 
 Because the whole state is compared every pass and both stores merge by stamp,
 the "offline queue" needs nothing special: edits made while the server was
@@ -400,9 +423,10 @@ syncing again applies the same pull.
 The pull happens before the RAW pass and before the wipe claim is computed, so
 a reject made on the phone is already in the Mac sidecar when this same pass
 decides which RAWs it still has to upload and whether the session is safe to
-wipe. Stems the Mac does not have locally are ignored, never created, and
-`last_index` is never sent or applied in this direction. Fields stamped 0 on
-both sides — values written before this contract had stamps, for example by the
+wipe. It also means a phone-side crop or tilt is in the Mac sidecar before the
+server's Finalize can render it (§8). Stems the Mac does not have locally are
+ignored, never created, and `last_index` is never sent or applied in this
+direction. Fields stamped 0 on both sides — values written before this contract had stamps, for example by the
 Go app — are never "newer", so they do not converge on their own; decide the
 photo once on either side to stamp it. The same holds for an identical stamp
 carrying different values: the §2 merge keeps the value already on disk and
@@ -413,7 +437,10 @@ error: every other date still syncs and the pass still succeeds, and every
 later pass skips it the same way until the Mac's own copy of the date is
 finalized or removed. Whichever write reaches the refusal first — the manifest
 `PUT` before this reconcile or the `POST …/changes` inside it — ends that
-date's pass the same way.
+date's pass the same way. Against an older server that accepts only `decision`
+and `rotation` (400 on `crop`/`tilt`), the Mac falls back for that pass to
+pushing `decision` and `rotation` alone so those fields still converge until
+the server is upgraded.
 
 ### Per-file state and “safe to wipe”
 
@@ -479,11 +506,24 @@ verified copy.
 
 ### Edited keepers travel through the server
 
-A home-server owner finalizes on the server, which never receives crop or tilt
-(§3) and, while the edit contract is still Mac-side, does not render edits
-itself. So a cropped, tilted or rotated keeper is rendered on the Mac during
-the same sync pass, uploaded to the server, and uploaded from there to Immich
-after the server's Finalize (§9):
+A home-server owner finalizes on the server, which renders the edited keepers
+itself from its own sidecar at Finalize time (§8) and hands them on to Immich
+with the originals (§9). Crop, tilt and rotation reach it through the same
+`POST …/changes` reconcile below (§3), so the sidecar the server finalizes is
+the authoritative edit set — a phone edit made after the last Mac pass is
+rendered too.
+
+The Mac's own render pass is **compatibility only** now: an older server that
+does not render stores the Mac's upload and uses it, so the pass keeps working
+for one release. A server that renders its own edits ignores the Mac's uploads
+and overwrites them at Finalize (§8); the Mac does not have to stop sending
+them. The pass also does not need the server to hold the same crop: when the two
+agree on stamps the server already has it, and when the phone edited a keeper
+the Mac pulled that edit before this pass (§7 "Decisions travel both ways").
+
+So a cropped, tilted or rotated keeper is rendered on the Mac during the same
+sync pass, uploaded to the server, and — on a server that does not render
+itself — uploaded from there to Immich after the server's Finalize (§9):
 
 - **What the Mac renders.** For every photo the manifest declares with a JPG,
   whose local sidecar decision is not `reject` and whose edit is not the
@@ -649,19 +689,35 @@ What moves, where, and with what guarantees:
   partials go; its per-file `.lock` files stay, as §7 explains.
   `.photocull-previews/<date>/` is dropped too: previews are disposable. Both
   cleanups are best effort; a leftover folder is inert and safe to delete
-  manually. `.photocull-edits/<date>/` (the Mac's rendered edited keepers, §7)
-  is kept only while the §9 hand-off still has to upload it: the hand-off
-  removes it after every asset of the date was confirmed or the date was
-  dropped, and a host with no hand-off deletes it here. It is derived data
-  either way — losing it costs the edited copy, never a photo.
-- No crop, tilt or rotation is rendered, and no `dump`/exports are written. That
-  is a policy choice, not a platform limit: rendering is portable (`ImagePipeline`
-  calls image-core on Linux too, §8 of CORE-SPEC.md), but the server's Finalize
-  runs `.original` with no dump, so keepers keep their own bytes. The Mac does
-  render edited keepers, but before upload — during its §7 sync pass, never here.
-  Nothing deletes or evicts Mac files here, and nothing deletes
-  `archive/<date>/` either: those keepers are the durable second copy, and §9
-  only reads them.
+  manually. `.photocull-edits/<date>/` is kept only while the §9 hand-off still
+  has to upload it: the hand-off removes it after every asset of the date was
+  confirmed or the date was dropped, and a host with no hand-off deletes it here.
+  It is derived data either way — losing it costs the edited copy, never a photo.
+- **Edited keepers.** A host with the §9 hand-off configured renders them itself,
+  from the same authoritative sidecar it finalizes (a phone crop or tilt is in
+  it through §3/§7). Every non-rejected JPG whose crop is not full-frame, tilt
+  is non-zero or rotation is non-zero (`ImmichEdits.plan`, the Mac's own rule)
+  is rendered under the session lock, after every refusal check has passed and
+  before any photo moves — from the exact locked sidecar and inbox JPG —
+  straight into `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg` through
+  `ImagePipeline.export` — image-core's q95 export, byte-identical on
+  every host (§8 of `CORE-SPEC.md`). After the moves it prunes renders for
+  stems that no longer carry an edit and re-keys the surviving ones to the
+  archive names Finalize reported (`ImmichEdits.rekey`), so a `_2` collision
+  suffix cannot attach an edit to another photo: the server's own render
+  supersedes whatever the Mac uploaded for the same stem, and a keeper that no
+  longer has an edit leaves none behind. A render that fails — an unreadable
+  JPG keeper, a stem longer than 246 UTF-8 bytes, a folder it cannot write — is
+  logged and skipped as derived data: if a Mac-uploaded render for that stem is
+  already there it is kept; otherwise the originals upload without it, and the
+  finalize always goes on. A date whose finalize is refused never renders and
+  never touches `.photocull-edits/<date>/`. Without a hand-off nothing is
+  rendered at all.
+- No crop, tilt or rotation is applied to the archived bytes, and no
+  `dump`/exports are written. Keepers keep their own bytes; the rendered edit is
+  a separate asset beside them (§9), never a replacement. Nothing deletes or
+  evicts Mac files here, and nothing deletes `archive/<date>/` either: those
+  keepers are the durable second copy, and §9 only reads them.
 
 ## 9. Immich upload (library and server hand-off)
 
@@ -728,10 +784,14 @@ followed or uploaded. `fileCreatedAt` and
 reader on Linux, and Immich re-reads the original's metadata anyway.
 `deviceAssetId` is the uppercased stem.
 
-A keeper the owner cropped, tilted or rotated on the Mac also carries a rendered
-edit, uploaded as one more asset right after that capture's own files (§7):
+A keeper the owner cropped, tilted or rotated also carries a rendered edit,
+uploaded as one more asset right after that capture's own files (§7):
 `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, `deviceAssetId`
-`<STEM>-EDIT`. Immich v3 has no `deviceAssetId` and no automatic stacking, so it
+`<STEM>-EDIT`. The server's Finalize renders and names it itself (§8), so the
+render describes the sidecar the date was finalized from and is already on its
+archive name; a Mac-uploaded render for the same stem is overwritten by the
+server's, and any Mac render the server did not reproduce is gone — the server's
+edit set is the authoritative one. Immich v3 has no `deviceAssetId` and no automatic stacking, so it
 arrives as a separate asset beside the JPG and RAW, exactly like §10. A render is
 sent only when `<archive>/<date>/` holds exactly one JPG with its stem — the
 keeper it was made for. A stem with no archived JPG (rejected), or with more

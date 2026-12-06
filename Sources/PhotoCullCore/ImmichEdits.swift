@@ -4,18 +4,19 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
-// ImmichEdits.swift — the rendered "edited keeper" copies the Mac app's Immich
-// hand-off uploads beside the archived originals (docs/REMOTE-CULL.md §10).
+// ImmichEdits.swift — the rendered "edited keeper" copies uploaded to Immich
+// beside the archived originals (docs/REMOTE-CULL.md §8, §9, §10).
 //
 // A session's cropped, tilted or rotated keepers are rendered to JPEG *before*
-// Finalize, while the inbox sidecar still exists, into a derived cache outside
-// the inbox, archive and dump:
+// Finalize moves the originals, while the inbox sidecar still exists, into a
+// derived dot-folder outside the inbox, archive and dump:
 //
-//     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+//     Mac:    <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+//     Server: <parent of inbox>/.photocull-edits/<date>/<STEM>-edit.jpg
 //
-// The dot-folder is the same shape as `.photocull-previews/` and
-// `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and
-// it lives in the already mode-gated library root, so a DEV run can only ever
+// Both dot-folders share the shape of `.photocull-previews/` and
+// `.photocull-incoming/`: they are never seen by Library, Ingest or Finalize,
+// and live in the already mode-gated library root, so a DEV run can only ever
 // write inside the dev library. Nothing here touches the originals.
 
 public enum ImmichEdits {
@@ -82,20 +83,35 @@ public enum ImmichEdits {
     /// The keep/undecided photos in one session whose sidecar edit is not the
     /// identity. The Mac rule treats `undecided` as a keeper, so only `reject`
     /// is excluded; a RAW-only stem has no decodable source and is skipped.
-    public static func plan(cfg: PCConfig, date: String) throws -> [Job] {
+    ///
+    /// `destinationFolder` defaults to this cache's date folder (the Mac's
+    /// pre-Finalize renders, §10). The server's own Finalize passes its
+    /// `.photocull-edits/<date>/` so the render lands where the hand-off reads
+    /// and uploads from (§7/§8/§9).
+    public static func plan(cfg: PCConfig, date: String,
+                            destinationFolder: URL? = nil) throws -> [Job] {
         let folder = Library.inboxFolder(cfg: cfg, date: date)
         let session = try Session.load(folder: folder)
         let (pairs, _) = try FilePairs.scan(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
-        let cache = try directory(cfg: cfg, date: date)
+        let cache = try destinationFolder ?? directory(cfg: cfg, date: date)
+        return plan(session: session, jpgPairs: pairs.map { ($0.stem, $0.jpg) },
+                    date: date, destinationFolder: cache)
+    }
+
+    /// Plan directly from a session and scanned pairs already captured under a
+    /// lock (used by server Finalize's `beforeMoves` hook so the rendered set
+    /// describes the exact sidecar Finalize moves, never a racing re-read).
+    public static func plan(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String,
+                            destinationFolder: URL) -> [Job] {
         var jobs: [Job] = []
-        for pair in pairs {
+        for pair in jpgPairs {
             guard session.get(pair.stem) != .reject else { continue }
             let crop = session.crop(for: pair.stem)
             let tilt = session.tilt(for: pair.stem)
             let turns = session.quarterTurns(for: pair.stem)
             guard !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0 else { continue }
             jobs.append(Job(date: date, stem: pair.stem, source: pair.jpg,
-                            destination: cache.appendingPathComponent(pair.stem + "-edit.jpg"),
+                            destination: destinationFolder.appendingPathComponent(pair.stem + "-edit.jpg"),
                             crop: crop, tilt: tilt, quarterTurns: turns))
         }
         return jobs

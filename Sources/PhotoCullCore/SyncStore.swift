@@ -1083,8 +1083,9 @@ public enum SyncStore {
         return found.sorted { $0.stem.utf8.lexicographicallyPrecedes($1.stem.utf8) }
     }
 
-    /// Stores an edited keeper the Mac rendered from its own sidecar (§7). The
-    /// host never renders: it has no ImageIO and never receives crop or tilt.
+    /// Stores an edited keeper the Mac rendered from its own sidecar (§7).
+    /// Compatibility-only for older servers: a host that renders its own edits
+    /// at Finalize overwrites or prunes these from the authoritative sidecar (§8).
     ///
     /// The stem must be a JPG the manifest declares, so an edit can only ever
     /// describe a photo this session really holds. Written atomically, like
@@ -1201,6 +1202,69 @@ public enum SyncStore {
             throw SyncError.failure("cannot remove the edits for \(date)")
         }
         rmdir(rootURL.path)
+    }
+
+    /// Creates `<parent of inbox>/.photocull-edits/<date>/` for a render the
+    /// host makes itself (the server's Finalize, §8), refusing a symlinked root
+    /// or date folder like every other write here. Nothing else is implied: the
+    /// caller writes and replaces the renders inside it.
+    public static func prepareEditsDirectory(cfg: PCConfig, date: String) throws -> URL {
+        try requireDate(date)
+        return try ensureEditsDirectory(cfg: cfg, date: date).url
+    }
+
+    /// True when `<parent of inbox>/.photocull-edits/<date>/<name>` exists as a
+    /// regular, non-symlink file inside a real date folder.
+    public static func hasEditFile(cfg: PCConfig, date: String, name: String) -> Bool {
+        guard validDate(date), plainComponent(name),
+              let rootURL = try? editsRoot(cfg: cfg),
+              let root = try? openExistingDirectory(rootURL),
+              let folder = try? root.openExistingChildDirectory(date) else { return false }
+        var st = stat()
+        return fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+            && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Removes every entry in `<parent of inbox>/.photocull-edits/<date>/` not
+    /// in `keeping`, using pinned directory descriptors (`unlinkat`, never
+    /// path-based recursive removal). Drops the date folder (and an empty root)
+    /// when nothing remains.
+    public static func pruneEdits(cfg: PCConfig, date: String, keeping: Set<String>) throws {
+        guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
+        let rootURL = try editsRoot(cfg: cfg)
+        guard let root = try openExistingDirectory(rootURL) else { return }
+        let folder: FinalizeDirectory?
+        do {
+            folder = try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+        guard let folder else { return }
+        try folder.verifyVisible()
+        let fd = dup(folder.fd)
+        guard fd >= 0, let stream = fdopendir(fd) else {
+            if fd >= 0 { close(fd) }
+            throw SyncError.failure("cannot enumerate the edits for \(date)")
+        }
+        defer { closedir(stream) }
+        var remaining = false
+        while let entry = readdir(stream) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            if keeping.contains(name) {
+                remaining = true
+                continue
+            }
+            _ = unlinkat(folder.fd, name, 0)
+        }
+        if !remaining {
+            if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
+                throw SyncError.failure("cannot remove the edits for \(date)")
+            }
+            rmdir(rootURL.path)
+        }
     }
 
     /// The uppercased stem of a manifest JPG, so an edit is only stored for a

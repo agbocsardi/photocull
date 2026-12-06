@@ -120,12 +120,14 @@ public enum Finalize {
         func rejectedOrphan(_ raw: URL) -> Bool {
             rejectOrphans && session.get(stem(of: raw)) == .reject
         }
-        try hooks.prepare?(FinalizePreparation(
+        let preparation = FinalizePreparation(
             session: session,
+            jpgPairs: pairs.map { ($0.stem, $0.jpg) },
             stems: pairs.map(\.stem) + orphans.map(stem(of:)),
             rejectedNames: pairs.filter { session.get($0.stem) == .reject }
                 .flatMap { [$0.jpg.lastPathComponent] + ($0.raw.map { [$0.lastPathComponent] } ?? []) }
-                + orphans.filter(rejectedOrphan).map { $0.lastPathComponent }))
+                + orphans.filter(rejectedOrphan).map { $0.lastPathComponent })
+        try hooks.prepare?(preparation)
         let archiveURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)).appendingPathComponent(date))
         let dumpURL = canonical(dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date))
         try validateOutputs(input: input.url, outputs: dump ? [archiveURL, dumpURL] : [archiveURL])
@@ -179,6 +181,7 @@ public enum Finalize {
             }
             orphanPlans.append((raw, dst))
         }
+        try hooks.beforeMoves?(preparation)
         let invocation = UUID().uuidString
         let claims = try input.privateDirectory(".photocull-claims-\(invocation)-")
         var record: FinalizeRecovery?

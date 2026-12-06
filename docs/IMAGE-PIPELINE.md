@@ -46,7 +46,7 @@ scratch crate outside the repository.
 | `ImagePipeline.rotateQuarter` / `applyOrientation` | `CGContext` + affine, `interpolationQuality = .none` | Lossless quarter turns and flips; RGBA premultiplied in the source colour space. | Exact (a pure pixel shuffle). |
 | `ImagePipeline.coverScale` | Swift math | Scale so a rotated canvas stays covered. Shared with the GPU live-tilt view (`ImagePane.liveTiltImage`). | **Exact formula** (the editor overlay depends on it). |
 | `ImagePipeline.rotateToFill` | `CGContext.rotate/scale/draw`, default interpolation | Tilt about the centre, scaled up by `coverScale`, same canvas size, source colour space. | Geometry exact. Interpolation may change (tilt always magnifies, so bilinear is enough). |
-| `ImagePipeline.export` | the above + `writeJPEG` *(now `ImageCore.render`, q95)* | Order: quarter turns → tilt → crop → JPEG at `exportQuality` 0.9. With no edit, a byte copy. Used by Finalize `.applyCrop` and `ImmichEdits.render` (Mac, and the Mac-rendered server edits in §7 of REMOTE-CULL). | Order and geometry exact; byte copy when there is no edit. |
+| `ImagePipeline.export` | the above + `writeJPEG` *(now `ImageCore.render`, q95)* | Order: quarter turns → tilt → crop → JPEG at `exportQuality` 0.9. With no edit, a byte copy. Used by Finalize `.applyCrop` and `ImmichEdits.render` (the Mac's cache, and the server's own Finalize renders in REMOTE-CULL §8). | Order and geometry exact; byte copy when there is no edit. |
 | `ImagePipeline.encodeJPEG` / `writeJPEG` | `CGImageDestination`, `LossyCompressionQuality` | JPEG encode. **Metadata: none is copied** (verified: DateTimeOriginal, Make and Orientation are all absent from today's edited export). The **ICC profile is kept** (a Display P3 source stays P3). | Owner decision (§7 Q2). Proposal: keep the ICC and carry EXIF with orientation reset to 1. |
 | `PreviewStore.generate` + `sRGB()` | `load(data:)` at 2048, then a `CGContext` redraw into sRGB when the source is not sRGB, quality 0.8 | Remote-cull previews: long edge ≤ 2048, orientation applied, no edits, sRGB, `formatVersion = 1`. Mac only; Linux serves cached or uploaded previews. | 2048 rule, orientation, sRGB, the cache/ETag/stamp machinery. The pixels can change (bump `formatVersion`). |
 | `PreviewStore.previewStatus` | `ImagePipeline.canDecode` (64 px decode) | "Can this host make a preview?" | Semantics only. |
@@ -380,6 +380,13 @@ the container and compare hashes; DEV Finalize `.applyCrop` dump; `check-edit-re
 the C1/C2 /tmp harness flows from the TODO log.
 
 **(d) API + sync for crop and tilt** (contract first; implementation after c).
+**Status:** implemented — REMOTE-CULL §3 accepts
+`crop`/`tilt` changes with per-field stamps, `GET` carries both with their stamps,
+`DecisionSync` reconciles all four fields (pull, push, host-stamp adoption,
+clock-skew rule), and a `photocull-serve` Finalize renders edited keepers itself
+for the §9 hand-off into `.photocull-edits/` (ported image-core export) and
+re-keys them to the archive names. The Mac's `.photocull-edits` upload is kept
+for one release as compatibility with older servers (REMOTE-CULL §7).
 Scope: REMOTE-CULL §3 `POST …/changes` accepts `crop` (`{x,y,w,h}` or null) and `tilt`
 (degrees, bounded like the Mac slider ±45, 0.25 steps), with stamps; `GET` already
 carries `crop`, so add `tilt` and their stamps; `DecisionSync` reconciles all four fields;

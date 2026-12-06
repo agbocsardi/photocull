@@ -490,7 +490,8 @@ public struct SyncClient: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             let error = try? JSONDecoder().decode(ServerError.self, from: response.0)
             if error?.finalized == true { throw ServerFinalized() }
-            throw Issue("HTTP \(http.statusCode)" + (error.map { ": \($0.error)" } ?? ""))
+            throw Issue("HTTP \(http.statusCode)" + (error.map { ": \($0.error)" } ?? ""),
+                        statusCode: http.statusCode)
         }
         return response.0
     }
@@ -507,7 +508,11 @@ public struct SyncClient: Sendable {
     /// Internal, not private: `DecisionSync.swift` reports its refusals with it.
     struct Issue: LocalizedError {
         let message: String
-        init(_ message: String) { self.message = message }
+        let statusCode: Int?
+        init(_ message: String, statusCode: Int? = nil) {
+            self.message = message
+            self.statusCode = statusCode
+        }
         var errorDescription: String? { message }
     }
 

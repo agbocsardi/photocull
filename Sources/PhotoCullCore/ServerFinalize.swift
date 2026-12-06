@@ -52,12 +52,18 @@ public struct ServerFinalizeResult: Sendable, Equatable {
     public var reject: Int
     /// Session folders kept because they still hold more than a sidecar.
     public var retainedFolders: [String]
+    /// Inbox file name → the name it was given in `archive/<date>/`, so the
+    /// host can key an edited keeper's render on the name the archive really
+    /// holds (§8, `FinalizeResult.archivedNames`).
+    public var archivedNames: [String: String]
 
-    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String]) {
+    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String],
+                archivedNames: [String: String] = [:]) {
         self.total = total
         self.keep = keep
         self.reject = reject
         self.retainedFolders = retainedFolders
+        self.archivedNames = archivedNames
     }
 }
 
@@ -75,7 +81,13 @@ public enum ServerFinalize {
 
     /// Finalize one session where it lives. Throws `ServerFinalizeRefusal` for the
     /// refusals the API reports as 409; anything else is a failure.
-    public static func run(cfg: PCConfig, date: String) throws -> ServerFinalizeResult {
+    ///
+    /// `beforeMoves`, when provided, runs under the session lock after every
+    /// refusal check (readiness, trash destinations and strict archive
+    /// destinations) has passed and before any photo moves, with the exact
+    /// sidecar and pairs Finalize is about to move.
+    public static func run(cfg: PCConfig, date: String,
+                           beforeMoves: ((_ session: Session, _ jpgPairs: [(stem: String, jpg: URL)]) -> Void)? = nil) throws -> ServerFinalizeResult {
         try FinalizeDirectory.basename(date)
         let mover = TrashMover(root: try trashRoot(cfg: cfg), date: date)
         // Filled by the in-lock policy check below; a finalize that moves
@@ -90,6 +102,9 @@ public enum ServerFinalize {
                 // and before anything moves, instead of failing the move phase
                 // with photos already parked in the claims folder.
                 try mover.verifyDestinations(preparation.rejectedNames)
+            },
+            beforeMoves: beforeMoves.map { callback in
+                { preparation in callback(preparation.session, preparation.jpgPairs) }
             },
             strictDestinations: true,
             allMoved: { try recordFinalized(cfg: cfg, date: date) },
@@ -110,7 +125,8 @@ public enum ServerFinalize {
         }
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
-                                    retainedFolders: result.retainedFolders)
+                                    retainedFolders: result.retainedFolders,
+                                    archivedNames: result.archivedNames[date] ?? [:])
     }
 
     /// The durable §7 marker, written by `FinalizeHooks.allMoved` the moment the
