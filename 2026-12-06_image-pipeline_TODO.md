@@ -1,0 +1,64 @@
+# Portable image pipeline — TODO
+
+Design and owner decisions: `docs/IMAGE-PIPELINE.md` (§9). Integration branch:
+`t3/portable-image-pipeline-design`; slices merge here, then main after an owner OK.
+Implement with Pi DeepSeek V4.1 Flash (thinking high), one worktree per slice; review
+each slice with a fresh DeepSeek agent before merging. No new tests beyond the approved
+golden-hash check. Live data stays untouched: fixtures, synthetic images and DEV
+libraries only.
+
+## Fixed interfaces (set by the coordinator; change them only through the coordinator)
+- C ABI: `image-core/include/photocull_image.h`, mirrored by `image-core/src/ffi.rs`.
+- Rust API: the signatures in `image-core/src/lib.rs`, `raw.rs` and `color.rs`.
+- Quality: previews q88 4:2:0, exports q95 4:2:0, optimized Huffman (`lib.rs` constants).
+- Linking (spike verified with CommandLineTools only): C target `CPhotoCullImage` with
+  `linkedLibrary("photocull_image")` plus `-L` pointing at the cargo output.
+
+## Phase 1 — core and plumbing (parallel)
+- [ ] P1-jpeg: `src/jpeg.rs` (TurboJPEG decode with a fixed DCT-scaling rule, encode,
+  APP1/APP2 parsing: orientation, ICC reassembly, Adobe RGB hint, EXIF rewrite with
+  Orientation = 1 and the thumbnail dropped), `probe`, `preview` (orientation remap,
+  Lanczos3, sRGB), and `color.rs` (fixed-point matrix/TRC → sRGB)
+- [ ] P1-geometry: `src/geometry.rs` — `crop_rect` (ImagePipeline.crop rounding), fused
+  sampler (EXIF orientation → quarter turns → tilt rotate-to-fill → crop; bilinear,
+  8-bit fixed-point weights; matrix quantized to 2⁻²⁰) on RGB8/RGBA8 buffers, `render_rgba`
+- [ ] P1-raw: `src/raw.rs` — RAF header plus TIFF IFD walk (IFD0 chain, SubIFDs, EXIF
+  IFD, 0x0201/0x0202, RW2 0x002E, Compression 6/7 strips), largest candidate, IFD0
+  orientation, bounds-checked and capped
+- [ ] P1-plumbing: `scripts/build-image-core.sh` (host / universal macOS / Linux),
+  `Package.swift` C target + `PhotoCullImage` Swift wrapper (Data in, Data out, typed
+  errors), test.sh/check-all.sh and build-app.sh hooks, Dockerfile Rust stage,
+  release.yml, `docs/DEVELOPMENT.md`
+
+## Phase 2 — glue and adoption
+- [ ] P2-render: `render()` (decode full-size → sampler → encode with the metadata
+  policy) and the golden-hash check (`image-core` check binary over synthetic inputs:
+  8 orientations, turns, ±tilt, crop, P3, RAW containers) wired into `check-all.sh`;
+  hashes equal on the Mac and in `swift:6.2-noble`
+- [ ] P2-previews: `PreviewStore` generates through `PhotoCullImage` on both platforms
+  (`formatVersion` 2, Linux warm-up, RAW-only stems previewed), `#if canImport(ImageIO)`
+  gates removed there, REMOTE-CULL §4/§7 updated
+- [ ] P2-edits: `ImagePipeline.export` → `pc_render`; Finalize `.applyCrop` and
+  `ImmichEdits.render` portable (Linux `unsupportedPlatform` paths gone); `EditRenderer`
+  → `pc_render_rgba`; `coverScale` from the core; `renderVersion` in the C2 edit fingerprint
+
+## Phase 3 — phone edits
+- [ ] P3-api: REMOTE-CULL §3 `crop`/`tilt` changes with stamps, `DecisionSync` for all
+  four fields, server Finalize renders edited keepers for the §9 hand-off, Mac
+  `.photocull-edits` upload deprecated
+- [ ] P3-pwa: phone crop overlay and tilt slider (normalized geometry, `coverScale` in
+  JS checked against the core)
+
+## Later / optional
+- [ ] Portable EXIF for the Linux inspector (keep ImageIO `captureDate` on the Mac)
+- [ ] CR3 embedded previews
+
+## Log
+
+### 2026-12-06
+- Design committed (`ffdfb04`). Owner decisions: visual change OK, EXIF carried in
+  exports, golden check OK, Rust toolchain OK, no Rune spike, RAW-only previews yes.
+- Server run (x86_64 AVX2, Docker capped at 4 CPUs): every output hash identical to the
+  Mac's; preview 155 ms, full-size tilt + crop ≈ 500 ms. JPEG quality calibrated (doc §8).
+- Coordinator set the fixed interfaces (crate skeleton, header, FFI with panic guards,
+  stubs); SwiftPM link spike passed with CommandLineTools only. Phase 1 launching.

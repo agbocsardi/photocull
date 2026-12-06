@@ -1,0 +1,88 @@
+//! PhotoCull's portable image core (docs/IMAGE-PIPELINE.md).
+//!
+//! Bytes in, bytes out. No file-system access and no policy: path safety stays
+//! in the Swift callers. Everything here must be deterministic: the same input
+//! produces the same output bytes on every host (docs §5). Per-pixel math is
+//! integer or fixed-point; trigonometry uses the pure-Rust `libm` crate.
+
+pub mod color;
+pub mod ffi;
+pub mod raw;
+
+/// Bumped whenever a preview's or a render's bytes can change (docs §5).
+pub const RENDER_VERSION: u32 = 1;
+
+/// Preview JPEG quality (docs §8, calibration): q88, 4:2:0, optimized Huffman.
+pub const PREVIEW_QUALITY: i32 = 88;
+/// Edited export / Immich render quality: q95, 4:2:0, optimized Huffman.
+pub const EXPORT_QUALITY: i32 = 95;
+
+/// Decoded-pixel ceiling, mirrored by `PC_MAX_PIXELS` in the header.
+pub const MAX_PIXELS: u64 = 150_000_000;
+
+/// Errors, mirrored by the `PC_*` status codes in the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    InvalidArgument = 1,
+    DecodeFailed = 2,
+    Unsupported = 3,
+    TooLarge = 4,
+    Internal = 5,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Facts about a JPEG (or a RAW's embedded preview). Mirrors `PcProbe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Probe {
+    pub width: u32,
+    pub height: u32,
+    pub oriented_width: u32,
+    pub oriented_height: u32,
+    pub orientation: u8,
+    pub has_icc: bool,
+    pub is_raw: bool,
+}
+
+/// One edit in sidecar terms. Order: EXIF orientation -> quarter turns -> tilt -> crop.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Edit {
+    pub quarter_turns: i32,
+    pub tilt_degrees: f64,
+    /// Normalised (x, y, w, h), origin top-left; `None` = full frame.
+    pub crop: Option<(f64, f64, f64, f64)>,
+}
+
+/// Probe a JPEG or a RAW's embedded JPEG.
+pub fn probe(_bytes: &[u8]) -> Result<Probe> {
+    Err(Error::Unsupported)
+}
+
+/// Remote-cull preview JPEG (see `pc_preview` in the header).
+pub fn preview(_bytes: &[u8], _max_edge: u32) -> Result<Vec<u8>> {
+    Err(Error::Unsupported)
+}
+
+/// Full-resolution edited export JPEG (see `pc_render` in the header).
+pub fn render(_bytes: &[u8], _edit: &Edit) -> Result<Vec<u8>> {
+    Err(Error::Unsupported)
+}
+
+/// Edit geometry on oriented RGBA8 pixels; returns (pixels, width, height), tightly packed.
+pub fn render_rgba(_pixels: &[u8], _width: u32, _height: u32, _stride: usize, _edit: &Edit)
+    -> Result<(Vec<u8>, u32, u32)> {
+    Err(Error::Unsupported)
+}
+
+/// Scale that keeps a `width` x `height` canvas covered when rotated by `degrees`.
+/// Same formula as Swift's `ImagePipeline.coverScale`.
+pub fn cover_scale(width: f64, height: f64, degrees: f64) -> f64 {
+    let theta = degrees * core::f64::consts::PI / 180.0;
+    let (c, s) = (libm::fabs(libm::cos(theta)), libm::fabs(libm::sin(theta)));
+    f64::max((width * c + height * s) / width, (width * s + height * c) / height)
+}
+
+/// Normalised crop -> integer pixel rect, with `ImagePipeline.crop`'s rounding.
+pub fn crop_rect(_width: u32, _height: u32, _x: f64, _y: f64, _w: f64, _h: f64) -> Result<[u32; 4]> {
+    Err(Error::Unsupported)
+}

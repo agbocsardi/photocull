@@ -1,6 +1,7 @@
 # Portable image pipeline — design
 
-Status: **proposal, nothing implemented.** Written 2026-12-06 for the owner to decide.
+Status: **accepted 2026-12-06**, being implemented per `2026-12-06_image-pipeline_TODO.md`.
+Owner decisions are recorded in §9.
 Nothing here changes product code. Benchmarks used synthetic images only, built in a
 scratch crate outside the repository.
 
@@ -19,8 +20,9 @@ scratch crate outside the repository.
   for interactive display (browsing, zoom, thumbnails).
 - **Measured.** A 6000×4000 (24 MP) JPEG becomes a 2048 px preview in about **133 ms**.
   A full-size tilt + crop render takes about **270 ms**. Both were measured on arm64 in a
-  Linux container with 4 vCPUs. The outputs were **byte-identical** on arm64 macOS,
-  arm64 Linux, and x86_64 (SSE4.1, under Rosetta). The core adds about 3–4 MB to the
+  Linux container with 4 vCPUs. On the home server (x86_64, AVX2, Docker capped at 4 CPUs)
+  the same steps took 155 ms and about 500 ms. The outputs were **byte-identical** on
+  arm64 macOS, arm64 Linux, x86_64 SSE4.1 (Rosetta) and the home server's x86_64 AVX2. The core adds about 3–4 MB to the
   binary. libvips would add about 129 MB to the Docker image.
 - **Runner-up.** libvips via a system library. It wins if PhotoCull ever needs many
   formats (HEIC, TIFF, PNG, RAW development), streaming of huge images, or smart crops.
@@ -72,7 +74,7 @@ JPEG of 8.7 MB. "Preview" means decode, downscale to 2048×1365, and encode at q
 
 | Option | Speed (24 MP) | Memory | Cross-host identical? | Colour / metadata | Maturity, licence | Build (macOS + Docker) | Swift interop |
 |---|---|---|---|---|---|---|---|
-| **libjpeg-turbo (TurboJPEG 3) + fast_image_resize + own geometry, in a Rust crate** | Preview **133 ms** (DCT ½ scaling + Lanczos3) / 186 ms (full decode). Tilt+crop **271 ms** (4 threads), 437 ms (1 thread). | Full decode is 68 MB RGB. A fused render needs ~150 MB per job. | **Yes, measured**: same SHA-256 on arm64 macOS, arm64 Linux, x86_64 SSE4.1; SIMD and scalar resize equal; libjpeg-turbo 3.1.0 vendored = 3.2.0 Homebrew. AVX2 on the server still to verify (§5). | ICC: we read and copy the APP2 segments ourselves; sRGB conversion in our own code (§5). EXIF: `kamadak-exif` 0.6.2 for reading (security fix 2026-11); a raw APP1 copy for writing. | libjpeg-turbo 3.1.x/3.2 (BSD-style/IJG/zlib), the standard everywhere. `turbojpeg` crate 1.5.1 (2026-07). `fast_image_resize` 6.2.0 (2026-11, MIT/Apache). | cargo + cmake (+ nasm on x86_64) at build time; static, no runtime deps. Adds ~3–4 MB to the binary. | C ABI via cbindgen, wrapped by a small Swift target. |
+| **libjpeg-turbo (TurboJPEG 3) + fast_image_resize + own geometry, in a Rust crate** | Preview **133 ms** (DCT ½ scaling + Lanczos3) / 186 ms (full decode). Tilt+crop **271 ms** (4 threads), 437 ms (1 thread). | Full decode is 68 MB RGB. A fused render needs ~150 MB per job. | **Yes, measured**: same SHA-256 on arm64 macOS, arm64 Linux, x86_64 SSE4.1 and the home server's x86_64 AVX2; SIMD and scalar resize equal; libjpeg-turbo 3.1.0 vendored = 3.2.0 Homebrew. | ICC: we read and copy the APP2 segments ourselves; sRGB conversion in our own code (§5). EXIF: `kamadak-exif` 0.6.2 for reading (security fix 2026-11); a raw APP1 copy for writing. | libjpeg-turbo 3.1.x/3.2 (BSD-style/IJG/zlib), the standard everywhere. `turbojpeg` crate 1.5.1 (2026-07). `fast_image_resize` 6.2.0 (2026-11, MIT/Apache). | cargo + cmake (+ nasm on x86_64) at build time; static, no runtime deps. Adds ~3–4 MB to the binary. | C ABI via cbindgen, wrapped by a small Swift target. |
 | Pure Rust: `zune-jpeg` + `jpeg-encoder` + `fast_image_resize` | Preview 208 ms (full decode). zune decode 131 ms vs turbo 104 ms. | Same as above. | Matched on the three hosts tested, but its x86 AVX2 IDCT path was not exercised (Rosetta has no AVX2). Its pixels differ from libjpeg-turbo's, which is fine if it is used everywhere. | Same as above. `jpeg-encoder` gave 15% bigger files at "q80". | zune-jpeg 0.5.15 stable, 0.5.16 in RC (2026-10). jpeg-encoder 0.7.1. Younger than libjpeg-turbo. | **No C toolchain**: plain cargo. | Same. |
 | `image` crate 0.25.10 (uses zune-jpeg) | ≈ pure Rust plus overhead. | Higher (DynamicImage copies). | As above. | Orientation helpers, `moxcms` ICC. | Very widely used (Rune uses it). | cargo only. | Same. |
 | libvips 8.19 (C, system library or Rust bindings) | `vipsthumbnail` 0.28–0.34 s incl. process start (Debian 8.16, arm64 container). Arbitrary-angle `rotate` + crop 1.3–1.7 s. Quarter-turn + crop 0.2 s. | **Lowest**: streaming; thumbnail 98 MB RSS, crop 63 MB. | **No guarantee.** Float pipelines, compiler FMA contraction, and Highway SIMD differ per architecture. | Excellent: `autorotate`, ICC via lcms2, metadata kept, many formats. | Very mature (8.19.0, 2026-11-30). **LGPL-2.1**: fine as a shared library; static linking into the app adds relinking obligations. | Docker: **+129 MB** (95 packages on noble). macOS: bundle glib + vips + ~20 dylibs, universal, or build from source. Heavy. | System-library target (pkg-config) on Linux; bundled dylibs on macOS. |
@@ -212,10 +214,9 @@ GPU live tilt keep their current speed. How the editor matches the export:
 6. Encode: TurboJPEG, baseline, `optimize = true`, fixed quality and subsampling per
    artefact kind. No timestamps or random fields are written, so the bytes are a pure
    function of the input.
-7. CPU dispatch: if the server's AVX2 path ever disagrees, the core pins
-   `fast_image_resize` to SSE4.1/NEON (`set_cpu_extensions`). libjpeg-turbo's islow paths
-   are exact on every SIMD flavour. **Slice (a) acceptance includes one run on the real
-   server.**
+7. CPU dispatch: the home server's AVX2 path matched (measured 2026-12-06). If a later
+   CPU or crate update ever disagrees, the core pins `fast_image_resize` to SSE4.1/NEON
+   (`set_cpu_extensions`). The golden check catches that.
 
 **Verification (needs owner approval: the repo rule is "no new tests unless asked").**
 Add a check binary like the existing `Tests/*` checks. It generates the same synthetic
@@ -399,7 +400,66 @@ fused pass. The benchmark's quarter-turn path was a naive unfused copy; the fuse
 sampler removes that extra pass. libvips reference (Debian 8.16 in the same container):
 `vipsthumbnail` 0.28–0.34 s / 98 MB, arbitrary rotate + crop 1.3–1.7 s.
 
-## 9. Open questions for the owner
+### JPEG quality calibration
+
+We encoded two synthetic 2048×1366 scenes (sky/foliage texture, and smooth skin-like
+tones with red chroma edges) with ImageIO, then with libjpeg-turbo at several settings,
+and scored each against the lossless source.
+
+| Setting | Photo scene: size / PSNR(Y) / SSIM | Portrait scene: size / PSNR / SSIM |
+|---|---|---|
+| ImageIO 0.8 (today's preview) | 627 KB / 44.0 / 0.994 | 436 KB / 44.1 / 0.970 |
+| ImageIO 0.9 (today's export) | 763 KB / 46.6 / 0.996 | 617 KB / 45.0 / 0.976 |
+| turbo q88 4:2:0 | 461 KB / 39.0 / 0.984 | 247 KB / 43.4 / 0.965 |
+| turbo q92 4:2:0 | 571 KB / 41.9 / 0.991 | 340 KB / 44.0 / 0.969 |
+| turbo q95 4:2:0 | 733 KB / 45.6 / 0.995 | 538 KB / 44.9 / 0.975 |
+| turbo q95 4:4:4 | 885 KB / 45.6 / 0.995 | 620 KB / 44.9 / 0.975 |
+
+ImageIO 0.8 sits near turbo q92–95, and ImageIO 0.9 near q95. Chroma 4:4:4 adds about
+20% size with no luma gain. **Decision:**
+
+- **Previews: q88, 4:2:0, optimized Huffman.** About 25–40% smaller than today. That
+  helps phone loads over the tailnet, and the artefacts are invisible at phone scale.
+- **Edited exports and Immich renders: q95, 4:2:0, optimized Huffman.** About today's
+  quality and size. These are the keeper copies, so they are not shrunk.
+
+The quality constants live in the core (`PreviewQuality`, `ExportQuality`), not in
+Swift, so every host uses the same values.
+
+### RAW-only previews
+
+A RAW-only stem gets a preview from the RAW's **embedded JPEG**, through a small parser
+of our own, with no RAW development. We don't use `rawler`: it is LGPL-2.1, its API is
+not semver-stable, and its 0.7.2 preview extraction is implemented only for DNG.
+
+- **RAF:** the embedded JPEG's offset and length sit at fixed big-endian header
+  offsets 84 and 88.
+- **TIFF-based RAWs** (RW2, CR2, NEF, ARW, DNG, ORF, PEF): walk IFD0, its chain, SubIFDs
+  (0x014A) and the EXIF IFD, collecting `JPEGInterchangeFormat`/`Length`
+  (0x0201/0x0202), RW2's `JpgFromRaw` (0x002E), and strips marked old-style JPEG
+  compression (Compression 6/7, as in DNG preview IFDs). Take the largest candidate
+  that decodes.
+- **CR3** (ISO-BMFF) is out of scope for now. It gets no preview, as today.
+- **Orientation** comes from the RAW's IFD0 when the embedded JPEG has none.
+- **Hardening:** every offset is bounds-checked, and the parser caps IFD count and depth.
+  It runs only on bytes Swift already read through its pinned descriptors.
+
+## 9. Owner decisions (2026-12-06)
+
+1. One-time visual change and preview regeneration: **accepted**.
+2. EXIF in edited exports: **yes**. Carry EXIF with Orientation = 1 and the embedded
+   thumbnail dropped; keep the ICC profile.
+3. JPEG settings: the agent decides. Previews q88 4:2:0, exports q95 4:2:0 (see the
+   calibration above).
+4. Golden-hash check in `check-all.sh`: **yes**.
+5. Rust toolchain (cargo, cmake, nasm) as a build dependency: **yes**.
+6. Rune spike: **no**.
+7. Server identity run: **done**. Byte-identical with AVX2.
+8. RAW-only previews: **yes**, via the embedded-JPEG parser above (CR3 deferred).
+
+The original questions follow, for the record.
+
+### Original open questions
 
 1. **Accept a one-time visual change** from ImageIO output to the portable output
    (different resampler and encoder), with all previews regenerated once?
