@@ -214,12 +214,16 @@ Immich confirmed it.
 ## 10. Immich hand-off
 
 A successful server-side Finalize queues the date and a background worker
-uploads that date's archived keepers to Immich, plus — right after a keeper's
-own originals — the edited JPEG the Mac rendered for it when the owner cropped,
-tilted or rotated it
+uploads that date's archived keepers — with the edited JPEG the Mac rendered for
+a keeper the owner cropped, tilted or rotated going up in place of that keeper's
+JPG, under the JPG's own name and capture date — to Immich
 ([REMOTE-CULL.md §9](REMOTE-CULL.md#9-immich-upload-library-and-server-hand-off)).
-For a keeper with a RAW, the archive's JPG already is that render (§8 above); a
-JPG-only edited keeper keeps its original there and sends its render beside it.
+So a photo reaches Immich as exactly one JPG, the edited frame. A render that
+cannot be read, or that Immich refuses for good, is replaced by the archived JPG
+so the photo still arrives. What the archive keeps under that name differs: a
+keeper with a RAW is already archived as the render (§8 above), so the archived
+JPG and the render are the same bytes; a JPG-only edited keeper's archive keeps
+its original, and Immich gets the render from the edits folder.
 It is opt-in and off by default: add the two flags to the `command:` list in
 `deploy/compose.yaml`, or neither.
 
@@ -248,19 +252,27 @@ Immich.
 
 What it does: after a successful finalize the keepers are uploaded from
 `archive/<date>/` — each JPG and RAW as a separate asset, JPG before its RAW,
-both timestamps from the file's modification time. The finalize response does
+both timestamps from the file's modification time. A keeper with a rendered edit
+(see above) is uploaded as that edited JPG instead of its archived original,
+under the original's file name, so the photo is two assets: the edited JPG and
+the RAW. A render that can never be read, or that Immich refuses for good, falls
+back to that archived JPG — under its own name and its own date, so the photo has
+one JPG asset either way and never two; a transient render failure keeps the date
+pending instead. The finalize response does
 not wait for the upload. Rejects in `trash/` are never sent. The archive copy is
 not deleted: it stays as the second copy (deleting it after Immich confirms the
 asset is a later, opt-in step).
 
 Pending dates live in `$PHOTOCULL_DATA/.photocull-immich/pending/<date>` and are
-resumed after a restart. A missing or unreadable archive folder, or a permanent
-Immich rejection (any 4xx except 401, 403, 408 and 429), moves that date to
+resumed after a restart. A missing archive folder, a file that can never be read
+(gone, a symlink loop, not a regular file), or a permanent Immich rejection (any
+4xx except 401, 403, 408 and 429) moves that date to
 `.photocull-immich/failed/<date>` with the reason and the server moves on;
 transport errors, 5xx, 401, 403, 408 and 429 keep the date pending and are
-retried with a 1-to-30-minute backoff while the server runs. A full disk or a
-missing spool folder keeps the date pending too: only an original that cannot be
-read is terminal. The key is never logged or written to a record — Immich error
+retried with a 1-to-30-minute backoff while the server runs. A full disk, a
+missing spool folder, or a file that merely cannot be opened right now
+(`EMFILE`, `EIO`, `EACCES`) keeps the date pending too: only a file that can
+never be read is terminal. The key is never logged or written to a record — Immich error
 text that echoes it is scrubbed. The upload body is spooled to
 `$PHOTOCULL_DATA/.photocull-immich/tmp/` on the data disk, not to the container's
 RAM-backed `/tmp`; stale `photocull-immich-*` folders are swept at startup. A

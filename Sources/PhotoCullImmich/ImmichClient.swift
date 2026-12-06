@@ -107,21 +107,29 @@ public struct ImmichClient: Sendable {
     /// stem). It is accepted for the agreed signature and not sent — Immich v3
     /// has no such field (v3.0 removed it; dedupe is by checksum), so the value
     /// stays for the caller's retry bookkeeping only.
+    ///
+    /// `filename` is the name Immich stores the asset under. Nil, the default,
+    /// keeps the file's own name; the hand-offs pass the original JPG's name for
+    /// an edited keeper, so the edited bytes stand in for that photo's JPG
+    /// instead of arriving as a second copy beside it (§9, §10).
     public func upload(fileAt file: URL, deviceAssetId: String,
-                       fileCreatedAt: Date, fileModifiedAt: Date) async throws {
+                       fileCreatedAt: Date, fileModifiedAt: Date,
+                       filename: String? = nil) async throws {
         try Task.checkCancellation()
         // `withSlot` takes a `@Sendable` closure, which keeps `sendUpload` off the
         // limiter's executor: the two spools are disk work and must not
         // serialise behind each other.
         try await uploads.withSlot {
-            try await sendUpload(file, createdAt: fileCreatedAt, modifiedAt: fileModifiedAt)
+            try await sendUpload(file, filename: filename,
+                                 createdAt: fileCreatedAt, modifiedAt: fileModifiedAt)
         }
     }
 
-    private func sendUpload(_ file: URL, createdAt: Date, modifiedAt: Date) async throws {
+    private func sendUpload(_ file: URL, filename: String?, createdAt: Date,
+                            modifiedAt: Date) async throws {
         let boundary = "photocull-\(UUID().uuidString)"
         let (created, modified) = (Self.iso8601(createdAt), Self.iso8601(modifiedAt))
-        let body = try ImmichMultipart.spool(fileAt: file, boundary: boundary,
+        let body = try ImmichMultipart.spool(fileAt: file, filename: filename, boundary: boundary,
                                              createdAt: created, modifiedAt: modified,
                                              in: spoolDirectory)
         defer { try? FileManager.default.removeItem(at: body.folder) }

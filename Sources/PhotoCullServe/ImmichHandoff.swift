@@ -163,14 +163,17 @@ final class ImmichHandoff: @unchecked Sendable {
         return .idle
     }
 
-    /// One date, one file at a time — originals and, right after its capture's
-    /// files, that keeper's rendered edit (§7/§9). Stops at the first retryable
+    /// One date, one file at a time — originals, with an edited keeper's render
+    /// in the place of that photo's JPG (§7/§9). Stops at the first retryable
     /// failure and leaves the record pending; Immich's checksum dedupe makes
     /// re-sending the files that already arrived a cheap `duplicate`.
     ///
-    /// A render is derived data: when it cannot be read or its upload fails on
-    /// the local side, it is logged and skipped and the date's originals still
-    /// go. Only an archive original can make a date terminal.
+    /// A render is derived data: when it can never be read, or its upload fails
+    /// for good, the archived JPG it stands in for is sent instead — and the
+    /// render is dropped as soon as that JPG lands, so no later pass sends the
+    /// edited frame beside it as a second JPG for the same photo. A render that
+    /// merely cannot be opened now keeps the date pending instead. Only an
+    /// archive original can make a date terminal.
     private func upload(_ date: String) async -> UploadOutcome {
         let items: [ImmichQueue.UploadItem]
         do {
@@ -190,47 +193,125 @@ final class ImmichHandoff: @unchecked Sendable {
             return .done
         }
         var sent = 0
-        for item in items {
+        // Stems whose render was replaced by the archived JPG in this pass. The
+        // render goes once that JPG is in Immich (§9): the JPG slot is filled,
+        // and a later pass must not send the edited frame beside it as a second
+        // JPG for the same photo — Immich dedupes by checksum, not by name.
+        var substituted = Set<String>()
+        // Front first. A render that cannot be sent is replaced at the front by
+        // the archived JPG it stands in for, so the photo still goes up.
+        var pending = items
+        while !pending.isEmpty {
+            let item = pending.removeFirst()
             if Task.isCancelled { return .cancelled }
+            let path = Self.folder(of: item, date: date) + "/" + item.file.lastPathComponent
             // The source is opened with O_NOFOLLOW right before the upload:
             // a symlink planted in the archive or the edits folder is refused,
             // and the same open proves the source itself is readable — the one
             // local failure that can never succeed, as opposed to a spool that
             // cannot be written (M2).
-            let path = Self.folder(of: item, date: date) + "/" + item.file.lastPathComponent
-            guard let modified = Self.sourceModified(item.file) else {
-                if item.kind == .edit {
-                    log("immich: \(date): skipped the edit \(path): not a readable regular file")
-                    continue
+            let source: ImmichQueue.UploadItem
+            /// The two timestamps Immich stores. An edited keeper is the photo's
+            /// JPG in Immich, so its capture date is the archived JPG's own time
+            /// and it sorts with its RAW; the render's time only says when
+            /// PhotoCull made it (H1). This host has no EXIF reader, so the
+            /// modification time is the only date there is (§9).
+            let created: Date
+            let modified: Date
+            let state = Self.inspect(item.file)
+            if case .readable(let stamp) = state {
+                source = item
+                created = Self.captureStamp(of: item) ?? stamp
+                modified = stamp
+            } else if state == .transient {
+                // The source could not be opened *now* (EMFILE, EIO, EACCES):
+                // another pass may read it, so keep the date pending instead of
+                // dropping it — or, on a render, substituting a frame the owner
+                // edited away.
+                log("immich: \(date): stopping after \(sent)/\(items.count) file(s): "
+                    + "cannot read \(path) just now")
+                return .retry
+            } else if let original = Self.original(of: item) {
+                // Gone, a loop, not under a directory, or not a regular file: the
+                // render can never be read, so its archived JPG goes instead.
+                let originalPath = Self.folder(of: original, date: date)
+                    + "/" + original.file.lastPathComponent
+                log("immich: \(date): \(path) cannot be read; sending the archived JPG instead")
+                let originalState = Self.inspect(original.file)
+                guard case .readable(let originalStamp) = originalState else {
+                    guard originalState == .permanent else {
+                        log("immich: \(date): stopping after \(sent)/\(items.count) file(s): "
+                            + "cannot read \(originalPath) just now")
+                        return .retry
+                    }
+                    return drop(date, reason: "cannot read \(originalPath) (not a readable regular file)",
+                                sent: sent)
                 }
+                source = original
+                created = originalStamp
+                modified = originalStamp
+                substituted.insert(item.deviceAssetId)
+            } else if item.kind == .edit {
+                // Defensive: `ImmichQueue.uploads` only makes a render item with
+                // the archived JPG it stands in for on it, so there is nothing to
+                // substitute. Derived data with nowhere to go is skipped.
+                log("immich: \(date): skipped the edit \(path): not a readable regular file")
+                continue
+            } else {
                 return drop(date, reason: "cannot read \(path) (not a readable regular file)",
                             sent: sent)
             }
             do {
-                // No EXIF reader on this host: the modification time is both
-                // timestamps (§9).
-                try await client.upload(fileAt: item.file, deviceAssetId: item.deviceAssetId,
-                                        fileCreatedAt: modified, fileModifiedAt: modified)
+                try await client.upload(fileAt: source.file, deviceAssetId: source.deviceAssetId,
+                                        fileCreatedAt: created, fileModifiedAt: modified,
+                                        filename: source.filename)
                 sent += 1
+                // The JPG slot of a photo whose render stood in for it is filled
+                // now: drop the render, so a later pass (the date can still be
+                // pending on another file) cannot upload the edited frame as a
+                // second JPG asset for the same photo.
+                if source.kind == .original, substituted.remove(item.deviceAssetId) != nil {
+                    dropRender(of: item, date: date)
+                }
             } catch is CancellationError {
                 return .cancelled
             } catch {
                 let reason = describe(error)
-                if item.kind == .edit {
-                    // Never a terminal date: a render that can never upload (a
-                    // local-file failure, or a permanent rejection) is logged
-                    // and skipped, and a transient one keeps the date pending
-                    // so the render gets another pass.
-                    guard Self.isLocalFileFailure(error)
-                        || Self.isTerminal(error, source: item.file) else {
+                // The reported path is the file actually sent: a substituted
+                // original is never named as the render it replaced (L2).
+                let sentPath = Self.folder(of: source, date: date)
+                    + "/" + source.file.lastPathComponent
+                let terminal = Self.isTerminal(error, source: source.file)
+                if let original = Self.original(of: source) {
+                    guard terminal else {
+                        // A render that failed on the way (transport, 5xx, a spool
+                        // that cannot be written) gets another pass: the archived
+                        // JPG is no substitute for a frame the owner edited away.
+                        log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
+                        return .retry
+                    }
+                    // A render that can never upload — one that is itself
+                    // unreadable, or a permanent rejection — is replaced by the
+                    // archived JPG: the photo still arrives.
+                    log("immich: \(date): skipped the edit \(path): \(reason); "
+                        + "sending the archived JPG instead")
+                    substituted.insert(source.deviceAssetId)
+                    pending.insert(original, at: 0)
+                    continue
+                }
+                if source.kind == .edit {
+                    // Defensive, as above: no archived JPG stands in for this
+                    // render, so a permanent failure skips it and the date
+                    // continues, and a transient one keeps the date pending.
+                    guard terminal else {
                         log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
                         return .retry
                     }
                     log("immich: \(date): skipped the edit \(path): \(reason)")
                     continue
                 }
-                if Self.isTerminal(error, source: item.file) {
-                    return drop(date, reason: "\(path): \(reason)", sent: sent)
+                if terminal {
+                    return drop(date, reason: "\(sentPath): \(reason)", sent: sent)
                 }
                 log("immich: \(date): stopping after \(sent)/\(items.count) file(s): \(reason)")
                 return .retry
@@ -278,14 +359,39 @@ final class ImmichHandoff: @unchecked Sendable {
         }
     }
 
-    private static func archiveFolder(_ date: String) -> String { "archive/\(date)" }
-
-    /// The upload client's local-file failure: the multipart body could not be
-    /// written (a full disk, a vanished spool) or the source could not be read.
-    private static func isLocalFileFailure(_ error: Error) -> Bool {
-        guard let immich = error as? ImmichError, case .file = immich else { return false }
-        return true
+    /// The archived JPG a render stands in for, as its own asset: its own name,
+    /// its photo's id. `nil` for an original, and for a render `uploads` did not
+    /// give a JPG (it only makes one with the archived JPG it replaces).
+    private static func original(of item: ImmichQueue.UploadItem) -> ImmichQueue.UploadItem? {
+        guard item.kind == .edit, let file = item.fallback else { return nil }
+        return ImmichQueue.UploadItem(file: file, kind: .original,
+                                      deviceAssetId: item.deviceAssetId)
     }
+
+    /// The date Immich stores as an edited keeper's capture time: the archived
+    /// JPG's modification time, the frame the render replaces, so the edited JPG
+    /// sorts with its RAW rather than to the day it was rendered. `nil` for an
+    /// original, and for a render whose archived JPG cannot be read (the
+    /// render's own time is the fallback, as §10 does without EXIF).
+    private static func captureStamp(of item: ImmichQueue.UploadItem) -> Date? {
+        guard item.kind == .edit, let file = item.fallback,
+              case .readable(let modified) = inspect(file) else { return nil }
+        return modified
+    }
+
+    /// Drops a substituted photo's render now that its archived JPG is in
+    /// Immich: the JPG slot is filled, so a later pass must not send the edited
+    /// frame beside it. Derived data: a failure is a log line, and the date's own
+    /// cleanup still drops the folder when it completes.
+    private func dropRender(of item: ImmichQueue.UploadItem, date: String) {
+        do {
+            try SyncStore.removeEdit(cfg: cfg, date: date, stem: item.deviceAssetId)
+        } catch {
+            log("immich: \(date): cannot drop the render for \(item.deviceAssetId): \(describe(error))")
+        }
+    }
+
+    private static func archiveFolder(_ date: String) -> String { "archive/\(date)" }
 
     /// Whether a failure can never succeed by retrying (§10's rule): a missing
     /// or unreadable local file, or a 4xx that is not 401, 403, 408 or 429.
@@ -293,7 +399,7 @@ final class ImmichHandoff: @unchecked Sendable {
     ///
     /// `ImmichError.file` covers both an archive copy the multipart writer
     /// cannot read and a spool it cannot write (a full disk, a vanished spool
-    /// folder), so it is terminal only while the source itself is unreadable.
+    /// folder), so it is terminal only while the source itself can never be read.
     private static func isTerminal(_ error: Error, source file: URL) -> Bool {
         guard let immich = error as? ImmichError else {
             // Anything the client did not produce is a local scan or read.
@@ -301,7 +407,8 @@ final class ImmichHandoff: @unchecked Sendable {
         }
         switch immich {
         case .file:
-            return Self.sourceModified(file) == nil
+            if case .permanent = inspect(file) { return true }
+            return false
         case .transport, .unexpectedResponse:
             return false
         case .http(let status, _):
@@ -332,22 +439,43 @@ final class ImmichHandoff: @unchecked Sendable {
         return text.replacingOccurrences(of: secret, with: "••••")
     }
 
-    /// The source's modification time, read through a descriptor opened with
-    /// `O_NOFOLLOW`: a symlink (or anything but a regular file) is refused, and
-    /// the open proves the archive original (or the render) is readable before
-    /// the client streams it. `nil` means the source can never be uploaded.
-    private static func sourceModified(_ file: URL) -> Date? {
+    /// How a source opens right now, and — when it does not — whether the next
+    /// pass could still succeed (§9's rule for a source).
+    ///
+    /// The descriptor is opened with `O_NOFOLLOW`, so a symlink (or anything but
+    /// a regular file) is refused, and the same open proves the archive original
+    /// (or the render) is readable before the client streams it.
+    private enum SourceState: Equatable {
+        /// Opened, and a regular file, with its modification time.
+        case readable(Date)
+        /// `ENOENT`, `ELOOP`, `ENOTDIR`, or an entry that is not a regular file:
+        /// no later pass can read it.
+        case permanent
+        /// Any other open failure (`EMFILE`, `EIO`, `EACCES`…) or a `fstat` that
+        /// failed: the file may be readable next time.
+        case transient
+    }
+
+    private static func inspect(_ file: URL) -> SourceState {
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else {
+            switch errno {
+            case ENOENT, ELOOP, ENOTDIR: return .permanent
+            default: return .transient
+            }
+        }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        // A descriptor that just opened and still cannot be stat'ed is a local
+        // problem another pass can clear; it is not "this file is gone".
+        guard fstat(fd, &info) == 0 else { return .transient }
+        guard info.st_mode & S_IFMT == S_IFREG else { return .permanent }
         #if canImport(Darwin)
-        return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
-            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        return .readable(Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000))
         #else
-        return Date(timeIntervalSince1970: TimeInterval(info.st_mtim.tv_sec)
-            + TimeInterval(info.st_mtim.tv_nsec) / 1_000_000_000)
+        return .readable(Date(timeIntervalSince1970: TimeInterval(info.st_mtim.tv_sec)
+            + TimeInterval(info.st_mtim.tv_nsec) / 1_000_000_000))
         #endif
     }
 }

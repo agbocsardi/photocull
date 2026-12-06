@@ -345,6 +345,11 @@ final class ImmichUploads: ObservableObject {
         try? ImmichEdits.remove(cfg: cfg, date: date)
     }
 
+    /// One stem's render, after its archived JPG reached Immich in its place.
+    private nonisolated static func removeEdit(cfg: PCConfig, date: String, stem: String) async {
+        try? ImmichEdits.remove(cfg: cfg, date: date, stem: stem)
+    }
+
     // MARK: - Upload
 
     /// Called after a successful Mac Finalize. Queues the dates and starts the
@@ -402,6 +407,9 @@ final class ImmichUploads: ObservableObject {
         }
         var sent = 0
         var skipped: [String] = []
+        /// Photos whose render could not be sent, so the archived original JPG
+        /// went instead. One line for the whole pass, not one per photo.
+        var replaced: [String] = []
         var attempted: Set<String> = []
         while true {
             guard gen == generation, !Task.isCancelled else { return }
@@ -432,7 +440,32 @@ final class ImmichUploads: ObservableObject {
                     // The same flip, checked between files: a session already in
                     // flight stops instead of racing the server for it.
                     if self.ownedByServer { throw CancellationError() }
-                    try await sender.upload(item)
+                    do {
+                        try await sender.upload(item)
+                    } catch {
+                        let kind = ImmichReport.kind(of: error)
+                        // An edited keeper is this photo's JPG in Immich, so a
+                        // render that can never be sent — gone, a symlink, not a
+                        // regular file, or refused for good — is replaced by the
+                        // archived original JPG rather than leaving the photo
+                        // without its JPG.
+                        if let original = ImmichArchive.original(for: item),
+                           ImmichArchive.isTerminal(kind, for: item.file) {
+                            do {
+                                try await sender.upload(original)
+                            } catch {
+                                throw self.retryableLocalFailure(error, sending: original.file)
+                            }
+                            replaced.append(item.deviceAssetId)
+                            // The JPG slot is filled: drop the render, so a later
+                            // pass cannot upload the edited frame beside the
+                            // original as a second JPG for the same photo
+                            // (Immich dedupes by checksum, not by name).
+                            await Self.removeEdit(cfg: cfg, date: date, stem: item.deviceAssetId)
+                            return
+                        }
+                        throw self.retryableLocalFailure(error, sending: item.file)
+                    }
                 }, progress: { done, total in
                     await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
                 })
@@ -444,6 +477,13 @@ final class ImmichUploads: ObservableObject {
                 sent += items.count
             } catch is CancellationError {
                 return
+            } catch let local as ImmichArchive.RetryableLocalFailure {
+                // A readable source that could not be sent: a full disk, a
+                // vanished spool, a descriptor table with no room. Another pass
+                // may succeed, so keep the date queued and stop the pass like any
+                // other retryable failure — never drop the session for it.
+                retries.add(date)
+                failure = local.reason
             } catch {
                 let reason = ImmichReport.text(for: error, secret: secret)
                 if ImmichArchive.isTerminal(ImmichReport.kind(of: error)) {
@@ -468,9 +508,13 @@ final class ImmichUploads: ObservableObject {
         guard gen == generation else { return }
         pending = retries.dates
         if sent > 0, retries.isEmpty {
-            status = skipped.isEmpty
+            var text = skipped.isEmpty
                 ? "Sent \(sent) to Immich"
                 : "Sent \(sent) to Immich; skipped \(skipped.joined(separator: ", "))"
+            if !replaced.isEmpty {
+                text += "; sent the original JPG for \(replaced.joined(separator: ", "))"
+            }
+            status = text
         }
     }
 
@@ -488,9 +532,25 @@ final class ImmichUploads: ObservableObject {
         status = text
     }
 
-    /// One session's assets: the archived originals plus any rendered edits in
-    /// the date's cache folder. `nonisolated async`, so the scan and the EXIF
-    /// reads run off the main actor (SE-0338) whatever actor called it.
+    /// A local-file failure re-wrapped when the source it names is itself
+    /// readable: the client could not write the multipart body (a full disk, a
+    /// vanished spool) or could not open the source just now (`EMFILE`, `EIO`,
+    /// `EACCES`), and another pass may succeed. The client reports that and an
+    /// unreadable source as one local-file failure, so the source is re-checked
+    /// here: a source that can never be read keeps its own error (terminal), and
+    /// only this case keeps the date queued instead of dropping it (L1).
+    private func retryableLocalFailure(_ error: Error, sending file: URL) -> Error {
+        guard !(error is CancellationError),
+              case .localFile = ImmichReport.kind(of: error),
+              !ImmichArchive.isPermanentlyUnreadable(file) else { return error }
+        return ImmichArchive.RetryableLocalFailure(
+            reason: ImmichReport.text(for: error, secret: secret))
+    }
+
+    /// One session's assets: the archived originals, with an edited keeper's
+    /// render in place of its JPG, from the date's cache folder. `nonisolated
+    /// async`, so the scan and the EXIF reads run off the main actor (SE-0338)
+    /// whatever actor called it.
     private nonisolated static func prepare(cfg: PCConfig, date: String) async throws -> [ImmichArchive.Item] {
         let folder = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
             .appendingPathComponent(date)

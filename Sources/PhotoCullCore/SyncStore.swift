@@ -1284,6 +1284,49 @@ public enum SyncStore {
         }
     }
 
+    /// Drops one stem's stored render, without `withdrawEdit`'s finalized-date
+    /// refusal: that call is the API's "the edit returned to the identity",
+    /// this is the §9 hand-off's "the archived JPG reached Immich in its place".
+    /// The date is finalized and Immich's by then, and the render is derived
+    /// data: the JPG slot is filled, so a later pass must not upload the edited
+    /// frame beside the original — Immich dedupes by checksum, not by name, so
+    /// that would be a second JPG asset for the same photo.
+    ///
+    /// A missing render is already the desired state, a symlink is never
+    /// followed, and the date folder (with an empty root) goes with its last
+    /// render, like `removeEdits`.
+    public static func removeEdit(cfg: PCConfig, date: String, stem: String) throws {
+        try requireDate(date)
+        let stem = stem.uppercased()
+        // No render can exist under a name that is not one path component, or
+        // that does not fit the host's file-name limit (L2 of the sync API).
+        guard plainComponent(stem), stem.utf8.count <= maxEditStemBytes else { return }
+        let rootURL = try editsRoot(cfg: cfg)
+        guard let root = try openExistingDirectory(rootURL) else { return }
+        let folder: FinalizeDirectory?
+        do {
+            folder = try root.openExistingChildDirectory(date)
+        } catch {
+            throw SyncError.failure("\(date) is not a real directory")
+        }
+        guard let folder else { return }
+        try folder.verifyVisible()
+        let name = editName(stem)
+        var st = stat()
+        if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard st.st_mode & S_IFMT == S_IFREG else { return }
+            do { try folder.unlink(name) } catch {
+                throw SyncError.failure("cannot remove \(name)")
+            }
+        } else if errno != ENOENT {
+            throw SyncError.failure("cannot inspect \(name)")
+        }
+        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
+            throw SyncError.failure("cannot remove the edits for \(date)")
+        }
+        rmdir(rootURL.path)
+    }
+
     /// Drops one date's rendered edits — derived data, like previews. Called
     /// after the §9 hand-off confirmed every asset of the date, on a terminal
     /// Immich failure, and by a Finalize with no hand-off configured. A missing
