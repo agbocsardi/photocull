@@ -1010,6 +1010,11 @@ final class AppState: ObservableObject {
         pendingFinalize = nil; modal = nil
         toastMessage("Finalizing…")
         Task {
+            // Render the Immich copies of edited keepers first, while the inbox
+            // sidecar still exists; Finalize removes it. A no-op unless the
+            // owner configured an Immich target that this mode and Server sync
+            // allow, and it never throws into Finalize.
+            await ImmichUploads.shared.prepareEdits(dates: dates, cfg: cfg)
             do {
                 let result = try await Self.onNativeQueue {
                     try hooks?.boundary?("finalizeBefore", token)

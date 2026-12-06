@@ -182,6 +182,9 @@ final class ImmichUploads: ObservableObject {
         task?.cancel()
         task = nil
         busy = false
+        // Renders are PhotoCull's own derived data; disconnecting drops them.
+        // Archive, dump, inbox and trash are never touched.
+        if let cfg { try? ImmichEdits.removeAll(cfg: cfg) }
         AppDefaults.store.removeObject(forKey: Self.urlKey)
         let removed = RemoteTokenStore.deleteKeychain(service: service)
         retries.clear()
@@ -230,6 +233,68 @@ final class ImmichUploads: ObservableObject {
         } catch {
             testNote = ImmichReport.text(for: error, secret: secret)
         }
+    }
+
+    // MARK: - Rendered edits
+
+    /// Renders the edited keepers of sessions that are about to be finalized,
+    /// while their inbox sidecar still exists. Called before `Finalize.runMulti`
+    /// from `AppState.confirmFinalize`; a no-op unless this mode may and will
+    /// upload. A failed render is only shown: the original still uploads and
+    /// Finalize never sees an error from here.
+    func prepareEdits(dates: [String], cfg: PCConfig) async {
+        self.cfg = cfg
+        guard mode != .fixture, configured, sender != nil, let origin else { return }
+        guard ImmichArchive.refusal(origin: origin, mode: mode) == nil else { return }
+        guard !ownedByServer else { return }
+        let gen = generation
+        for date in dates {
+            guard gen == generation, !Task.isCancelled else { return }
+            do {
+                let jobs = try await Self.planEdits(cfg: cfg, date: date)
+                // A date re-finalized with no edits must not keep an older run's
+                // renders and upload them as if they were current.
+                guard !jobs.isEmpty else {
+                    await Self.removeEdits(cfg: cfg, date: date)
+                    continue
+                }
+                try await Self.prepareEditFolder(cfg: cfg, date: date)
+                var failed = 0
+                for (index, job) in jobs.enumerated() {
+                    guard gen == generation, !Task.isCancelled else { return }
+                    status = "Rendering edits for \(date) · \(index)/\(jobs.count)"
+                    do { try await Self.renderEdit(job) }
+                    catch {
+                        failed += 1
+                        status = "Could not render \(job.stem) for Immich: \(error.localizedDescription)"
+                    }
+                }
+                status = failed == 0
+                    ? "Rendered \(jobs.count) edit(s) for \(date)"
+                    : "Rendered edits for \(date); \(failed) could not be made"
+            } catch {
+                status = "Could not render edits for \(date): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// The scan, the renders and the cleanup are file work: `nonisolated
+    /// async`, so they run off the main actor (SE-0338). Each tries; a render
+    /// failure never throws out of `prepareEdits`.
+    private nonisolated static func planEdits(cfg: PCConfig, date: String) async throws -> [ImmichEdits.Job] {
+        try ImmichEdits.plan(cfg: cfg, date: date)
+    }
+
+    private nonisolated static func prepareEditFolder(cfg: PCConfig, date: String) async throws {
+        try ImmichEdits.prepare(cfg: cfg, date: date)
+    }
+
+    private nonisolated static func renderEdit(_ job: ImmichEdits.Job) async throws {
+        try ImmichEdits.render(job)
+    }
+
+    private nonisolated static func removeEdits(cfg: PCConfig, date: String) async {
+        try? ImmichEdits.remove(cfg: cfg, date: date)
     }
 
     // MARK: - Upload
@@ -287,7 +352,6 @@ final class ImmichUploads: ObservableObject {
                 pending = retries.dates
             }
         }
-        let archive = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
         var sent = 0
         var skipped: [String] = []
         var attempted: Set<String> = []
@@ -306,12 +370,12 @@ final class ImmichUploads: ObservableObject {
             do {
                 // Directory reads and EXIF metadata are blocking: prepare the
                 // session on the generic executor, never on the main actor.
-                let items = try await Self.prepare(folder: archive.appendingPathComponent(date),
-                                                   jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
+                let items = try await Self.prepare(cfg: cfg, date: date)
                 // A session whose keepers were all rejected (or archived by an
                 // older run) has nothing to send; it is done, not failed.
                 guard !items.isEmpty else {
                     retries.remove(date)
+                    await Self.removeEdits(cfg: cfg, date: date)
                     uploading = nil
                     continue
                 }
@@ -325,6 +389,10 @@ final class ImmichUploads: ObservableObject {
                     await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
                 })
                 retries.remove(date)
+                // Every asset of the date was confirmed (`created`/`duplicate`).
+                // Only now may its renders go; a failed or queued date keeps
+                // them for the retry.
+                await Self.removeEdits(cfg: cfg, date: date)
                 sent += items.count
             } catch is CancellationError {
                 return
@@ -368,12 +436,16 @@ final class ImmichUploads: ObservableObject {
         status = text
     }
 
-    /// One session's assets. `nonisolated async`, so the scan and the EXIF reads
-    /// run off the main actor (SE-0338) whatever actor called it.
-    private nonisolated static func prepare(folder: URL, jpgExts: Set<String>,
-                                            rawExts: Set<String>) async throws -> [ImmichArchive.Item] {
-        let files = try ImmichArchive.files(in: folder, jpgExts: jpgExts, rawExts: rawExts)
-        return ImmichArchive.items(files: files, captureDate: Self.captureDate)
+    /// One session's assets: the archived originals plus any rendered edits in
+    /// the date's cache folder. `nonisolated async`, so the scan and the EXIF
+    /// reads run off the main actor (SE-0338) whatever actor called it.
+    private nonisolated static func prepare(cfg: PCConfig, date: String) async throws -> [ImmichArchive.Item] {
+        let folder = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
+            .appendingPathComponent(date)
+        return try ImmichArchive.items(in: folder,
+                                       edits: try? ImmichEdits.directory(cfg: cfg, date: date),
+                                       jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet,
+                                       captureDate: Self.captureDate)
     }
 
     /// EXIF DateTimeOriginal as local wall-clock time when the file has it,

@@ -1,13 +1,18 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // ImmichArchive.swift — the Mac-side "send this finalized session's keepers to
 // Immich" pass (docs/REMOTE-CULL.md §10).
 //
-// Foundation only on purpose: no UI, no Keychain, no LibraryMode global and no
-// reference to ImmichClient. The app supplies the mode, the archive folder and
-// the upload call; a throwaway harness can compile this file with
-// PhotoCullImmich's sources and drive the same scan, safety gate, upload loop
-// and retry list.
+// Foundation and libc only on purpose: no UI, no Keychain, no LibraryMode
+// global and no reference to ImmichClient. The app supplies the mode, the
+// archive folder and the upload call; a throwaway harness can compile this
+// file with PhotoCullImmich's sources and drive the same scan, safety gate,
+// upload loop and retry list.
 //
 // Nothing here deletes or moves a file: Finalize owns the archive, this reads it.
 
@@ -92,7 +97,9 @@ enum ImmichArchive {
     /// The originals in one finalized `<archive>/<date>` folder: every JPG and
     /// RAW, each an asset of its own. Only the archived originals are read —
     /// Finalize's rendered copies live in the exports folder, never here.
-    /// Dotfiles and subdirectories are skipped like every other scan.
+    /// Dotfiles and subdirectories are skipped like every other scan. The
+    /// rendered edits are in the separate cache and added by
+    /// `items(in:edits:...)`.
     static func files(in folder: URL, jpgExts: Set<String>, rawExts: Set<String>) throws -> [URL] {
         let entries = try FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.isDirectoryKey])
@@ -124,14 +131,87 @@ enum ImmichArchive {
     /// `deviceAssetId` is PhotoCull's stable id (the stem); Immich v3 dedupes by
     /// checksum and ignores it, so it only makes retries legible.
     static func items(files: [URL], captureDate: (URL) -> Date?) -> [Item] {
-        files.map { file in
-            let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
-            let modified = (attributes?[.modificationDate] as? Date) ?? Date()
-            return Item(file: file,
-                        deviceAssetId: file.deletingPathExtension().lastPathComponent.uppercased(),
-                        createdAt: captureDate(file) ?? modified,
-                        modifiedAt: modified)
+        files.map { item(for: $0, captureDate: captureDate) }
+    }
+
+    private static func item(for file: URL, captureDate: (URL) -> Date?) -> Item {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let modified = (attributes?[.modificationDate] as? Date) ?? Date()
+        return Item(file: file,
+                    deviceAssetId: file.deletingPathExtension().lastPathComponent.uppercased(),
+                    createdAt: captureDate(file) ?? modified,
+                    modifiedAt: modified)
+    }
+
+    /// The session's archived originals plus its rendered edits.
+    ///
+    /// An edit is `<edits>/<STEM>-edit.jpg`; it goes immediately after the
+    /// originals of its stem, so the order stays stem, JPG before RAW, then
+    /// that capture's edited copy. It keeps the capture's `fileCreatedAt` (the
+    /// JPG original's EXIF date, else the first original's); `fileModifiedAt`
+    /// is the render's own modification time, which records when PhotoCull
+    /// made it. An edit without an archived original is never sent.
+    static func items(in folder: URL, edits: URL?, jpgExts: Set<String>, rawExts: Set<String>,
+                      captureDate: (URL) -> Date?) throws -> [Item] {
+        let originals = try files(in: folder, jpgExts: jpgExts, rawExts: rawExts)
+        let editByStem = try edits.map { try editFiles(in: $0) } ?? [:]
+        var groups: [(stem: String, items: [Item])] = []
+        for item in items(files: originals, captureDate: captureDate) {
+            let stem = item.file.deletingPathExtension().lastPathComponent.uppercased()
+            if var last = groups.last, last.stem == stem {
+                last.items.append(item)
+                groups[groups.count - 1] = last
+            } else {
+                groups.append((stem, [item]))
+            }
         }
+        var result: [Item] = []
+        for group in groups {
+            result.append(contentsOf: group.items)
+            guard let edit = editByStem[group.stem] else { continue }
+            let attributes = try? FileManager.default.attributesOfItem(atPath: edit.path)
+            let rendered = (attributes?[.modificationDate] as? Date) ?? Date()
+            let captured = group.items.first {
+                jpgExts.contains($0.file.pathExtension.uppercased())
+            } ?? group.items[0]
+            result.append(Item(file: edit,
+                               deviceAssetId: group.stem + "-EDIT",
+                               createdAt: captured.createdAt,
+                               modifiedAt: rendered))
+        }
+        return result
+    }
+
+    /// `<STEM>-edit.jpg` files in the render cache, keyed by uppercased stem.
+    /// A missing folder is an empty map: a retried date whose renders are gone
+    /// uploads only its originals.
+    private static func editFiles(in folder: URL) throws -> [String: URL] {
+        var st = stat()
+        guard lstat(folder.path, &st) == 0 else {
+            if errno == ENOENT { return [:] }
+            throw posix("inspect Immich edit cache")
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR else { return [:] }
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey])
+        var result: [String: URL] = [:]
+        for url in entries.sorted(by: { $0.lastPathComponent.utf8.lexicographicallyPrecedes($1.lastPathComponent.utf8) }) {
+            let name = url.lastPathComponent
+            guard name.utf8.first != UInt8(ascii: ".") else { continue }
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            guard !isDirectory, url.pathExtension.lowercased() == "jpg" else { continue }
+            let base = url.deletingPathExtension().lastPathComponent
+            guard base.utf8.count > 5, base.lowercased().hasSuffix("-edit") else { continue }
+            let stem = String(base.dropLast(5)).uppercased()
+            guard !stem.isEmpty else { continue }
+            result[stem] = url
+        }
+        return result
+    }
+
+    private static func posix(_ action: String) -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "\(action): \(String(cString: strerror(errno)))"])
     }
 
     // MARK: - Failures

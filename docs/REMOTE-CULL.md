@@ -593,9 +593,11 @@ links it for the single-machine hand-off (§10); the server does not yet.
 ## 10. Immich from the Mac app (single-machine)
 
 Owners without a home server finalize on the Mac. When they configure an
-Immich server, each successful Mac Finalize sends that session's keepers to it.
-Everything else stays as before: the Mac keeps its accepted copy, nothing is
-deleted or moved, and no route or phone flow exposes an upload.
+Immich server, each successful Mac Finalize sends that session's keepers to it:
+the archived originals and, for a keeper the owner cropped, tilted or rotated,
+a rendered edited JPEG. Everything else stays as before: the Mac keeps its
+accepted copy, nothing is deleted or moved, and no route or phone flow exposes
+an upload.
 
 **Settings.** Settings ▸ Finalize ▸ Immich holds the server address and API
 key. The address is stored in the mode-scoped preferences (`AppDefaults`), the
@@ -605,14 +607,52 @@ against the address in the field: it proves the server answers, not that the
 key is valid (a wrong key surfaces as a 401 on upload). Fixture runs show the
 section as unavailable and persist nothing.
 
-**What is sent.** Only the finalized session's originals in
-`<archive>/<date>/` — each JPG and each RAW as a separate asset, ordered by
-stem with a capture's JPG before its RAW. Rendered crops and export copies live
-in the exports folder and are not read. `fileCreatedAt` is EXIF
-`DateTimeOriginal` when the file has one, otherwise the file's modification
-date; `fileModifiedAt` is always the modification date. The upload runs in the
+**What is sent.** The finalized session's originals in `<archive>/<date>/` —
+each JPG and each RAW as a separate asset — plus one rendered JPEG for every
+keeper whose sidecar edit is not the identity (see the next section). The order
+is stem, a capture's JPG before its RAW, then that capture's edited copy.
+Finalize's dump/export copies are not read. For an original, `fileCreatedAt` is
+EXIF `DateTimeOriginal` when the file has one, otherwise the file's modification
+date; `fileModifiedAt` is the modification date. The upload runs in the
 background, off the main actor, through one shared `ImmichClient`, whose own cap
 keeps at most two transfers in flight. Sessions are uploaded one at a time.
+
+**Edited keepers: rendered before Finalize.** A crop, tilt or rotation lives
+only in the inbox sidecar, and Finalize deletes the sidecar with the session, so
+the Mac renders those keepers first, while the sidecar still exists — and only
+when the Immich hand-off is configured, passes its safety gate and is not owned
+by Server sync. `ImmichEdits` (Core) reads the session and makes a job for each
+photo that will be archived (the Mac rule archives keep and undecided; only
+rejects are excluded) and whose crop is not full-frame, tilt is non-zero or
+rotation is non-zero. Only JPG pairs can be rendered: a RAW-only stem has no
+decodable source, so its original uploads without an edit. Each job goes through
+the same `ImagePipeline.export` Finalize uses for `.applyCrop` dump output (the
+same order: rotate, tilt, crop; quality 0.9) into
+
+    <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+
+That dot-folder is beside `.photocull-previews/` and `.photocull-incoming/`,
+never inside the inbox, archive or dump, and derives from the already
+mode-scoped config, so a DEV run can only write inside the dev library. There is
+no config key. Rendering runs off the main actor, with progress in the section's
+status line, and a failed render is reported there and skipped: the original
+still uploads, and Finalize never fails because of a render.
+
+On upload the edit follows its stem's originals as a separate asset
+(`deviceAssetId` `<STEM>-EDIT`). Its `fileCreatedAt` is the capture's — the JPG
+original's EXIF date, else the first original's — and its `fileModifiedAt` is
+the render file's own modification time, i.e. when PhotoCull made it. A retried
+date whose renders are missing simply uploads its originals.
+
+**Rendered-copy cleanup.** Renders are PhotoCull's own derived data. A date's
+render folder is removed only after every asset of that session was confirmed
+(`created` or `duplicate`); while the date is queued for a retry it stays, so
+the retry can send the edits. A date dropped as terminal keeps its renders
+until Immich is disconnected or a later successful run for that date; either
+path removes them. Disconnecting removes the whole render cache. A cancelled or
+failed Finalize never queues a date, so renders it made are replaced by the
+next run for that date and otherwise stay until disconnect. Archive, dump,
+inbox and trash are never touched.
 
 **Safety gate (DEV and fixture builds).** A development build may only upload
 to an Immich whose URL host is loopback — `127.0.0.1`, `::1` or `localhost` —
@@ -647,6 +687,6 @@ The home server has no Immich upload yet, so until it gets one, Immich uploads
 are off while Server sync is configured.
 
 **Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
-client does not return asset ids, so the Mac hand-off uploads the pair as two
-assets. Creating one stack per capture through `/api/stacks` is a deliberate
-follow-up, not part of this pass.
+client does not return asset ids, so the Mac hand-off uploads a capture's JPG,
+RAW and rendered edit as separate assets. Creating one stack per capture through
+`/api/stacks` is a deliberate follow-up, not part of this pass.
