@@ -131,6 +131,11 @@ public enum ImagePipeline {
         }
     }
 
+    /// Quality of every edited export: Finalize's `.applyCrop` dump output and
+    /// the Immich render of an edited keeper (`ImmichEdits`). One constant, so
+    /// "byte-identical to Finalize's export" holds by construction.
+    public static let exportQuality = 0.9
+
     /// Read `src`, apply `quarterTurns` then `tilt` then `crop` (whichever are
     /// set), write JPEG to `dst`. When nothing is set, copies the file bytes
     /// unchanged. This is the single edit pipeline the preview also renders,

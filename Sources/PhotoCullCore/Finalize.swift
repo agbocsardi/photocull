@@ -31,11 +31,17 @@ public struct FinalizeResult: Sendable, Equatable {
     public var cropped: Int
     public var dumpFolder: String
     public var retainedFolders: [String]
+    /// `date` → source file name (as it was in the inbox) → the name the file
+    /// was given in `archive/<date>/`. Finalize suffixes a name that collides
+    /// with an older one (`IMG_0001_2.JPG`); the Mac's Immich render pass keys an
+    /// edited keeper's render on this name, so an edit can never be matched to a
+    /// different photo that shares its stem.
+    public var archivedNames: [String: [String: String]]
     public init(sessions: Int, archived: Int, trashed: Int, dumped: Int, cropped: Int, dumpFolder: String,
-                retainedFolders: [String] = []) {
+                retainedFolders: [String] = [], archivedNames: [String: [String: String]] = [:]) {
         self.sessions = sessions; self.archived = archived; self.trashed = trashed
         self.dumped = dumped; self.cropped = cropped; self.dumpFolder = dumpFolder
-        self.retainedFolders = retainedFolders
+        self.retainedFolders = retainedFolders; self.archivedNames = archivedNames
     }
 }
 
@@ -218,6 +224,7 @@ public enum Finalize {
         do { record = try FinalizeRecovery(directory: input, claims: claims, invocation: invocation, plans: recoveryPlans) }
         catch { throw FinalizeSafetyError("Recovery preparation failed: \(error.localizedDescription); inspect \(input.currentPath)/\(FinalizeRecovery.name) and \(claims.currentPath). No source has been claimed.") }
         var archived = 0, trashed = 0, dumped = 0, cropped = 0
+        var archivedNames: [String: String] = [:]
         do {
             // Phase 3 is serial. A failing pair can retain a completed dump/JPG prefix.
             for plan in plans {
@@ -261,6 +268,7 @@ public enum Finalize {
                     try archiveClaimed(src, to: archive, destination: dst, claims: claims, input: input,
                                        expected: identities[src.lastPathComponent]!, hooks: hooks)
                     archived += 1
+                    archivedNames[src.lastPathComponent] = dst.lastPathComponent
                     try record!.completed(src, at: dst, action: "archive")
                 }
             }
@@ -272,6 +280,7 @@ public enum Finalize {
                     try archiveClaimed(raw, to: archive, destination: dst, claims: claims, input: input,
                                        expected: identities[raw.lastPathComponent]!, hooks: hooks)
                     archived += 1
+                    archivedNames[raw.lastPathComponent] = dst.lastPathComponent
                     try record!.completed(raw, at: dst, action: "archive orphan")
                 } else {
                     try hooks.boundary?("rejectRAW", claims.url.appendingPathComponent(raw.lastPathComponent))
@@ -294,7 +303,8 @@ public enum Finalize {
             let removed = cleanupSessionFolder(input, expected: sidecar.identity.map { .sidecar($0) } ?? .empty)
             return FinalizeResult(sessions: 1, archived: archived, trashed: trashed, dumped: dumped,
                                   cropped: cropped, dumpFolder: dumpURL.path,
-                                  retainedFolders: removed ? [] : [input.currentPath])
+                                  retainedFolders: removed ? [] : [input.currentPath],
+                                  archivedNames: [date: archivedNames])
         } catch {
             throw FinalizeSafetyError("Finalize stopped: \(error.localizedDescription). Completed prefix may remain. Manual inspect/repair: record \(record!.currentPath); claims \(claims.currentPath); archive \(archive.currentPath); dump \(output?.currentPath ?? "disabled"). Do not retry before inspecting these locations.")
         }
@@ -470,6 +480,7 @@ public enum Finalize {
             let result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil, hooks: hooks)
             total.sessions += result.sessions; total.archived += result.archived; total.trashed += result.trashed
             total.dumped += result.dumped; total.cropped += result.cropped; total.retainedFolders += result.retainedFolders
+            total.archivedNames.merge(result.archivedNames) { _, new in new }
         }
         total.dumpFolder = folder.path
         return total
@@ -570,7 +581,8 @@ public enum Finalize {
                         try input.verifyVisible(); try output?.verifyVisible(); try stage?.verifyVisible()
                         try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)
                         #if canImport(ImageIO)
-                        try ImagePipeline.export(src: job.src, crop: job.crop, to: job.stage!, quality: 0.9,
+                        try ImagePipeline.export(src: job.src, crop: job.crop, to: job.stage!,
+                                                 quality: ImagePipeline.exportQuality,
                                                  tilt: job.tilt, quarterTurns: job.turns)
                         try hooks.boundary?("exported", job.src)
                         try input.verifyVisible(); try input.verify(job.src.lastPathComponent, identities[job.src.lastPathComponent]!)

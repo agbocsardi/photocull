@@ -182,6 +182,9 @@ final class ImmichUploads: ObservableObject {
         task?.cancel()
         task = nil
         busy = false
+        // Renders are PhotoCull's own derived data; disconnecting drops them.
+        // Archive, dump, inbox and trash are never touched.
+        if let cfg { try? ImmichEdits.removeAll(cfg: cfg) }
         AppDefaults.store.removeObject(forKey: Self.urlKey)
         let removed = RemoteTokenStore.deleteKeychain(service: service)
         retries.clear()
@@ -230,6 +233,116 @@ final class ImmichUploads: ObservableObject {
         } catch {
             testNote = ImmichReport.text(for: error, secret: secret)
         }
+    }
+
+    // MARK: - Rendered edits
+
+    /// What a render pass did, for the main window's Finalize toast. `failed`
+    /// keeps the original upload alive: the original still uploads without it.
+    struct EditRenderSummary: Sendable, Equatable {
+        var rendered = 0
+        var failed = 0
+        /// The renders made, so `attachEdits` can name them on the archive
+        /// names Finalize chose. Empty when nothing needed rendering.
+        var jobs: [ImmichEdits.Job] = []
+    }
+
+    /// Renders the edited keepers of sessions that are about to be finalized,
+    /// while their inbox sidecar still exists. Called before `Finalize.runMulti`
+    /// from `AppState.confirmFinalize`; a no-op unless this mode may and will
+    /// upload. A failed render is only shown: the original still uploads and
+    /// Finalize never sees an error from here.
+    ///
+    /// `progress` receives the same text as `status`, so the main window's
+    /// Finalize toast shows this pass instead of an unexplained wait.
+    func prepareEdits(dates: [String], cfg: PCConfig,
+                      progress: (@MainActor (String) -> Void)? = nil) async -> EditRenderSummary {
+        self.cfg = cfg
+        var summary = EditRenderSummary()
+        guard mode != .fixture, configured, sender != nil, let origin else { return summary }
+        guard ImmichArchive.refusal(origin: origin, mode: mode) == nil else { return summary }
+        guard !ownedByServer else { return summary }
+        let gen = generation
+        func report(_ text: String) {
+            status = text
+            progress?(text)
+        }
+        for date in dates {
+            guard gen == generation, !Task.isCancelled else { return summary }
+            do {
+                let jobs = try await Self.planEdits(cfg: cfg, date: date)
+                // A date still queued for an Immich retry keeps its renders: the
+                // retry may run at any moment, and they describe the session it
+                // is uploading. Every other date is a fresh run, so an older
+                // run's renders (or none at all) must not be uploaded as current.
+                let queued = retries.dates.contains(date)
+                if !queued, jobs.isEmpty {
+                    await Self.removeEdits(cfg: cfg, date: date)
+                    continue
+                }
+                try await Self.prepareEditFolder(cfg: cfg, date: date, keepingExisting: queued)
+                var failed = 0
+                for (index, job) in jobs.enumerated() {
+                    guard gen == generation, !Task.isCancelled else { return summary }
+                    report("Rendering edits for Immich \(index + 1)/\(jobs.count)…")
+                    do {
+                        try await Self.renderEdit(job)
+                        summary.jobs.append(job)
+                    } catch {
+                        failed += 1
+                        report("Could not render \(job.stem) for Immich: \(error.localizedDescription)")
+                    }
+                }
+                summary.rendered += jobs.count - failed
+                summary.failed += failed
+                let done = failed == 0
+                    ? "Rendered \(jobs.count) edit(s) for \(date)"
+                    : "Rendered edits for \(date); \(failed) could not be made"
+                report(done)
+            } catch {
+                report("Could not render edits for \(date): \(error.localizedDescription)")
+            }
+        }
+        return summary
+    }
+
+    /// Names the renders on the archive names Finalize actually used, and drops
+    /// any whose source was not archived (see `ImmichEdits.rekey`). Runs right
+    /// after `Finalize.runMulti`, before the upload is queued, so the upload pass
+    /// can never attach an edit to a different photo that shares its stem.
+    func attachEdits(_ summary: EditRenderSummary, archivedNames: [String: [String: String]], cfg: PCConfig) async {
+        self.cfg = cfg
+        for date in Set(summary.jobs.map(\.date)) {
+            let jobs = summary.jobs.filter { $0.date == date }
+            let names = archivedNames[date] ?? [:]
+            do { try await Self.rekeyEdits(jobs, archivedNames: names) }
+            catch { status = "Could not name the Immich edits of \(date): \(error.localizedDescription)" }
+        }
+    }
+
+    /// The scan, the renders and the cleanup are file work: `nonisolated
+    /// async`, so they run off the main actor (SE-0338). Each tries; a render
+    /// failure never throws out of `prepareEdits`.
+    private nonisolated static func planEdits(cfg: PCConfig, date: String) async throws -> [ImmichEdits.Job] {
+        try ImmichEdits.plan(cfg: cfg, date: date)
+    }
+
+    private nonisolated static func prepareEditFolder(cfg: PCConfig, date: String,
+                                                      keepingExisting: Bool) async throws {
+        try ImmichEdits.prepare(cfg: cfg, date: date, keepingExisting: keepingExisting)
+    }
+
+    private nonisolated static func renderEdit(_ job: ImmichEdits.Job) async throws {
+        try ImmichEdits.render(job)
+    }
+
+    private nonisolated static func rekeyEdits(_ jobs: [ImmichEdits.Job],
+                                               archivedNames: [String: String]) async throws {
+        try ImmichEdits.rekey(jobs, archivedNames: archivedNames)
+    }
+
+    private nonisolated static func removeEdits(cfg: PCConfig, date: String) async {
+        try? ImmichEdits.remove(cfg: cfg, date: date)
     }
 
     // MARK: - Upload
@@ -287,7 +400,6 @@ final class ImmichUploads: ObservableObject {
                 pending = retries.dates
             }
         }
-        let archive = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
         var sent = 0
         var skipped: [String] = []
         var attempted: Set<String> = []
@@ -306,12 +418,12 @@ final class ImmichUploads: ObservableObject {
             do {
                 // Directory reads and EXIF metadata are blocking: prepare the
                 // session on the generic executor, never on the main actor.
-                let items = try await Self.prepare(folder: archive.appendingPathComponent(date),
-                                                   jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
+                let items = try await Self.prepare(cfg: cfg, date: date)
                 // A session whose keepers were all rejected (or archived by an
                 // older run) has nothing to send; it is done, not failed.
                 guard !items.isEmpty else {
                     retries.remove(date)
+                    await Self.removeEdits(cfg: cfg, date: date)
                     uploading = nil
                     continue
                 }
@@ -325,6 +437,10 @@ final class ImmichUploads: ObservableObject {
                     await self.show("Uploading \(date) · \(done)/\(total)", generation: gen)
                 })
                 retries.remove(date)
+                // Every asset of the date was confirmed (`created`/`duplicate`).
+                // Only now may its renders go; a failed or queued date keeps
+                // them for the retry.
+                await Self.removeEdits(cfg: cfg, date: date)
                 sent += items.count
             } catch is CancellationError {
                 return
@@ -334,6 +450,10 @@ final class ImmichUploads: ObservableObject {
                     retries.remove(date)
                     skipped.append(date)
                     drop(date, reason)
+                    // A dropped date is never retried, so its renders would stay
+                    // forever. Only this date's folder goes; the archive copy of
+                    // the session is untouched.
+                    await Self.removeEdits(cfg: cfg, date: date)
                 } else {
                     retries.add(date)
                     failure = reason
@@ -368,12 +488,16 @@ final class ImmichUploads: ObservableObject {
         status = text
     }
 
-    /// One session's assets. `nonisolated async`, so the scan and the EXIF reads
-    /// run off the main actor (SE-0338) whatever actor called it.
-    private nonisolated static func prepare(folder: URL, jpgExts: Set<String>,
-                                            rawExts: Set<String>) async throws -> [ImmichArchive.Item] {
-        let files = try ImmichArchive.files(in: folder, jpgExts: jpgExts, rawExts: rawExts)
-        return ImmichArchive.items(files: files, captureDate: Self.captureDate)
+    /// One session's assets: the archived originals plus any rendered edits in
+    /// the date's cache folder. `nonisolated async`, so the scan and the EXIF
+    /// reads run off the main actor (SE-0338) whatever actor called it.
+    private nonisolated static func prepare(cfg: PCConfig, date: String) async throws -> [ImmichArchive.Item] {
+        let folder = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
+            .appendingPathComponent(date)
+        return try ImmichArchive.items(in: folder,
+                                       edits: try? ImmichEdits.directory(cfg: cfg, date: date),
+                                       jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet,
+                                       captureDate: Self.captureDate)
     }
 
     /// EXIF DateTimeOriginal as local wall-clock time when the file has it,
