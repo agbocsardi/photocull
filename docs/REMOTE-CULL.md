@@ -665,9 +665,13 @@ What moves, where, and with what guarantees:
   pass, so the fingerprint still matches) *is* archived as the keeper, and that
   photo's true original goes to `trash/<date>/` — recoverable until the
   retention window ends, and the next sync pass uploads the correct render. A
-  render whose rotation changed is always caught. JPG-only edited keepers keep
-  their original JPG here exactly as they do on the Mac, and their render stays
-  for the §9 hand-off.
+  render whose rotation changed is always caught. A **cleared edit** is the same
+  window from the other side: an edit withdrawn on the Mac but not yet
+  `DELETE`d here leaves a session that shows no edit at all, while the render
+  this host holds still verifies — it is archived as the keeper, with the same
+  trash recovery, and the run logs that the archived JPG is a render rather
+  than the camera's file. JPG-only edited keepers keep their original JPG here
+  exactly as they do on the Mac, and their render stays for the §9 hand-off.
 - The moves are the Mac's: the same session lock (`flock`), claims directory,
   per-file identity checks, exclusive renames that never replace a destination,
   recovery record and progress journal, plus one destination inventory per run.
@@ -890,10 +894,13 @@ ids, so a capture goes up as two assets.
 Owners without a home server finalize on the Mac. When they configure an
 Immich server, each successful Mac Finalize sends that session's keepers to it:
 the archived originals, with a keeper the owner cropped, tilted or rotated going
-up as its edited JPEG instead of the original JPG — under that JPG's own name,
-beside the RAW, so the photo is exactly two assets and the archive keeps the
-original JPG. Everything else stays as before: the Mac keeps its accepted copy,
-nothing is deleted or moved, and no route or phone flow exposes an upload.
+up as its edited JPEG in its JPG's place — under that JPG's own name, beside the
+RAW, so the photo is exactly two assets. A keeper with a RAW is archived as its
+render, so its archived JPG is the edit and its uncropped original is in the
+Trash (`CORE-SPEC.md` §7); a JPG-only keeper's archive keeps the original JPG,
+and the render is the only copy of its edit. Everything else stays as before:
+the upload itself moves and trashes nothing, and no route or phone flow exposes
+it.
 
 **Settings.** Settings ▸ Finalize ▸ Immich holds the server address and API
 key. The address is stored in the mode-scoped preferences (`AppDefaults`), the
@@ -959,17 +966,16 @@ JPG's EXIF date, else its modification date — and its `fileModifiedAt` is the
 render file's own modification time, i.e. when PhotoCull made it. A render that
 can never be read (gone, a symlink loop, not a regular file), or that Immich
 refuses for good (a 4xx that is not worth retrying), falls back to the archived
-original JPG: the photo still reaches Immich with a JPG, and the section's
-status line reports each substitution in one line at the end of the pass. That
-render is then deleted, so a later pass for the same date cannot upload the
-edited frame beside the original — Immich dedupes by checksum, not by name, so a
-second upload would stay as a second JPG asset for the same photo. A failure
+JPG: the photo still reaches Immich with a JPG, and the section's status line
+reports each substitution in one line at the end of the pass. That render is
+then deleted, so a later pass for the same date cannot upload the edited frame
+beside the archive's JPG — Immich dedupes by checksum, not by name, so a second
+upload would stay as a second JPG asset for the same photo. A failure
 that may clear — a transport error, a 5xx, a spool that cannot be written —
 keeps the date queued instead of substituting, and an `EMFILE`, `EIO` or
 `EACCES` on the render is not treated as "the render is gone". A retried date
-whose renders are gone simply uploads its originals. The archive keeps the
-original JPG either way — it is PhotoCull's only durable copy of the unedited
-frame.
+whose renders are gone simply uploads what the archive holds: for a keeper with
+a RAW that JPG is the render itself, for a JPG-only keeper the original frame.
 
 **Rendered-copy cleanup.** Renders are PhotoCull's own derived data. A date's
 render folder is removed only after every asset of that session was confirmed

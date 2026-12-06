@@ -16,7 +16,9 @@ public struct CoreFinalizer: SessionFinalizer {
     private let keepsEditsForImmich: Bool
     /// Where a finalize reports a decision that is not an error — today, a
     /// keeper whose stored render is unreadable, stale, or missing for a photo
-    /// the session rotates, so its original JPG stays in the archive (§8).
+    /// the session rotates, so its original JPG stays in the archive, and the
+    /// opposite case: a keeper archived as its stored render while this host's
+    /// session shows no edit at all (§8).
     private let log: @Sendable (String) -> Void
 
     public init(cfg: PCConfig, keepsEditsForImmich: Bool = false,

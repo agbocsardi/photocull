@@ -221,9 +221,10 @@ public enum ImmichQueue {
     /// name placed by hand must not attach an edit to a different photo, and a
     /// rejected stem has no archived original at all. The render goes up under
     /// that JPG's own name and id, so the photo reaches Immich as exactly two
-    /// assets — the edited JPG and the RAW — while the archive keeps the
-    /// original JPG. The JPG stays on the item as `fallback`, so a render that
-    /// cannot be uploaded is replaced by it. A render with no JPG of its stem
+    /// assets — the edited JPG and the RAW. The archived JPG stays on the item as
+    /// `fallback`, so a render that cannot be uploaded is replaced by it: for a
+    /// keeper with a RAW that JPG is the render itself (`CORE-SPEC.md` §7), for a
+    /// JPG-only keeper the original frame. A render with no JPG of its stem
     /// is skipped and logged, never uploaded alone; `trash/` is never read.
     public static func uploads(cfg: PCConfig, date: String,
                                log: (String) -> Void) throws -> [UploadItem] {

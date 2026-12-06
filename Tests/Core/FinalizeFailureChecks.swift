@@ -295,7 +295,7 @@ func suiteFinalizeFailureChecks() throws {
             let archivedBytes = try Data(contentsOf: archived)
             expect(archivedBytes != markers["A.JPG"], "\(phase) archived JPG is the rendered edit")
             let archivedSize = ImagePipeline.orientedPixelSize(url: archived)
-            expect(archivedSize.map { $0.width < 12 || $0.height < 8 } == true, "\(phase) archived edit is the 0.8 crop of 12x8")
+            expect(archivedSize.map { $0.width < 12 && $0.height < 8 } == true, "\(phase) archived edit is the 0.8 crop of 12x8")
         } else {
             bytes(f.archive.appendingPathComponent("A.JPG"), markers["A.JPG"]!, "\(phase) completed prefix JPG")
         }

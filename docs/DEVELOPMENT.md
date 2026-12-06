@@ -248,15 +248,19 @@ and refuses to finalize the session again until you resolve them:
    is emptied).
 3. Move any photo files found inside the claims folder back into the session folder
    (they were claimed but not yet archived or trashed). Check the archive and Trash for
-   pairs that already moved.
+   pairs that already moved. If the journal says `archive edited` for a claimed JPG,
+   the archive already holds its replacement — move only the RAW back (the claimed JPG
+   is the uncropped original; trash it or keep it aside).
    A `.photocull-edit-stage-…` folder in the claims folder is Finalize's own scratch
    space for the rendered edit: derived data, **delete it, never move it into the
    session folder**. A crash in the move phase can also leave one behind with the
    recovery record still present; the record's plans are what count, the stage never is.
    Check the exports folder too. Do not overwrite a file to reunite a pair; account for both originals first.
 4. Only after reconciling all planned moves, delete `.photocull-recovery.json` and the (now file-free) claims folder, then finalize again.
-   If the record is already gone and only the claims folder is left, every photo moved:
-   that folder holds Finalize's own staging leftovers, so delete it.
+   If the record is already gone and only the claims folder is left, no photo needs it:
+   the record is written before the first move, so that folder holds only Finalize's own
+   leftovers — staging files, or an `.photocull-edit-stage-…` folder from a crash while
+   the renders were still being made. Delete it.
 
 ## Development notes
 

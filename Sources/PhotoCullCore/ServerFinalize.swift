@@ -10,7 +10,8 @@ import Glibc
 //
 // The Mac app's Finalize moves rejects to the macOS Trash and can render edited
 // keepers with ImageIO. A headless host has neither: it keeps rejects in its own
-// `<parent of inbox>/trash/<date>/` folder and archives keepers byte for byte.
+// `<parent of inbox>/trash/<date>/` folder and archives keepers byte for byte,
+// except the JPG of a keeper whose stored Mac-rendered edit it can verify (§8).
 // Everything else is the Mac's own code: the session lock, the claims directory,
 // the recovery record and progress journal, exclusive renames that never replace
 // a file, and the emptied-session cleanup.
@@ -79,7 +80,9 @@ public enum ServerFinalize {
     /// `log` reports the decisions that are not errors but leave a photo as it
     /// was — today, an edited keeper whose stored render is unreadable or stale
     /// (or a keeper the session rotates with no render at all) keeps its
-    /// original JPG (docs/REMOTE-CULL.md §8).
+    /// original JPG — and the opposite: a keeper archived as its stored render
+    /// although this host's session shows no edit at all, i.e. a cleared edit
+    /// whose withdraw has not arrived yet (docs/REMOTE-CULL.md §8).
     public static func run(cfg: PCConfig, date: String,
                            log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
         try FinalizeDirectory.basename(date)

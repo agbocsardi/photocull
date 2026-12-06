@@ -358,6 +358,15 @@ public enum Finalize {
                     archived += 1; archivedEdits += 1
                     archivedNames[plan.jpg.lastPathComponent] = jpgDst.lastPathComponent
                     try record!.completed(plan.jpg, at: jpgDst, action: "archive edited")
+                    if !plan.editedKeeper {
+                        // Nothing in this session says the photo is edited, but a
+                        // host cannot see crop or tilt and trusts its renders: say
+                        // that the archive's JPG is a render, not the camera's
+                        // file, so a cleared edit whose withdraw has not arrived
+                        // is never silent (§8's residual window).
+                        hooks.log?("\(plan.jpg.lastPathComponent): archived its stored rendered edit "
+                            + "although this session shows no edit")
+                    }
                     try hooks.boundary?("editedOriginalTrash", claims.url.appendingPathComponent(plan.jpg.lastPathComponent))
                     try verifyOwned(plan.jpg, claims: claims, input: input, expected: jpgIdentity)
                     let owned = claims.url.appendingPathComponent(plan.jpg.lastPathComponent)
@@ -782,11 +791,15 @@ public enum Finalize {
         /// Whether this run means to archive a render instead of the original:
         /// a render job that finished, or a host render it will try to stage. A
         /// render job that failed or never ran keeps the original, and the
-        /// recovery record then plans no trash move for it (review M2).
+        /// recovery record then plans no trash move for it (review M2). A host
+        /// render counts even when this session shows no edit: the edit it was
+        /// rendered for may have been cleared after the last sync pass, and the
+        /// host can only see the render it still holds (review F1).
         func archivesEdit(if outcomes: [ExportOutcome]) -> Bool {
-            guard editedKeeper else { return false }
-            guard let editJob else { return hostRender != nil }
-            return outcomes[editJob].error == nil && !outcomes[editJob].notRun
+            // A render job exists only for an edited RAW-backed keeper, so this
+            // and the host-render case below are the only ways to archive one.
+            if let editJob { return outcomes[editJob].error == nil && !outcomes[editJob].notRun }
+            return hostRender != nil
         }
     }
     private struct ExportJob: Sendable {

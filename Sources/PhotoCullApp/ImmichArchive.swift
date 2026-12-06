@@ -155,15 +155,17 @@ enum ImmichArchive {
     /// The session's archived originals plus its rendered edits.
     ///
     /// An edited keeper's render is `<edits>/<STEM>-edit.jpg`. It is sent in the
-    /// place of that keeper's original JPG and under the JPG's own name (§10),
+    /// place of that keeper's archived JPG and under the JPG's own name (§10),
     /// so the photo reaches Immich as exactly two assets — the edited JPG and the
-    /// RAW — and the archive's original JPG stays PhotoCull's only full copy. Its
+    /// RAW. A keeper with a RAW is archived as that same render (`CORE-SPEC.md`
+    /// §7), so its archived JPG is already the edit; a JPG-only keeper's archive
+    /// keeps the original JPG, which this render replaces at upload. Its
     /// `deviceAssetId` is the photo's stem like the original's, `fileCreatedAt`
     /// the capture's date (the JPG original's EXIF date, else its modification
     /// time) and `fileModifiedAt` the render's own modification time, which
-    /// records when PhotoCull made it. `fallback` keeps the original JPG, so a
-    /// render that cannot be uploaded is replaced by it instead of skipped. A
-    /// stem without an archived JPG (RAW only) has no JPG place to take and is
+    /// records when PhotoCull made it. The archived JPG is the item's `fallback`,
+    /// so a render that cannot be uploaded is replaced by it instead of skipped.
+    /// A stem without an archived JPG (RAW only) has no JPG place to take and is
     /// uploaded as today.
     static func items(in folder: URL, edits: URL?, jpgExts: Set<String>, rawExts: Set<String>,
                       captureDate: (URL) -> Date?) throws -> [Item] {

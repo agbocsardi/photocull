@@ -407,8 +407,8 @@ final class ImmichUploads: ObservableObject {
         }
         var sent = 0
         var skipped: [String] = []
-        /// Photos whose render could not be sent, so the archived original JPG
-        /// went instead. One line for the whole pass, not one per photo.
+        /// Photos whose render could not be sent, so their archived JPG went
+        /// instead. One line for the whole pass, not one per photo.
         var replaced: [String] = []
         var attempted: Set<String> = []
         while true {
@@ -447,8 +447,8 @@ final class ImmichUploads: ObservableObject {
                         // An edited keeper is this photo's JPG in Immich, so a
                         // render that can never be sent — gone, a symlink, not a
                         // regular file, or refused for good — is replaced by the
-                        // archived original JPG rather than leaving the photo
-                        // without its JPG.
+                        // archived JPG rather than leaving the photo without its
+                        // JPG.
                         if let original = ImmichArchive.original(for: item),
                            ImmichArchive.isTerminal(kind, for: item.file) {
                             do {
@@ -512,7 +512,7 @@ final class ImmichUploads: ObservableObject {
                 ? "Sent \(sent) to Immich"
                 : "Sent \(sent) to Immich; skipped \(skipped.joined(separator: ", "))"
             if !replaced.isEmpty {
-                text += "; sent the original JPG for \(replaced.joined(separator: ", "))"
+                text += "; sent the archived JPG for \(replaced.joined(separator: ", "))"
             }
             status = text
         }

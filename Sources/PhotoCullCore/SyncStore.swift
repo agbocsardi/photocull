@@ -1230,6 +1230,10 @@ public enum SyncStore {
         /// sent) is not the session's rotation. Crop and tilt never leave the
         /// Mac, so a changed crop is not observable here (docs §7).
         case stale(rendered: Int?, current: Int)
+        /// A render can exist for this stem, but the name its fingerprint must
+        /// have is longer than 255 bytes, so no fingerprint can sit beside it
+        /// and the render can never be checked (review N7).
+        case unverifiable
 
         public var description: String {
             switch self {
@@ -1240,6 +1244,8 @@ public enum SyncStore {
             case .stale(let rendered, let current):
                 let was = rendered.map(String.init) ?? "unknown (stored without a fingerprint)"
                 return "the rendered edit was made with rotation \(was), the session says \(current)"
+            case .unverifiable:
+                return "the rendered edit cannot be verified: the name of its fingerprint is too long"
             }
         }
     }
@@ -1262,11 +1268,11 @@ public enum SyncStore {
                                           rotation: Int) -> EditedKeeperRender {
         guard validDate(date), plainComponent(stem) else { return .unusable(.missing) }
         let stem = stem.uppercased()
-        // Both derived names must fit; a stem the host could never store a render
-        // for simply has none.
-        guard max(editName(stem).utf8.count, editFingerprintName(stem).utf8.count) <= 255 else {
-            return .unusable(.missing)
-        }
+        // The render's own name must fit: a stem the host could never store one
+        // for simply has none. A stem whose fingerprint name is too long can
+        // still hold a render, but never a verifiable one (review N7).
+        guard editName(stem).utf8.count <= 255 else { return .unusable(.missing) }
+        guard editFingerprintName(stem).utf8.count <= 255 else { return .unusable(.unverifiable) }
         let current = ((rotation % 4) + 4) % 4
         do {
             guard let root = try openExistingDirectory(try editsRoot(cfg: cfg)),
