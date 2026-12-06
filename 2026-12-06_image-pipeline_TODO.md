@@ -51,7 +51,7 @@ libraries only.
 - [x] P3-api: REMOTE-CULL §3 `crop`/`tilt` changes with stamps, `DecisionSync` for all
   four fields, server Finalize renders edited keepers for the §9 hand-off, Mac
   `.photocull-edits` upload deprecated
-- [ ] P3-pwa: phone crop overlay and tilt slider (normalized geometry, `coverScale` in
+- [x] P3-pwa: phone crop overlay and tilt slider (normalized geometry, `coverScale` in
   JS checked against the core)
 
 ## Later / optional
@@ -135,3 +135,15 @@ libraries only.
   `scripts/test.sh` 21/0, `PhotoCullTests` 491/491 macOS + 312/312 Linux (`swift:6.2-noble`),
   `/tmp` race/fallback/refusal/sync probe 0 failures, podman stopped, live-data find empty.
   Launching P3-pwa next.
+- P3-pwa merged (`729c261`) after fresh DeepSeek review (`merge after fixes`). Fixed on
+  merge: (H1/M3) explicit `#stage-img` `left`/`top` positioning instead of `inset:0;
+  margin:auto` so odd quarter turns of landscape photos stay centred in the turned canvas
+  (verified in headless Chrome across all 72 size×turn×tilt×crop cases: max error 125 px →
+  0.000091 px); (M1) nearer-edge `hitHandle` with bounded inward zone so small crops keep
+  all 8 handles and interior `move` on touch; (M2) `cropDrag.active` guard against
+  second-finger hijack; (L3/L5/Nit) handle squares clamped inside the canvas, stale
+  viewport cleared on photo switch, tilt halves rounded away from zero to match Swift.
+  Verified: `node --check`, JS unit checks, 72-case Chrome DOM parity check,
+  `scripts/test.sh` 21/0 (491 core checks, 109 goldens), podman stopped, live-data find
+  empty. All planned phases (1–3) complete on `t3/portable-image-pipeline-design`, ready
+  for owner review and merge to `main`.
