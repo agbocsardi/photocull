@@ -156,43 +156,77 @@ public enum Ingest {
                 return dir
             }
 
-            // Group files by (source folder, capture date, uppercased stem) so a
-            // JPG+RAW capture from the same camera folder always shares one
-            // collision suffix, while separate folders with the same stem
-            // (e.g. 100FUJI/A.JPG + 101RAW/A.RAF) still pair when unsuffixed.
+            // Group files by (source folder, uppercased stem) BEFORE choosing a
+            // capture date, so a JPG+RAW capture from the same camera folder
+            // always lands in one date folder with one collision suffix even
+            // when their EXIF dates disagree (or one has none). Separate
+            // folders with the same stem (e.g. 100FUJI/A.JPG + 101RAW/A.RAF)
+            // still pair when unsuffixed.
+            enum Kind: Hashable { case jpg, raw }
             struct CaptureItem {
                 let file: URL
                 let size: Int64?
-                let date: String
                 let stem: String
                 let ext: String
+                let kind: Kind
             }
             struct CaptureKey: Hashable {
-                let date: String
                 let dir: String
                 let upperStem: String
             }
+            /// A destination slot: one folded stem holds at most one JPG and
+            /// one RAW, whatever their extensions, or Library would mis-pair.
+            struct Slot: Hashable {
+                let upperStem: String
+                let kind: Kind
+            }
+            func kind(of ext: String) -> Kind { cfg.rawExtSet.contains(ext.uppercased()) ? .raw : .jpg }
             var groupOrder: [CaptureKey] = []
             var groups: [CaptureKey: [CaptureItem]] = [:]
             for (file, fileSize) in files {
-                let date = ExifReader.captureDate(url: file)
                 let base = file.lastPathComponent
                 let ext = file.pathExtension
                 let stem = ext.isEmpty ? base : String(base.dropLast(ext.count + 1))
-                let key = CaptureKey(date: date, dir: file.deletingLastPathComponent().path, upperStem: stem.uppercased())
+                let key = CaptureKey(dir: file.deletingLastPathComponent().path, upperStem: stem.uppercased())
                 if groups[key] == nil { groupOrder.append(key) }
-                groups[key, default: []].append(CaptureItem(file: file, size: fileSize, date: date, stem: stem, ext: ext))
+                groups[key, default: []].append(CaptureItem(file: file, size: fileSize, stem: stem, ext: ext,
+                                                            kind: kind(of: ext)))
             }
 
-            var claimedNames: [String: Set<String>] = [:]
+            // Per date: every existing entry by slot (read once through the
+            // pinned folder), and the slots this run already reserved.
+            var existing: [String: [Slot: Set<String>]] = [:]
+            var runReserved: [String: Set<Slot>] = [:]
+            func inventory(_ date: String, _ dir: FinalizeDirectory) throws -> [Slot: Set<String>] {
+                if let known = existing[date] { return known }
+                var slots: [Slot: Set<String>] = [:]
+                for name in try dir.entryNames() where !name.hasPrefix(".") {
+                    let ext = URL(fileURLWithPath: name).pathExtension
+                    guard !ext.isEmpty, allExts.contains(ext.uppercased()) else { continue }
+                    let stem = String(name.dropLast(ext.count + 1)).uppercased()
+                    slots[Slot(upperStem: stem, kind: kind(of: ext)), default: []].insert(name)
+                }
+                existing[date] = slots
+                return slots
+            }
             for key in groupOrder {
                 guard let items = groups[key], !items.isEmpty else { continue }
-                let destDir = try openDest(key.date)
-                var claimed = claimedNames[key.date] ?? []
+                // The JPG's capture date decides (it carries the EXIF the
+                // owner sees); a RAW-only capture uses its own.
+                let anchor = items.first(where: { $0.kind == .jpg }) ?? items[0]
+                let date = ExifReader.captureDate(url: anchor.file)
+                let destDir = try openDest(date)
+                let slots = try inventory(date, destDir)
+                var reserved = runReserved[date] ?? []
 
                 func candidateName(_ item: CaptureItem, suffix: Int) -> String {
                     if suffix == 1 { return item.file.lastPathComponent }
                     return item.ext.isEmpty ? "\(item.stem)_\(suffix)" : "\(item.stem)_\(suffix).\(item.ext)"
+                }
+                func slot(_ item: CaptureItem, suffix: Int) -> Slot {
+                    let name = candidateName(item, suffix: suffix)
+                    let stem = item.ext.isEmpty ? name : String(name.dropLast(item.ext.count + 1))
+                    return Slot(upperStem: stem.uppercased(), kind: item.kind)
                 }
 
                 // Pick the smallest suffix where every member of this capture is
@@ -200,18 +234,21 @@ public enum Ingest {
                 var suffix = 1
                 while true {
                     var conflict = false
+                    var seen = Set<Slot>()
                     for item in items {
-                        let name = candidateName(item, suffix: suffix)
-                        if claimed.contains(name.uppercased()) {
+                        let wanted = slot(item, suffix: suffix)
+                        // Two members of one capture in one slot (A.JPG + A.JPEG),
+                        // or a slot this run already gave away, cannot be shared.
+                        guard seen.insert(wanted).inserted, !reserved.contains(wanted) else {
                             conflict = true
                             break
                         }
-                        var st = stat()
-                        if fstatat(destDir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                            if !sameFile(in: destDir, name: name, src: item.file, srcSize: item.size) {
-                                conflict = true
-                                break
-                            }
+                        let holders = slots[wanted] ?? []
+                        if holders.isEmpty { continue }
+                        // Occupied: only the identical file itself may be there.
+                        if holders.count != 1 || !sameFile(in: destDir, name: holders.first!, src: item.file, srcSize: item.size) {
+                            conflict = true
+                            break
                         }
                     }
                     if !conflict { break }
@@ -221,21 +258,23 @@ public enum Ingest {
                 for item in items {
                     _ = progressBox.update { $0.current = item.file.lastPathComponent }
                     let destName = candidateName(item, suffix: suffix)
-                    claimed.insert(destName.uppercased())
+                    let wanted = slot(item, suffix: suffix)
+                    reserved.insert(wanted)
 
-                    if sameFile(in: destDir, name: destName, src: item.file, srcSize: item.size) {
+                    if let holders = slots[wanted], holders.count == 1,
+                       sameFile(in: destDir, name: holders.first!, src: item.file, srcSize: item.size) {
                         result.skipped += 1
                         _ = progressBox.update { $0.skipped = result.skipped }
                     } else {
-                        jobs.append(CopyJob(src: item.file, date: key.date,
+                        jobs.append(CopyJob(src: item.file, date: date,
                                             destIdentity: destDir.identity, destName: destName))
                     }
-                    if !result.folders.contains(key.date) {
-                        result.folders.append(key.date)
+                    if !result.folders.contains(date) {
+                        result.folders.append(date)
                     }
                     report()
                 }
-                claimedNames[key.date] = claimed
+                runReserved[date] = reserved
             }
             lastDest = nil
 
@@ -348,19 +387,7 @@ public enum Ingest {
     }
 
     private static func removeAllFiles(in dir: FinalizeDirectory) {
-        let dupFD = dup(dir.fd)
-        guard dupFD >= 0, let stream = fdopendir(dupFD) else {
-            if dupFD >= 0 { close(dupFD) }
-            return
-        }
-        defer { closedir(stream) }
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." { continue }
-            _ = unlinkat(dir.fd, name, 0)
-        }
+        for name in (try? dir.entryNames()) ?? [] { _ = unlinkat(dir.fd, name, 0) }
     }
 }
 

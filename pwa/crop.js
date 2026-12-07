@@ -134,6 +134,11 @@ export function constrainCrop(rect, ratio, imageAspect) {
   const cy = start.y + start.h / 2;
   let w = start.w;
   let h = w / r;
+  // Grow both sides together so neither falls under the minimum; the ratio
+  // only gives way where the frame itself cannot fit it.
+  const grow = Math.max(1, MIN_SIZE / w, MIN_SIZE / h);
+  w *= grow;
+  h *= grow;
   if (h > 1) {
     h = 1;
     w = h * r;
@@ -142,6 +147,8 @@ export function constrainCrop(rect, ratio, imageAspect) {
     w = 1;
     h = w / r;
   }
+  w = clamp(w, MIN_SIZE, 1);
+  h = clamp(h, MIN_SIZE, 1);
   const x = clamp(cx - w / 2, 0, 1 - w);
   const y = clamp(cy - h / 2, 0, 1 - h);
   return { x, y, w, h };

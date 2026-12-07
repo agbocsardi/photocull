@@ -17,14 +17,31 @@ function upgrade(db) {
 
 export function openDB() {
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
+  const pending = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => upgrade(req.result);
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // A closed or superseded connection is never reused: the next call reopens.
+      const forget = () => {
+        if (dbPromise === pending) dbPromise = null;
+      };
+      db.onclose = forget;
+      db.onversionchange = () => {
+        forget();
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
     req.onblocked = () => reject(new Error('indexedDB blocked'));
   });
-  return dbPromise;
+  dbPromise = pending;
+  // A failed or blocked open is not cached; a later call retries.
+  pending.catch(() => {
+    if (dbPromise === pending) dbPromise = null;
+  });
+  return pending;
 }
 
 function one(request) {

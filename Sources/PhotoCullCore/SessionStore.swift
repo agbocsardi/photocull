@@ -122,9 +122,11 @@ public enum RemoteSessionNotice {
     public static let applied = Notification.Name("PhotoCull.remoteSessionChangesApplied")
     /// `userInfo` key carrying the session `date`.
     public static let dateKey = "date"
-    /// `userInfo` key carrying `[SessionStampAlignment]` when a pass adopted a
-    /// host's stamps (§7). The values did not change, but an open session has to
-    /// lower the same stamps: otherwise its next save writes the pre-clamp stamp
-    /// back to disk and the next pass sends that field again.
+    /// Stamp-only notice: a pass adopted a host's stamps (§7) without changing
+    /// any value. Carries `dateKey` and `alignedStampsKey`. An open session has
+    /// to lower the same stamps: otherwise its next save writes the pre-clamp
+    /// stamp back to disk and the next pass sends that field again.
+    public static let aligned = Notification.Name("PhotoCull.remoteSessionStampsAligned")
+    /// `userInfo` key carrying `[SessionStampAlignment]` on an `aligned` notice.
     public static let alignedStampsKey = "alignedStamps"
 }

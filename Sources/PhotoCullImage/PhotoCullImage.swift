@@ -55,10 +55,11 @@ public struct RenderedPixels: Sendable {
 }
 
 /// A `PC_*` status and the core's static English message for it.
-public struct ImageCoreError: Error, Equatable, CustomStringConvertible {
+public struct ImageCoreError: Error, Equatable, CustomStringConvertible, LocalizedError {
     public var status: Int32
     public var message: String
     public var description: String { "image-core status \(status): \(message)" }
+    public var errorDescription: String? { description }
 }
 
 public enum ImageCore {

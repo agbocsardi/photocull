@@ -35,7 +35,7 @@ public actor CullServerHost {
 
     private var running: Running?
     private var desired: Desired?
-    private var transition: Task<Void, Never>?
+    private var transition: Task<Void, Error>?
     private let hostName: String
 
     public init(hostName: String = ProcessInfo.processInfo.hostName) {
@@ -47,23 +47,14 @@ public actor CullServerHost {
     /// Runs `body` strictly after any prior lifecycle transition finishes, so
     /// overlapping `start`/`reconfigure`/`stop` calls never interleave or leave
     /// a zombie listener running after `stop()`.
-    private func serialized<T>(_ body: @escaping () async throws -> T) async throws -> T {
+    private func serialized(_ body: @escaping () async throws -> Void) async throws {
         let previous = transition
-        let gate = Task<Void, Never> {
-            await previous?.value
-        }
-        var result: Result<T, Error>!
-        let current = Task<Void, Never> {
-            await gate.value
-            do {
-                result = .success(try await body())
-            } catch {
-                result = .failure(error)
-            }
+        let current = Task {
+            _ = await previous?.result
+            try await body()
         }
         transition = current
-        await current.value
-        return try result.get()
+        try await current.value
     }
 
     /// Starts serving `cfg` on `127.0.0.1:port`. Replaces a previous listener
@@ -109,11 +100,18 @@ public actor CullServerHost {
         // Recheck after awaiting stop(): stop() or a newer reconfigure() may have arrived.
         guard desired == expected else { return }
         let server = CullServer()
-        try await server.start(host: CullServer.defaultHost,
-                               port: expected.port,
-                               token: expected.token,
-                               staticRoot: expected.staticRoot ?? PWAStaticRoot.resolve(),
-                               backend: CoreCullBackend(cfg: expected.cfg, hostName: hostName))
+        do {
+            try await server.start(host: CullServer.defaultHost,
+                                   port: expected.port,
+                                   token: expected.token,
+                                   staticRoot: expected.staticRoot ?? PWAStaticRoot.resolve(),
+                                   backend: CoreCullBackend(cfg: expected.cfg, hostName: hostName))
+        } catch {
+            // Nothing is serving: a later `reconfigure` must not resurrect a
+            // listener the owner was told failed to start.
+            if desired == expected { desired = nil }
+            throw error
+        }
         // Recheck after awaiting start(): if stop() or reconfigure() arrived while
         // binding, tear down the listener immediately instead of leaking it.
         guard desired == expected else {

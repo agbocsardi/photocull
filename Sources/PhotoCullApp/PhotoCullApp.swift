@@ -35,13 +35,22 @@ enum PhotoCullMain {
 }
 
 struct PhotoCullApp: App {
-    @StateObject private var app = StartupConfiguration.current.makeAppState()
+    @StateObject private var app: AppState
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    /// One-time wiring lives here, not in `body`: SwiftUI may evaluate `body`
+    /// any number of times, and side effects there run on every pass.
+    init() {
+        let state = StartupConfiguration.current.makeAppState()
+        _app = StateObject(wrappedValue: state)
+        AppDelegate.operationState = state
+        RemoteCullWiring.installOnce(app: state)
+    }
 
     var body: some Scene {
         WindowGroup(id: "main") {
             ContentView()
-                .environmentObject(connectedApp)
+                .environmentObject(app)
                 .environmentObject(app.imageLoader)
                 .environmentObject(app.canvas)
                 .frame(minWidth: 940, minHeight: 620)
@@ -97,24 +106,18 @@ struct PhotoCullApp: App {
         // General tabs, edited as a draft and applied through updateConfig.
         Settings {
             SettingsRoot()
-                .environmentObject(connectedApp)
+                .environmentObject(app)
         }
 
         // Its ordinary menu contains a direct Finder action; do not insert it in fixture mode.
         MenuBarExtra(isInserted: .constant(!app.fixtureMode)) {
             MenuBarView()
-                .environmentObject(connectedApp)
+                .environmentObject(app)
         } label: {
             // A single image is reliable in MenuBarExtra's status-item renderer.
             Image(nsImage: Self.menuBarIcon)
         }
         .menuBarExtraStyle(.window)
-    }
-
-    @MainActor private var connectedApp: AppState {
-        delegate.operationState = app
-        RemoteCullWiring.installOnce(app: app)
-        return app
     }
 
     private static let menuBarIcon: NSImage = {
@@ -135,10 +138,11 @@ struct PhotoCullApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    weak var operationState: AppState?
+    /// Set once by `PhotoCullApp.init`, before the delegate adaptor exists.
+    static weak var operationState: AppState?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard operationState?.prepareForTermination() != false else { return .terminateCancel }
+        guard Self.operationState?.prepareForTermination() != false else { return .terminateCancel }
         guard RemoteCullWiring.installed else { return .terminateNow }
         // Release the phone API's loopback listener before the process goes away.
         Task { @MainActor in
@@ -179,8 +183,8 @@ enum RemoteCullWiring {
     private static var config: PCConfig?
     private(set) static var installed = false
 
-    /// Called once the window exists (the first view body evaluation); starts
-    /// serving again if the owner left "Cull from phone" on.
+    /// Called once from `PhotoCullApp.init`; starts serving again if the
+    /// owner left "Cull from phone" on.
     static func installOnce(app: AppState) {
         guard !installed, !app.fixtureMode, Snapshot.requestedPath == nil else { return }
         installed = true

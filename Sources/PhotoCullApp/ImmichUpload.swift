@@ -15,8 +15,8 @@ import PhotoCullCore
 //
 // A home-server owner has the server's Finalize as the intended single owner of
 // the Immich hand-off, so the Mac's section is disabled and the upload path
-// refuses while Server sync is configured. The server does not upload yet, so
-// that is a preview of the hand-over, not a feature that works there today.
+// refuses while Server sync is configured: `photocull-serve` uploads its own
+// finalized sessions through its durable Immich hand-off (§9).
 
 /// What the app entry point supplies: one client per saved server, created
 /// outside this file so the check builds and the app shell need not link the
@@ -270,18 +270,28 @@ final class ImmichUploads: ObservableObject {
         for date in dates {
             guard gen == generation, !Task.isCancelled else { return summary }
             do {
-                let jobs = try await Self.planEdits(cfg: cfg, date: date)
+                let planned = try await Self.planEdits(cfg: cfg, date: date)
                 // A date still queued for an Immich retry keeps its renders: the
                 // retry may run at any moment, and they describe the session it
                 // is uploading. Every other date is a fresh run, so an older
                 // run's renders (or none at all) must not be uploaded as current.
                 let queued = retries.dates.contains(date)
-                if !queued, jobs.isEmpty {
+                if !queued, planned.isEmpty {
                     await Self.removeEdits(cfg: cfg, date: date)
                     continue
                 }
                 try await Self.prepareEditFolder(cfg: cfg, date: date, keepingExisting: queued)
+                // Render into a private stage: nothing reaches the live folder
+                // (where a retry pass of this date could upload it) until
+                // `attachEdits` publishes it under the confirmed archive name.
+                let stage = try await Self.stagingFolder(cfg: cfg, date: date)
+                let jobs = planned.map { job -> ImmichEdits.Job in
+                    var staged = job
+                    staged.destination = stage.appendingPathComponent(job.destination.lastPathComponent)
+                    return staged
+                }
                 var failed = 0
+                defer { if failed == jobs.count { ImmichEdits.discardStaging(stage) } }
                 for (index, job) in jobs.enumerated() {
                     guard gen == generation, !Task.isCancelled else { return summary }
                     report("Rendering edits for Immich \(index + 1)/\(jobs.count)…")
@@ -315,7 +325,7 @@ final class ImmichUploads: ObservableObject {
         for date in Set(summary.jobs.map(\.date)) {
             let jobs = summary.jobs.filter { $0.date == date }
             let names = archivedNames[date] ?? [:]
-            do { try await Self.rekeyEdits(jobs, archivedNames: names) }
+            do { try await Self.publishEdits(jobs, archivedNames: names) }
             catch { status = "Could not name the Immich edits of \(date): \(error.localizedDescription)" }
         }
     }
@@ -336,9 +346,13 @@ final class ImmichUploads: ObservableObject {
         try ImmichEdits.render(job)
     }
 
-    private nonisolated static func rekeyEdits(_ jobs: [ImmichEdits.Job],
-                                               archivedNames: [String: String]) async throws {
-        try ImmichEdits.rekey(jobs, archivedNames: archivedNames)
+    private nonisolated static func stagingFolder(cfg: PCConfig, date: String) async throws -> URL {
+        try ImmichEdits.stagingDirectory(cfg: cfg, date: date)
+    }
+
+    private nonisolated static func publishEdits(_ jobs: [ImmichEdits.Job],
+                                                 archivedNames: [String: String]) async throws {
+        try ImmichEdits.publish(jobs, archivedNames: archivedNames)
     }
 
     private nonisolated static func removeEdits(cfg: PCConfig, date: String) async {
@@ -508,7 +522,11 @@ final class ImmichUploads: ObservableObject {
                 failure = local.reason
             } catch {
                 let reason = ImmichReport.text(for: error, secret: secret)
-                if ImmichArchive.isTerminal(ImmichReport.kind(of: error)) {
+                // A newer Finalize into this date, or a library switch, while
+                // the pass ran: a terminal failure describes the old scan, so
+                // it neither drops the date nor deletes the new renders.
+                let current = self.cfg?.paths.archive == activeArchive && (dateRevision[date] ?? 0) == snapshotRev
+                if current, ImmichArchive.isTerminal(ImmichReport.kind(of: error)) {
                     retries.remove(date)
                     skipped.append(date)
                     drop(date, reason)

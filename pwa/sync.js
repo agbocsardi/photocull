@@ -81,7 +81,9 @@ export class Sync {
 
   async refresh() {
     if (this.disposed) return 0;
-    this.pending = await store.pendingCount();
+    const pending = await store.pendingCount();
+    if (this.disposed) return 0;
+    this.pending = pending;
     this.publish();
     return this.pending;
   }
@@ -132,61 +134,74 @@ export class Sync {
     if (this.disposed) return { status: 'stopped' };
     const changes = chunk.map(({ stem, field, value, at }) => ({ stem, field, value, at }));
     const seq = this.seq ? this.seq() : 0;
+    // Only the request itself decides "offline": a local IndexedDB failure
+    // below must surface as an error, not be mistaken for a network drop.
+    let body;
+    let err = null;
     try {
-      const body = await this.api.changes(date, changes);
-      if (this.disposed) return { status: 'stopped' };
+      body = await this.api.changes(date, changes);
+    } catch (e) {
+      err = e;
+    }
+    if (this.disposed) return { status: 'stopped' };
+    if (!err) {
       this.backoff = FIRST_DELAY;
       this.limited = false;
       this.offline = false;
       const removed = await store.resolveSent(chunk);
+      if (this.disposed) return { status: 'stopped' };
       this.broadcastResolved(removed);
       await this.refresh();
+      if (this.disposed) return { status: 'stopped' };
       this.onSession(date, body, removed, seq);
       return { status: 'ok' };
-    } catch (err) {
-      if (this.disposed) return { status: 'stopped' };
-      if (!(err instanceof ApiError)) {
-        this.offline = true;
-        return { status: 'retry' };
-      }
-      if (err.status === 401) {
-        this.onAuthError();
-        return { status: 'auth' };
-      }
-      if (err.status === 409) {
-        if (err.finalized) {
-          const removed = await store.resolveSent(chunk);
-          this.broadcastResolved(removed);
-          await this.refresh();
-          this.onDropped({ date, count: chunk.length, message: err.message, removed, finalized: true });
-          return { status: 'finalized' };
-        }
-        // Session locked (e.g. Finalize is running): retry later.
-        this.limited = true;
-        this.publish();
-        return { status: 'retry' };
-      }
-      if (err.status === 0 || err.status >= 500 || err.status === 413) {
-        this.offline = err.status === 0;
-        this.publish();
-        return { status: 'retry' };
-      }
-      if (err.status === 400 && chunk.length > 1) {
-        // Isolate bad record(s) without discarding valid edits in the same batch.
-        const mid = Math.floor(chunk.length / 2);
-        const left = await this.sendChunk(date, chunk.slice(0, mid));
-        if (left.status === 'auth' || left.status === 'stopped') return left;
-        const right = await this.sendChunk(date, chunk.slice(mid));
-        if (right.status === 'auth' || right.status === 'stopped') return right;
-        return left.status === 'retry' || right.status === 'retry' ? { status: 'retry' } : { status: 'ok' };
-      }
-      // Single invalid 400 record or 404 (session/stem gone): drop only this chunk.
-      const removed = await store.resolveSent(chunk);
-      this.broadcastResolved(removed);
-      await this.refresh();
-      this.onDropped({ date, count: chunk.length, message: err.message, removed, finalized: false });
-      return { status: 'dropped' };
     }
+    if (!(err instanceof ApiError)) {
+      this.offline = true;
+      return { status: 'retry' };
+    }
+    if (err.status === 401) {
+      this.onAuthError();
+      return { status: 'auth' };
+    }
+    if (err.status === 409) {
+      if (err.finalized) return this.dropChunk(date, chunk, err.message, true);
+      // Session locked (e.g. Finalize is running): retry later.
+      this.limited = true;
+      this.publish();
+      return { status: 'retry' };
+    }
+    if (err.status === 0 || err.status >= 500 || err.status === 413) {
+      this.offline = err.status === 0;
+      this.publish();
+      return { status: 'retry' };
+    }
+    if ((err.status === 400 || err.status === 404) && chunk.length > 1) {
+      // Isolate bad record(s) (or a stem the host no longer has) without
+      // discarding valid edits in the same batch.
+      const mid = Math.floor(chunk.length / 2);
+      const left = await this.sendChunk(date, chunk.slice(0, mid));
+      if (left.status === 'auth' || left.status === 'stopped') return left;
+      if (left.status === 'finalized') {
+        // The whole date is gone: the right half cannot land either.
+        return this.dropChunk(date, chunk.slice(mid), 'session finalized', true);
+      }
+      const right = await this.sendChunk(date, chunk.slice(mid));
+      if (right.status === 'auth' || right.status === 'stopped' || right.status === 'finalized') return right;
+      return left.status === 'retry' || right.status === 'retry' ? { status: 'retry' } : { status: 'ok' };
+    }
+    // Single invalid 400 record or 404 (session/stem gone): drop only this chunk.
+    return this.dropChunk(date, chunk, err.message, Boolean(err.finalized));
+  }
+
+  async dropChunk(date, chunk, message, finalized) {
+    const removed = await store.resolveSent(chunk);
+    if (this.disposed) return { status: 'stopped' };
+    this.broadcastResolved(removed);
+    await this.refresh();
+    if (this.disposed) return { status: 'stopped' };
+    this.onDropped({ date, count: chunk.length, message, removed, finalized });
+    return { status: finalized ? 'finalized' : 'dropped' };
   }
 
   async flush() {
@@ -226,10 +241,8 @@ export class Sync {
             // Drop any remaining chunks for this finalized date too.
             const rest = chunks.slice(chunks.indexOf(chunk) + 1).flat();
             if (rest.length) {
-              const removed = await store.resolveSent(rest);
-              this.broadcastResolved(removed);
-              await this.refresh();
-              this.onDropped({ date, count: rest.length, message: 'session finalized', removed, finalized: true });
+              const dropped = await this.dropChunk(date, rest, 'session finalized', true);
+              if (dropped.status === 'stopped') return;
             }
             break;
           }

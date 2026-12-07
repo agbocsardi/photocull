@@ -277,7 +277,7 @@ private final class TrashMover {
                 + "rejects into it; nothing was moved")
         }
         guard let day else { return }
-        let taken = Set(try FileManager.default.contentsOfDirectory(atPath: day.url.path).map { $0.uppercased() })
+        let taken = Set(try day.entryNames().map { $0.uppercased() })
         guard let clash = names.first(where: { taken.contains($0.uppercased()) }) else { return }
         throw FinalizeSafetyError("\(day.url.path)/\(clash) already exists; nothing was moved",
                                   destinationTaken: true)

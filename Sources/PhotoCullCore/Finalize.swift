@@ -45,6 +45,8 @@ public struct FinalizeResult: Sendable, Equatable {
     /// edited keeper's render on this name, so an edit can never be matched to a
     /// different photo that shares its stem.
     public var archivedNames: [String: [String: String]]
+    /// Dates `runMulti` finished, in run order.
+    public var completedDates: [String] = []
     public init(sessions: Int, archived: Int, trashed: Int, dumped: Int, cropped: Int, dumpFolder: String,
                 archivedEdits: Int = 0, editFallbacks: Int = 0,
                 retainedFolders: [String] = [], archivedNames: [String: [String: String]] = [:]) {
@@ -88,7 +90,10 @@ public enum Finalize {
         }
         let stats = FinalizeStats(date: date, keep: keep, reject: reject, undecided: undecided,
                                   keepRAW: keepRAW, rejectRAW: rejectRAW)
-        let snapshot = FinalizeConsentSnapshot(date: date, decisions: decisions, fileIdentities: identities)
+        let edits = decisions.keys.reduce(into: [String: FinalizeStemEdit]()) {
+            $0[$1] = FinalizeStemEdit.effective(in: session, stem: $1)
+        }
+        let snapshot = FinalizeConsentSnapshot(date: date, decisions: decisions, fileIdentities: identities, edits: edits)
         return (stats, snapshot)
     }
 
@@ -168,6 +173,8 @@ public enum Finalize {
             editedKeepers: pairs.filter { editedStems.contains($0.stem) }
                 .map { FinalizeEditedKeeper(stem: $0.stem, jpg: $0.jpg.lastPathComponent) })
         try hooks.prepare?(preparation)
+        try LibraryMode.requireDevContainment(cfg.paths.archive, "archive")
+        try LibraryMode.requireDevContainment(dumpOverride?.path ?? cfg.paths.dump, "export")
         let archiveRootURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)))
         let dumpTarget = dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date)
         let dumpRootURL = canonical(dumpTarget.deletingLastPathComponent())
@@ -504,19 +511,8 @@ public enum Finalize {
     }
 
     /// The sidecar edit of one stem, or nil when it is the identity.
-    private struct Edit {
-        let crop: CropRect?
-        let tilt: Double
-        let turns: Int
-    }
-    private static func edit(in session: Session, stem: String) -> Edit? {
-        let crop = session.crop(for: stem)
-        let rawTilt = session.tilt(for: stem)
-        let tilt = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
-        let effectiveTilt = abs(tilt) >= 0.05 ? tilt : 0
-        let turns = ((session.quarterTurns(for: stem) % 4) + 4) % 4
-        guard !(crop?.isFullFrame ?? true) || effectiveTilt != 0 || turns != 0 else { return nil }
-        return Edit(crop: crop, tilt: effectiveTilt, turns: turns)
+    private static func edit(in session: Session, stem: String) -> FinalizeStemEdit? {
+        FinalizeStemEdit.effective(in: session, stem: stem)
     }
 
     /// Keeps the original's modification time on its rendered replacement, so
@@ -587,6 +583,7 @@ public enum Finalize {
         try setModificationTime(modificationTime, on: stage.url.appendingPathComponent(name))
         do {
             try stage.move(name, to: archive, name: destination.lastPathComponent)
+            try PosixIO.fsyncFD(archive.fd, action: "archive directory \(archive.currentPath)")
         } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(EXDEV) {
             let copy = try archive.privateDirectory(".photocull-stage-")
             defer { try? copy.unlink("copy"); try? archive.removeEmptyChild(copy, requireVisible: false) }
@@ -697,25 +694,10 @@ public enum Finalize {
     }
 
     private static func cleanupContents(_ input: FinalizeDirectory) -> CleanupContents? {
-        // A fresh open file description gives readdir its own offset.
-        let fd = openat(input.fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        guard let stream = fdopendir(fd) else { close(fd); return nil }
-        defer { closedir(stream) }
-        var seenSidecar = false
-        while true {
-            errno = 0
-            guard let entry = readdir(stream) else {
-                guard errno == 0 else { return nil }
-                return seenSidecar ? singleLinkSidecar(input).map { .sidecar($0) } : .empty
-            }
-            let name = withUnsafeBytes(of: entry.pointee.d_name) {
-                String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
-            }
-            if name == "." || name == ".." { continue }
-            guard name == Session.fileName, !seenSidecar else { return nil }
-            seenSidecar = true
-        }
+        guard let names = try? input.entryNames() else { return nil }
+        if names.isEmpty { return .empty }
+        guard names == [Session.fileName] else { return nil }
+        return singleLinkSidecar(input).map { .sidecar($0) }
     }
 
     /// Best effort under the session lock. A late arrival can stop rmdir even
@@ -769,19 +751,36 @@ public enum Finalize {
 
     package static func runMulti(cfg: PCConfig, dates: [String], dump: Bool, cropMode: CropExportMode,
                                  hooks: FinalizeHooks) throws -> FinalizeResult {
+        let (total, error) = try runMultiPartial(cfg: cfg, dates: dates, dump: dump, cropMode: cropMode, hooks: hooks)
+        if let error { throw error }
+        return total
+    }
+
+    /// Like `runMulti`, but a failure after some dates finished returns those
+    /// dates' totals (with `completedDates`) next to the error, so a caller can
+    /// still hand completed sessions to their post-Finalize work.
+    package static func runMultiPartial(cfg: PCConfig, dates: [String], dump: Bool, cropMode: CropExportMode,
+                                        hooks: FinalizeHooks) throws
+        -> (result: FinalizeResult, error: Error?) {
         var total = FinalizeResult(sessions: 0, archived: 0, trashed: 0, dumped: 0, cropped: 0, dumpFolder: "")
-        guard !dates.isEmpty else { return total }
+        guard !dates.isEmpty else { return (total, nil) }
         for date in dates { try FinalizeDirectory.basename(date) }
         let folder = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(dumpFolderName(dates: dates))
+        total.dumpFolder = folder.path
         for date in dates {
-            let result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil, hooks: hooks)
+            let result: FinalizeResult
+            do {
+                result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil, hooks: hooks)
+            } catch {
+                return (total, error)
+            }
             total.sessions += result.sessions; total.archived += result.archived; total.trashed += result.trashed
             total.dumped += result.dumped; total.cropped += result.cropped; total.retainedFolders += result.retainedFolders
             total.archivedEdits += result.archivedEdits; total.editFallbacks += result.editFallbacks
             total.archivedNames.merge(result.archivedNames) { _, new in new }
+            total.completedDates.append(date)
         }
-        total.dumpFolder = folder.path
-        return total
+        return (total, nil)
     }
     static func dumpFolderName(dates: [String]) -> String {
         let sorted = dates.sorted()
@@ -801,6 +800,7 @@ public enum Finalize {
     }
     static func inboxFolder(cfg: PCConfig, date: String) throws -> URL {
         try FinalizeDirectory.basename(date)
+        try LibraryMode.requireDevContainment(cfg.paths.inbox, "inbox")
         // Root aliases are permitted; the date component itself must never be a symlink.
         return canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))).appendingPathComponent(date)
     }

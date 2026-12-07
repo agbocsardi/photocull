@@ -241,18 +241,18 @@ enum Tailscale {
 
     /// `tailscale status --json`, off the main thread.
     static func info() async -> TailscaleInfo {
-        await Task.detached(priority: .userInitiated) { blockingInfo() }.value
+        await offPool { blockingInfo() }
     }
 
     /// `tailscale serve status --json`, off the main thread. Read-only.
     static func serveConfiguration() async -> ServeConfiguration {
-        await Task.detached(priority: .utility) { blockingServeConfiguration() }.value
+        await offPool { blockingServeConfiguration() }
     }
 
     /// Runs `tailscale serve --bg --https=8443 http://127.0.0.1:<port>`.
     /// Only called from the owner's confirmation in Settings — never on launch.
     static func enableServe(cli: String, port: Int) async -> ServeSetupResult {
-        await Task.detached(priority: .userInitiated) { () -> ServeSetupResult in
+        await offPool { () -> ServeSetupResult in
             let result = execute(cli, serveArguments(port: port))
             guard result.status == 0 else {
                 let message = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -261,7 +261,16 @@ enum Tailscale {
                     : message)
             }
             return .success
-        }.value
+        }
+    }
+
+    /// Runs a blocking CLI call (it waits on semaphores for up to `timeout`)
+    /// on a GCD utility thread, never on Swift's cooperative pool, whose few
+    /// threads must not sit parked in `DispatchSemaphore.wait`.
+    private static func offPool<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { continuation.resume(returning: body()) }
+        }
     }
 
     // MARK: Parsing

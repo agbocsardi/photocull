@@ -49,7 +49,7 @@ public struct CoreCullBackend: CullBackend {
             do {
                 manifest = try SyncStore.manifest(cfg: cfg, date: row.date)
             } catch {
-                throw CullBackendError.failure("\(error)")
+                throw CullBackendError.scrubbedFailure("\(error)", cfg: cfg)
             }
             let folder = Library.inboxFolder(cfg: cfg, date: row.date)
             guard let scanned = try? FilePairs.scan(folder: folder,
@@ -101,13 +101,13 @@ public struct CoreCullBackend: CullBackend {
             switch error {
             case .invalidComponent: throw CullBackendError.notFound(error.description)
             case .sourceUnreadable, .decodeFailed, .unsafePath:
-                throw CullBackendError.failure(error.description)
+                throw CullBackendError.scrubbedFailure(error.description, cfg: cfg)
             // No preview can be made here yet (the JPG has not arrived, or the
             // RAW embeds no usable JPEG): the listing already says `-pending`.
             case .generationUnavailable: throw CullBackendError.notFound(error.description)
             }
         } catch {
-            throw CullBackendError.failure("preview failed: \(error.localizedDescription)")
+            throw CullBackendError.scrubbedFailure("preview failed: \(error.localizedDescription)", cfg: cfg)
         }
     }
 
@@ -165,9 +165,9 @@ public struct CoreCullBackend: CullBackend {
         } catch is SessionLockedError {
             throw CullBackendError.locked("session \(date) is locked by another writer; retry")
         } catch let error as Session.SidecarError {
-            throw CullBackendError.failure(error.localizedDescription)
+            throw CullBackendError.scrubbedFailure(error.localizedDescription, cfg: cfg)
         } catch {
-            throw CullBackendError.failure("could not save session \(date): \(error.localizedDescription)")
+            throw CullBackendError.scrubbedFailure("could not save session \(date): \(error.localizedDescription)", cfg: cfg)
         }
 
         // Lets the Mac's sidebar catch up on a session it does not have open;
@@ -191,7 +191,7 @@ public struct CoreCullBackend: CullBackend {
         do {
             scanned = try FilePairs.scan(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
         } catch {
-            throw CullBackendError.failure("cannot read session \(date): \(error.localizedDescription)")
+            throw CullBackendError.scrubbedFailure("cannot read session \(date): \(error.localizedDescription)", cfg: cfg)
         }
         guard readsUploads else {
             return (scanned.pairs.map { SyncSessionPhoto(stem: $0.stem, jpg: $0.jpg, raw: $0.raw) }, nil)
@@ -200,7 +200,7 @@ public struct CoreCullBackend: CullBackend {
         do {
             stored = try SyncStore.manifestWithBytes(cfg: cfg, date: date)
         } catch {
-            throw CullBackendError.failure("\(error)")
+            throw CullBackendError.scrubbedFailure("\(error)", cfg: cfg)
         }
         let items = SyncStore.sessionPhotos(cfg: cfg, date: date,
                                             presentPairs: scanned.pairs,
@@ -226,9 +226,9 @@ public struct CoreCullBackend: CullBackend {
             // shown (and later written back) as an empty session.
             return try Session.loadWithBytes(folder: folder, strict: true)
         } catch let error as Session.SidecarError {
-            throw CullBackendError.failure(error.localizedDescription)
+            throw CullBackendError.scrubbedFailure(error.localizedDescription, cfg: cfg)
         } catch {
-            throw CullBackendError.failure("cannot read session \(date): \(error.localizedDescription)")
+            throw CullBackendError.scrubbedFailure("cannot read session \(date): \(error.localizedDescription)", cfg: cfg)
         }
     }
 
@@ -282,7 +282,7 @@ public struct CoreCullBackend: CullBackend {
         } catch let error as PreviewError {
             switch error {
             case .unsafePath:
-                throw CullBackendError.failure(error.description)
+                throw CullBackendError.scrubbedFailure(error.description, cfg: cfg)
             case .invalidComponent, .sourceUnreadable, .decodeFailed, .generationUnavailable:
                 return "v\(PreviewStore.versionTag)-pending"
             }

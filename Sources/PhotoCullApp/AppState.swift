@@ -173,6 +173,8 @@ final class AppState: ObservableObject {
     /// Sidecar-only session folders offered by the Remove Empty Sessions sheet.
     @Published private var emptySessionCandidates: [Finalize.EmptySession] = []
     var emptySessionDates: [String] { emptySessionCandidates.map(\.date) }
+    /// Monotonic ID of the latest empty-session scan.
+    private var emptySessionRequest = 0
     var canRemoveEmptySessions: Bool { !fixtureMode && bulkOperation == nil && modal == nil && !cropMode }
     /// Applies the `[finalize]` default until the finalize sheet overrides it.
     enum BulkOperation: Equatable { case preparing(UUID), finalize(UUID), ingest(UUID), repair(UUID), emptyCleanup(UUID) }
@@ -216,7 +218,7 @@ final class AppState: ObservableObject {
     /// Mac does not have open (see `RemoteSessionNotice`).
     private var remoteRowTask: Task<Void, Never>?
     private var remoteRowDates: Set<String> = []
-    private var remoteNotice: NSObjectProtocol?
+    private var remoteNotices: [NSObjectProtocol] = []
     /// Phone previews warmed in the background after ingest, per date.
     private var previewWarmTasks: [String: Task<Void, Never>] = [:]
     /// Set by the app entry point: the embedded phone API has to follow a
@@ -262,18 +264,38 @@ final class AppState: ObservableObject {
         observeRemoteChanges()
     }
 
+    /// Headless checks create and drop many AppStates: stop their timers and
+    /// observers so a released instance leaves nothing running behind it.
+    deinit {
+        for notice in remoteNotices { NotificationCenter.default.removeObserver(notice) }
+        toastTask?.cancel()
+        persistTask?.cancel()
+        reloadTask?.cancel()
+        remoteRowTask?.cancel()
+        for task in previewWarmTasks.values { task.cancel() }
+    }
+
     /// The embedded API posts one notice per applied change batch; refresh the
     /// sidebar row it touched (debounced, because a phone flushes bursts).
     private func observeRemoteChanges() {
-        remoteNotice = NotificationCenter.default.addObserver(
+        let center = NotificationCenter.default
+        remoteNotices.append(center.addObserver(
             forName: RemoteSessionNotice.applied, object: nil, queue: .main) { [weak self] note in
             guard let date = note.userInfo?[RemoteSessionNotice.dateKey] as? String else { return }
-            let aligned = note.userInfo?[RemoteSessionNotice.alignedStampsKey] as? [SessionStampAlignment] ?? []
             Task { @MainActor in
-                self?.adoptRemoteStamps(aligned, date: date)
-                self?.scheduleRemoteRow(date)
+                guard let self else { return }
+                // A decision changed on any session (open or not) can change
+                // what a wipe would lose, so the last server report stops applying.
+                ServerSync.shared.invalidateStatuses()
+                self.scheduleRemoteRow(date)
             }
-        }
+        })
+        remoteNotices.append(center.addObserver(
+            forName: RemoteSessionNotice.aligned, object: nil, queue: .main) { [weak self] note in
+            guard let date = note.userInfo?[RemoteSessionNotice.dateKey] as? String else { return }
+            let aligned = note.userInfo?[RemoteSessionNotice.alignedStampsKey] as? [SessionStampAlignment] ?? []
+            Task { @MainActor in self?.adoptRemoteStamps(aligned, date: date) }
+        })
     }
 
     /// A pass adopted a host's stamps for `date` (§7 clamp). The pass lowered
@@ -561,11 +583,12 @@ final class AppState: ObservableObject {
     func undo() {
         guard bulkOperation == nil else { return }
         guard let edit = undoStack.popLast() else { toastMessage("Nothing to undo"); return }
+        let before = Self.snapshot(edit.target)
         edit.revert(edit.target)
         guard persist(edit.target, edit.date) else {
-            // Persistence failed: roll back the in-memory revert and keep the
-            // entry on the undo stack rather than advancing history and showing success.
-            edit.change(edit.target)
+            // Persistence failed: restore the exact pre-attempt values and
+            // stamps, and keep the entry on the undo stack.
+            edit.target.adopt(before)
             undoStack.append(edit)
             return
         }
@@ -580,9 +603,10 @@ final class AppState: ObservableObject {
     func redo() {
         guard bulkOperation == nil else { return }
         guard let edit = redoStack.popLast() else { toastMessage("Nothing to redo"); return }
+        let before = Self.snapshot(edit.target)
         edit.change(edit.target)
         guard persist(edit.target, edit.date) else {
-            edit.revert(edit.target)
+            edit.target.adopt(before)
             redoStack.append(edit)
             return
         }
@@ -592,6 +616,13 @@ final class AppState: ObservableObject {
         if edit.target !== session, edit.date == activeDate { _ = reloadSidecar() }
         refreshRows()
         toastMessage("Redid \(edit.what)")
+    }
+
+    /// Detached copy of every field (values and stamps) for exact rollback.
+    private static func snapshot(_ session: Session) -> Session {
+        let copy = Session.fresh()
+        copy.adopt(session)
+        return copy
     }
 
     @discardableResult
@@ -913,10 +944,16 @@ final class AppState: ObservableObject {
         let r = ratio / imageAspect
         let cx = canvas.cropRect.x + canvas.cropRect.w / 2
         let cy = canvas.cropRect.y + canvas.cropRect.h / 2
+        let minSize = 0.02
         var w = canvas.cropRect.w
         var h = w / r
+        // Grow both sides together so neither falls under the minimum; the
+        // ratio only gives way where the image itself cannot fit it.
+        let grow = max(1, minSize / w, minSize / h)
+        w *= grow; h *= grow
         if h > 1 { h = 1; w = h * r }
         if w > 1 { w = 1; h = w / r }
+        w = min(max(w, minSize), 1); h = min(max(h, minSize), 1)
         let x = min(max(0, cx - w / 2), 1 - w)
         let y = min(max(0, cy - h / 2), 1 - h)
         canvas.cropRect = CropRect(x: x, y: y, w: w, h: h)
@@ -1108,7 +1145,7 @@ final class AppState: ObservableObject {
                 self.toastMessage(text)
             }
             do {
-                let result = try await Self.onNativeQueue {
+                let (result, failure) = try await Self.onNativeQueue {
                     try hooks?.boundary?("finalizeBefore", token)
                     var runHooks = hooks?.finalize ?? FinalizeHooks()
                     let existingPrepare = runHooks.prepare
@@ -1119,15 +1156,29 @@ final class AppState: ObservableObject {
                         }
                         try existingPrepare?(preparation)
                     }
-                    let result = try Finalize.runMulti(cfg: cfg, dates: dates, dump: cfg.finalize.exportJPGs, cropMode: exportMode,
-                                                        hooks: runHooks)
-                    try hooks?.boundary?("finalizeAfter", token)
-                    return result
+                    // A later date failing must not orphan the dates already
+                    // finalized: they still get their Immich rekey and enqueue.
+                    let (result, failure) = try Finalize.runMultiPartial(
+                        cfg: cfg, dates: dates, dump: cfg.finalize.exportJPGs, cropMode: exportMode, hooks: runHooks)
+                    if failure == nil { try hooks?.boundary?("finalizeAfter", token) }
+                    return (result, failure)
                 }
                 guard bulkOperation == .finalize(token) else { return }
                 // Finalize may have suffixed a colliding archive name; key the
                 // renders on the names it used before the upload reads them.
+                // Renders of dates that did not finish have no archive names and
+                // are discarded with their staging folders.
+                let completed = result.completedDates
                 await ImmichUploads.shared.attachEdits(edits, archivedNames: result.archivedNames, cfg: cfg)
+                if let failure {
+                    finishFileOperation(affected: Set(dates))
+                    discardPreviews(Set(completed), cfg: cfg)
+                    finalizeStats = []
+                    if !completed.isEmpty { ImmichUploads.shared.enqueue(dates: completed, cfg: cfg) }
+                    let done = completed.isEmpty ? "" : " after finalizing \(completed.joined(separator: ", "))"
+                    fail("Finalize failed\(done): \(failure.localizedDescription)")
+                    return
+                }
                 finishFileOperation(affected: Set(dates))
                 discardPreviews(Set(dates), cfg: cfg)
                 finalizeStats = []
@@ -1142,6 +1193,8 @@ final class AppState: ObservableObject {
                 finishFileOperation(affected: Set(dates))
                 finalizeStats = []
                 fail("Finalize failed: \(error.localizedDescription)")
+                // Nothing was archived under a confirmed name: drop the staged renders.
+                await ImmichUploads.shared.attachEdits(edits, archivedNames: [:], cfg: cfg)
             }
         }
     }
@@ -1225,11 +1278,16 @@ final class AppState: ObservableObject {
         guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let dates = sessions.filter { $0.total == 0 && (date == nil || $0.date == date) }.map(\.date)
         let capturedConfig = cfg
+        emptySessionRequest &+= 1
+        let request = emptySessionRequest
         Task {
             let candidates = (try? await Self.onNativeQueue {
                 Finalize.emptySessions(cfg: capturedConfig, dates: dates)
             }) ?? []
-            guard self.bulkOperation == nil, self.modal == nil, self.cfg == capturedConfig else { return }
+            // Only the latest scan may open the sheet; an older, slower one
+            // would offer a stale candidate set.
+            guard request == self.emptySessionRequest,
+                  self.bulkOperation == nil, self.modal == nil, self.cfg == capturedConfig else { return }
             self.emptySessionCandidates = candidates
             guard !candidates.isEmpty else { self.toastMessage("No empty sessions to remove"); return }
             self.modal = .removeEmptySessions
@@ -1570,9 +1628,10 @@ final class AppState: ObservableObject {
         }
 
         if key.isEscape {
+            // On the open session's own sidebar row Esc only leaves command mode.
+            let onOpenRow = activeDate != nil && activeDate == cursorDate && focusedPane == .sessions
             if !selectedDates.isEmpty { clearSelection() }
-            else if let d = activeDate, d == cursorDate, focusedPane == .sessions { }
-            else { modal = nil }
+            else if !onOpenRow { modal = nil }
             commandMode = false
             return true
         }

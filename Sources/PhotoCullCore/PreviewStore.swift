@@ -346,19 +346,11 @@ public enum PreviewStore {
             throw PreviewError.unsafePath("\(date) is not a real directory")
         }
         guard let dir else { return }
-        let dupFD = dup(dir.fd)
-        guard dupFD >= 0, let stream = fdopendir(dupFD) else {
-            if dupFD >= 0 { close(dupFD) }
+        let names: [String]
+        do { names = try dir.entryNames() } catch {
             throw PreviewError.unsafePath("cannot enumerate preview cache \(date)")
         }
-        defer { closedir(stream) }
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." { continue }
-            _ = unlinkat(dir.fd, name, 0)
-        }
+        for name in names { _ = unlinkat(dir.fd, name, 0) }
         if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT {
             throw finalizePOSIX("remove preview cache \(date)")
         }
@@ -713,8 +705,8 @@ public enum PreviewStore {
         // source stamp, so the source is not read again until it changes.
         let jpeg: Data
         do {
-            renderSlots.wait()
-            defer { renderSlots.signal() }
+            ImagePipeline.renderSlots.wait()
+            defer { ImagePipeline.renderSlots.signal() }
             jpeg = try ImageCore.preview(loaded.data, maxEdge: UInt32(maxPixel))
         } catch {
             try? writeAtomic(Data(loaded.stamp.text.utf8), name: noPreviewName(baseName), in: dir)
@@ -730,11 +722,6 @@ public enum PreviewStore {
         try writeAtomic(Data(loaded.stamp.text.utf8), name: stampName, in: dir)
         return (jpeg, loaded.stamp.etag)
     }
-
-    /// At most three 24 MP decodes at once (~100–150 MB each): a phone preloading
-    /// a session, or two phones, must not exhaust a small server that also runs
-    /// Immich. Same width as the Mac's warm-up.
-    private static let renderSlots = DispatchSemaphore(value: 3)
 
     /// `<base>.jpg.none`: the source stamp of a source image-core could not render.
     static func noPreviewName(_ baseName: String) -> String { baseName + ".jpg.none" }

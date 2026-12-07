@@ -9,7 +9,7 @@
 // so this worker adds it. The token lives in IndexedDB next to the outbox and is
 // also pushed in by the page on every load.
 
-const SHELL_CACHE = 'photocull-shell-v4';
+const SHELL_CACHE = 'photocull-shell-v5';
 const PREVIEW_CACHE = 'photocull-preview-v1';
 const PREVIEW_LIMIT = 400; // ~400 previews ≈ a few hundred MB at the top end
 
@@ -90,18 +90,24 @@ function openDB() {
 
 async function readToken() {
   if (cachedToken !== undefined) return cachedToken;
+  let db = null;
   try {
-    const db = await openDB();
+    db = await openDB();
     const row = await new Promise((resolve, reject) => {
       const req = db.transaction('meta', 'readonly').objectStore('meta').get('token');
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
     cachedToken = row && typeof row.value === 'string' ? row.value : null;
+    return cachedToken;
   } catch {
-    cachedToken = null;
+    // Transient IndexedDB failure: answer "no token" for this request only,
+    // and read again next time instead of caching the miss.
+    return null;
+  } finally {
+    // Never hold a connection open: it would block the page's version upgrades.
+    if (db) db.close();
   }
-  return cachedToken;
 }
 
 // ---------------------------------------------------------------- routing

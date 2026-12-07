@@ -303,7 +303,9 @@ public final class Session {
     /// Next monotonic local stamp for `(stem, field)`: strictly greater than any
     /// previously stored stamp (even if a peer's clock was slightly ahead).
     public func nextStamp(for stem: String, _ field: SessionField) -> Int64 {
-        max(Self.nowStamp(), stamp(stem, field) + 1)
+        let stored = stamp(stem, field)
+        // A corrupt or hostile Int64.max stamp must not trap on overflow.
+        return max(Self.nowStamp(), stored == .max ? .max : stored + 1)
     }
 
     /// Set a decision. `at` defaults to a monotonic local stamp; pass an
@@ -363,10 +365,8 @@ public final class Session {
         switch field {
         case .decision: return get(stem).rawValue
         case .rotation: return String(quarterTurns(for: stem))
-        case .tilt: return String(format: "%.4f", Session.normalizedTilt(tilt(for: stem)))
-        case .crop:
-            guard let c = Session.normalizedCrop(crop(for: stem)) else { return "" }
-            return String(format: "%.6f,%.6f,%.6f,%.6f", c.x, c.y, c.w, c.h)
+        case .tilt: return Self.exact(Session.normalizedTilt(tilt(for: stem)))
+        case .crop: return Self.exact(Session.normalizedCrop(crop(for: stem)))
         }
     }
 
@@ -374,12 +374,18 @@ public final class Session {
         switch (change.field, change.value) {
         case (.decision, .decision(let d)): return d.rawValue
         case (.rotation, .rotation(let t)): return String(((t % 4) + 4) % 4)
-        case (.tilt, .tilt(let d)): return String(format: "%.4f", Session.normalizedTilt(d))
-        case (.crop, .crop(let r)):
-            guard let c = Session.normalizedCrop(r) else { return "" }
-            return String(format: "%.6f,%.6f,%.6f,%.6f", c.x, c.y, c.w, c.h)
+        case (.tilt, .tilt(let d)): return exact(Session.normalizedTilt(d))
+        case (.crop, .crop(let r)): return exact(Session.normalizedCrop(r))
         default: return ""
         }
+    }
+
+    /// Round-trip-exact spellings: values that differ in any bit never tie,
+    /// so equal-stamp conflicts always pick one winner on both peers.
+    private static func exact(_ value: Double) -> String { "\(value)" }
+    private static func exact(_ crop: CropRect?) -> String {
+        guard let c = crop else { return "" }
+        return [c.x, c.y, c.w, c.h].map(exact).joined(separator: ",")
     }
 
     /// Merge `incoming` into the receiver. Per (stem, field) the larger stamp

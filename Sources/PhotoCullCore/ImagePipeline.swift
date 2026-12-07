@@ -9,6 +9,11 @@ import PhotoCullImage
 // same quality (q95, docs §8). The ImageIO display helpers below stay on macOS.
 
 public enum ImagePipeline {
+    /// At most three full-resolution image-core decodes at once (~100–150 MB
+    /// each), shared by edited exports and phone previews so a Finalize
+    /// running beside a previewing phone cannot exhaust a small host.
+    static let renderSlots = DispatchSemaphore(value: 3)
+
     /// Read `src`, apply `quarterTurns`, then `tilt`, then `crop` (whichever are
     /// set), and write the core's JPEG to `dst`. When nothing is set, the file
     /// bytes are copied unchanged. This is the single edit pipeline the editor
@@ -36,8 +41,11 @@ public enum ImagePipeline {
                             $0.isFullFrame ? nil : Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
                         })
         let rendered: Data
-        do { rendered = try ImageCore.render(source, edit: edit) }
-        catch { throw pipelineError("could not render \(src.path): \(error)") }
+        do {
+            renderSlots.wait()
+            defer { renderSlots.signal() }
+            rendered = try ImageCore.render(source, edit: edit)
+        } catch { throw pipelineError("could not render \(src.path): \(error)") }
         if requireMetadata, hasExifAPP1(source), !hasExifAPP1(rendered) {
             throw pipelineError("could not preserve EXIF metadata of \(src.path)")
         }

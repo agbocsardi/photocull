@@ -345,7 +345,20 @@ public struct SyncClient: Sendable {
         // require the RAW before claiming "safe to wipe".
         let localRejects = Set(current.filter { sidecar.get($0.stem) == .reject }.map(\.stem))
         let remoteRejects = Set(remote.photos.filter { $0.decision == .reject }.map(\.stem))
-        let agreedRejects = localRejects.intersection(remoteRejects)
+        // The exemption also covers only the RAW this pass declared: a RAW that
+        // arrived undeclared, or replaced the declared one under any name, must
+        // not inherit a reject exemption verified for different bytes.
+        let declaredRAW = Dictionary(manifest.photos.compactMap { photo in photo.raw.map { (photo.stem, $0.name) } },
+                                     uniquingKeysWith: { first, _ in first })
+        let currentRAW = Dictionary(current.compactMap { photo in photo.raw.map { (photo.stem, $0) } },
+                                    uniquingKeysWith: { first, _ in first })
+        let agreedRejects = localRejects.intersection(remoteRejects).filter { stem in
+            guard let raw = currentRAW[stem] else { return true }
+            guard declaredRAW[stem] == raw.lastPathComponent,
+                  let expected = entries[raw.lastPathComponent],
+                  let nowStamp = try? SyncHash.stamp(fileAt: raw.path) else { return false }
+            return nowStamp == expected.stamp
+        }
         return (skipped, SyncLedger.status(date: date, photos: current, rejects: agreedRejects,
                                            states: verifiedStates, checked: checked, unsyncable: unsyncable))
     }

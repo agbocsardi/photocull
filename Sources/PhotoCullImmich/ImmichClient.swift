@@ -168,6 +168,8 @@ public struct ImmichClient: Sendable {
         do {
             (data, response) = try await http.session.data(for: request)
         } catch {
+            // A cancelled caller is not a transport failure: it must stop, not retry.
+            try Task.checkCancellation()
             throw ImmichError.transport(error.localizedDescription)
         }
         guard let http = response as? HTTPURLResponse else {

@@ -60,6 +60,11 @@ public enum PairRepair {
                 // Bucket by folded key so case-sensitive libraries with both A.JPG and a.jpg never trap.
                 let upper = Dictionary(grouping: names, by: { $0.uppercased() })
 
+                // Every RAW stem already present, whatever its RAW extension or
+                // whether it looks suffixed itself (`A_2.RAF` occupies `A_2`,
+                // the target of `A_2_3.RAF`).
+                let rawStems = Set(names.filter { rawExts.contains(($0 as NSString).pathExtension.uppercased()) }
+                    .map { ($0 as NSString).deletingPathExtension.uppercased() })
                 // Group RAW files by their unsuffixed stem.
                 var candidates: [String: [(String, String)]] = [:]  // stem -> [(fileName, ext)]
                 for name in names.sorted() {
@@ -75,7 +80,7 @@ public enum PairRepair {
                 }
 
                 for (base, files) in candidates.sorted(by: { $0.key < $1.key }) {
-                    let hasUnsuffixed = files.contains { splitSuffix(($0.0 as NSString).deletingPathExtension) == nil }
+                    let hasUnsuffixed = rawStems.contains(base)
                     let hasJPG = jpgExts.contains(where: { !(upper["\(base).\($0)"] ?? []).isEmpty })
                     let ambiguousCaseJPG = jpgExts.contains(where: { (upper["\(base).\($0)"] ?? []).count > 1 })
 
@@ -109,7 +114,7 @@ public enum PairRepair {
                         }
                         if hasUnsuffixed {
                             actions.append(RepairAction(kind: .ambiguous, date: date, from: from,
-                                                        to: nil, note: "\(base).\(ext) already exists"))
+                                                        to: nil, note: "a RAW named \(base) already exists"))
                             continue
                         }
                         if ambiguousCaseJPG {

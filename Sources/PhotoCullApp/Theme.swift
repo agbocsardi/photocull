@@ -146,11 +146,6 @@ extension View {
         shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
     }
 
-    /// Modals and floating panels.
-    func shadowHeavy() -> some View {
-        shadow(color: .black.opacity(0.28), radius: 18, x: 0, y: 10)
-    }
-
     /// A hairline edge, used where a real border would be too heavy.
     func hairlineBorder(_ radius: CGFloat = Metric.radiusCard,
                         color: Color = Palette.border) -> some View {
@@ -178,13 +173,6 @@ extension Decision {
         case .keep: return Palette.keep
         case .reject: return Palette.reject
         case .undecided: return Palette.undecided
-        }
-    }
-    var glyph: String {
-        switch self {
-        case .keep: return "✓"
-        case .reject: return "✗"
-        case .undecided: return "·"
         }
     }
     var label: String { rawValue.uppercased() }

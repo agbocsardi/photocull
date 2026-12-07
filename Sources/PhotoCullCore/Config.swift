@@ -124,6 +124,9 @@ public struct PCConfig: Codable, Sendable, Equatable {
         } else {
             try? writeDefaultConfig(cfg, to: url)
         }
+        // The default/fallback paths must themselves stay inside the dev root.
+        precondition([cfg.paths.inbox, cfg.paths.archive, cfg.paths.dump].allSatisfy { LibraryMode.devContains($0) },
+                     "PhotoCull dev library folders resolve outside the dev root")
         return cfg
     }
 

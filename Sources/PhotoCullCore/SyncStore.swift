@@ -483,20 +483,11 @@ public enum SyncStore {
             throw SyncError.failure("cannot lock upload staging for \(date)")
         }
         defer { _ = directoryFlock(staged.fd, LOCK_UN) }
-        // A fresh open file description gives readdir its own offset.
-        let fd = dup(staged.fd)
-        guard fd >= 0, let stream = fdopendir(fd) else {
-            if fd >= 0 { close(fd) }
+        let names: [String]
+        do { names = try staged.entryNames() } catch {
             throw SyncError.failure("cannot enumerate upload staging \(date)")
         }
-        defer { closedir(stream) }
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." || name.hasSuffix(".lock") { continue }
-            _ = unlinkat(staged.fd, name, 0)
-        }
+        for name in names where !name.hasSuffix(".lock") { _ = unlinkat(staged.fd, name, 0) }
         if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOTEMPTY {
             throw finalizePOSIX("remove upload staging \(date)")
         }
@@ -689,15 +680,14 @@ public enum SyncStore {
     /// `(uppercased stem, kind)`, with filenames sorted alphabetically.
     static func scanStemKinds(in dir: FinalizeDirectory, cfg: PCConfig) throws -> [StemKind: [String]] {
         try dir.verifyVisible()
-        let entries: [URL]
+        let entries: [String]
         do {
-            entries = try FileManager.default.contentsOfDirectory(
-                at: dir.url, includingPropertiesForKeys: nil)
+            entries = try dir.entryNames()
         } catch {
             throw SyncError.failure("cannot read session folder \(dir.url.lastPathComponent)")
         }
         var map: [StemKind: [String]] = [:]
-        let sortedNames = entries.map(\.lastPathComponent).sorted {
+        let sortedNames = entries.sorted {
             $0.utf8.lexicographicallyPrecedes($1.utf8)
         }
         for name in sortedNames {
@@ -1089,7 +1079,7 @@ public enum SyncStore {
         try folder.verifyVisible()
         let names: [String]
         do {
-            names = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
+            names = try folder.entryNames()
         } catch {
             throw SyncError.failure("cannot read the edits for \(date)")
         }
@@ -1372,20 +1362,11 @@ public enum SyncStore {
         }
         guard let folder else { return }
         try folder.verifyVisible()
-        // A fresh open file description gives readdir its own offset.
-        let fd = dup(folder.fd)
-        guard fd >= 0, let stream = fdopendir(fd) else {
-            if fd >= 0 { close(fd) }
+        let names: [String]
+        do { names = try folder.entryNames() } catch {
             throw SyncError.failure("cannot enumerate the edits for \(date)")
         }
-        defer { closedir(stream) }
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
-                pointer.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." { continue }
-            _ = unlinkat(folder.fd, name, 0)
-        }
+        for name in names { _ = unlinkat(folder.fd, name, 0) }
         if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
             throw SyncError.failure("cannot remove the edits for \(date)")
         }
@@ -1429,18 +1410,12 @@ public enum SyncStore {
         }
         guard let folder else { return }
         try folder.verifyVisible()
-        let fd = dup(folder.fd)
-        guard fd >= 0, let stream = fdopendir(fd) else {
-            if fd >= 0 { close(fd) }
+        let names: [String]
+        do { names = try folder.entryNames() } catch {
             throw SyncError.failure("cannot enumerate the edits for \(date)")
         }
-        defer { closedir(stream) }
         var remaining = false
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
-                pointer.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            if name == "." || name == ".." { continue }
+        for name in names {
             if keeping.contains(name) {
                 remaining = true
                 continue
@@ -1750,6 +1725,8 @@ public final class SyncUpload {
             }
             return try compareExisting(in: locked)
         }
+        // The promoted name is durable only once the session directory is flushed.
+        guard fsync(locked.fd) == 0 else { throw SyncError.failure("cannot flush session \(date)") }
         var st = stat()
         guard fstat(fd, &st) == 0 else { throw SyncError.failure("cannot stat committed file") }
         return try recordVerification(SyncHash.FileStamp(st), in: locked)

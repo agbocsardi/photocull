@@ -85,13 +85,20 @@ final class ImmichHandoff: @unchecked Sendable {
 
     /// Stops uploading: the pass and any in-flight transfer are cancelled, and
     /// a half-content spool folder is left for the next startup's sweep.
-    func stop() {
-        stateLock.lock()
-        let active = task
-        task = nil
-        stateLock.unlock()
+    /// Returns once the worker has wound down, so shutdown never races it.
+    func stop() async {
+        let active = takeTask()
         active?.cancel()
         signal.finish()
+        await active?.value
+    }
+
+    private func takeTask() -> Task<Void, Never>? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let active = task
+        task = nil
+        return active
     }
 
     /// Called from the finalize route after the photos have moved. Blocking
@@ -324,6 +331,9 @@ final class ImmichHandoff: @unchecked Sendable {
                     log("immich: \(date): skipped the edit \(path): \(reason); "
                         + "sending the archived JPG instead")
                     substituted.insert(source.deviceAssetId)
+                    // Pin the fallback before the original goes up, as above,
+                    // so a crash cannot leave the render for a second JPG.
+                    dropRender(of: source, date: date)
                     pending.insert(original, at: 0)
                     continue
                 }

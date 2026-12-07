@@ -146,7 +146,7 @@ public enum ImmichEdits {
     public static func prepare(cfg: PCConfig, date: String, keepingExisting: Bool = false) throws {
         let cacheRoot = try ensureRoot(cfg: cfg)
         let folder = try cacheRoot.ensureChildDirectory(date)
-        for name in try entries(of: folder) where isTemporary(name) || (!keepingExisting && isRender(name)) {
+        for name in try folder.entryNames() where isTemporary(name) || (!keepingExisting && isRender(name)) {
             _ = try? folder.unlink(name)
         }
     }
@@ -172,6 +172,66 @@ public enum ImmichEdits {
         guard renameat(directory.fd, temporaryName, directory.fd, finalName) == 0 else {
             throw finalizePOSIX("replace Immich edit \(folder.path)/\(finalName)")
         }
+    }
+
+    /// A private per-invocation staging folder `<cache>/<date>/.stage-<uuid>`
+    /// for pre-Finalize renders. Dot entries are never scanned for upload, so
+    /// a render made here cannot be sent by a retry pass of the same date
+    /// before Finalize has confirmed the archive name it belongs to. `publish`
+    /// moves the renders into the live folder and removes the stage.
+    public static func stagingDirectory(cfg: PCConfig, date: String) throws -> URL {
+        let cacheRoot = try ensureRoot(cfg: cfg)
+        let folder = try cacheRoot.ensureChildDirectory(date)
+        return try folder.privateDirectory(".stage-").url
+    }
+
+    /// Removes a staging folder made by `stagingDirectory` that has nothing to
+    /// publish (every render failed, or the run stopped before Finalize).
+    public static func discardStaging(_ stage: URL) {
+        guard stage.lastPathComponent.hasPrefix(".stage-"),
+              let live = try? FinalizeDirectory(stage.deletingLastPathComponent()) else { return }
+        try? removeTree(stage.lastPathComponent, in: live, depth: 1)
+    }
+
+    /// Publishes renders staged by `stagingDirectory` into their live date
+    /// folder under the archive name Finalize gave each source, and drops
+    /// renders whose source was not archived. The staging folders are removed
+    /// either way. Like `rekey`, every job is attempted and failures are
+    /// reported together after their render was already removed.
+    public static func publish(_ jobs: [Job], archivedNames: [String: String]) throws {
+        var failures: [String] = []
+        let byStage = Dictionary(grouping: jobs, by: { $0.destination.deletingLastPathComponent() })
+        for (stageURL, stageJobs) in byStage {
+            let liveURL = stageURL.deletingLastPathComponent()
+            let live: FinalizeDirectory, stage: FinalizeDirectory
+            do {
+                live = try FinalizeDirectory(liveURL)
+                guard stageURL.lastPathComponent.hasPrefix(".stage-"),
+                      let child = try live.openExistingChildDirectory(stageURL.lastPathComponent) else { continue }
+                stage = child
+            } catch {
+                failures.append("\(stageURL.path): \(error.localizedDescription)")
+                continue
+            }
+            for job in stageJobs {
+                let renderName = job.destination.lastPathComponent
+                guard let archived = archivedNames[job.source.lastPathComponent] else { continue }
+                let stem = URL(fileURLWithPath: archived).deletingPathExtension().lastPathComponent
+                let wanted = stem.uppercased() + "-edit.jpg"
+                // Archive names are unique, so a live render under `wanted` is a
+                // stale one for that same archive file: replace it atomically.
+                if renameat(stage.fd, renderName, live.fd, wanted) != 0 {
+                    failures.append("\(renderName) → \(liveURL.path)/\(wanted): \(String(cString: strerror(errno)))")
+                }
+            }
+            if let names = try? stage.entryNames() {
+                for name in names { _ = try? stage.unlink(name) }
+            }
+            try? live.removeEmptyChild(stage, requireVisible: false)
+            if !failures.isEmpty { continue }
+            _ = fsync(live.fd)
+        }
+        guard failures.isEmpty else { throw EditError.cannotName(failures.joined(separator: "; ")) }
     }
 
     /// Renames each render to the archive name its source was given, using
@@ -244,14 +304,8 @@ public enum ImmichEdits {
     public static func remove(cfg: PCConfig, date: String) throws {
         try FinalizeDirectory.basename(date)
         let cacheRoot = try root(cfg: cfg)
-        let folder = cacheRoot.appendingPathComponent(date)
-        var st = stat()
-        guard lstat(folder.path, &st) == 0 else {
-            if errno == ENOENT { return }
-            throw finalizePOSIX("inspect Immich edit cache \(folder.path)")
-        }
-        guard st.st_mode & S_IFMT == S_IFDIR else { return }
-        try FileManager.default.removeItem(at: folder)
+        guard let rootDirectory = try openIfPresent(cacheRoot) else { return }
+        try removeTree(date, in: rootDirectory)
         rmdir(cacheRoot.path)
     }
 
@@ -299,13 +353,37 @@ public enum ImmichEdits {
     /// own derived data; archive, dump, inbox and trash are never touched.
     public static func removeAll(cfg: PCConfig) throws {
         let cacheRoot = try root(cfg: cfg)
+        guard let rootDirectory = try openIfPresent(cacheRoot) else { return }
+        for name in try rootDirectory.entryNames() { try removeTree(name, in: rootDirectory) }
+        let parent = try FinalizeDirectory(cacheRoot.deletingLastPathComponent())
+        try parent.removeEmptyChild(rootDirectory)
+    }
+
+    /// Opens `url` as a pinned real directory, or nil when it is missing or not
+    /// a directory (a symlink there is never followed).
+    private static func openIfPresent(_ url: URL) throws -> FinalizeDirectory? {
         var st = stat()
-        guard lstat(cacheRoot.path, &st) == 0 else {
-            if errno == ENOENT { return }
-            throw finalizePOSIX("inspect Immich edit cache \(cacheRoot.path)")
+        guard lstat(url.path, &st) == 0 else {
+            if errno == ENOENT { return nil }
+            throw finalizePOSIX("inspect Immich edit cache \(url.path)")
         }
-        guard st.st_mode & S_IFMT == S_IFDIR else { return }
-        try FileManager.default.removeItem(at: cacheRoot)
+        guard st.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return try FinalizeDirectory(url)
+    }
+
+    /// Removes `name` under the pinned `parent`: a file is unlinked, a real
+    /// directory is emptied through its own descriptor (one level of staging
+    /// folders deep) and removed. Symlinks are unlinked, never followed.
+    private static func removeTree(_ name: String, in parent: FinalizeDirectory, depth: Int = 0) throws {
+        guard let child = try? parent.openExistingChildDirectory(name) else {
+            if unlinkat(parent.fd, name, 0) != 0, errno != ENOENT {
+                throw finalizePOSIX("remove Immich edit \(parent.currentPath)/\(name)")
+            }
+            return
+        }
+        guard depth < 2 else { throw FinalizeSafetyError("Unexpected nesting in Immich edit cache \(child.currentPath)") }
+        for entry in try child.entryNames() { try removeTree(entry, in: child, depth: depth + 1) }
+        try parent.removeEmptyChild(child, requireVisible: false)
     }
 
     // MARK: - Paths
@@ -324,29 +402,5 @@ public enum ImmichEdits {
 
     private static func isTemporary(_ name: String) -> Bool {
         name.hasPrefix(".tmp-")
-    }
-
-    /// Directory entries through the pinned descriptor (never a path re-open).
-    /// Throws instead of answering `[]`: an unreadable cache folder must stop
-    /// `prepare` (which cannot then keep stale renders) and be reported, not
-    /// look like an empty cache.
-    private static func entries(of directory: FinalizeDirectory) throws -> [String] {
-        guard let stream = fdopendir(dup(directory.fd)) else {
-            throw finalizePOSIX("read Immich edit cache \(directory.currentPath)")
-        }
-        defer { closedir(stream) }
-        var names: [String] = []
-        errno = 0
-        while let entry = readdir(stream) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
-                pointer.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
-            }
-            if name != "." && name != ".." { names.append(name) }
-            errno = 0
-        }
-        guard errno == 0 else {
-            throw finalizePOSIX("read Immich edit cache \(directory.currentPath)")
-        }
-        return names
     }
 }

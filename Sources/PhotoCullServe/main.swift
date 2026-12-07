@@ -121,7 +121,7 @@ func run(_ options: ServeOptions) async throws {
     await termination.wait()
     log("stopping")
     // Stop uploading first: a running transfer must not outlive the host.
-    handoff?.stop()
+    await handoff?.stop()
     await server.stop()
 }
 

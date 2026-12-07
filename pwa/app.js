@@ -76,7 +76,14 @@ async function init() {
   // so the token never lingers in the address bar.
   const fromHash = takeTokenFromHash();
   const token = fromHash || (await store.getToken());
-  if (fromHash) await store.setToken(fromHash);
+  if (fromHash) {
+    try {
+      await store.setToken(fromHash);
+    } catch (err) {
+      // Private mode or a broken IndexedDB: pair for this page load only.
+      console.warn('could not store the pairing token', err);
+    }
+  }
 
   await registerServiceWorker();
 
@@ -212,6 +219,7 @@ async function startWithToken(token) {
     onPeerSync: (records) => {
       if (authGen !== state.authGen) return;
       dropPendingRecords(records);
+      reconcilePendingWithStore();
     },
   });
   postTokenToWorker(token);
@@ -234,6 +242,9 @@ async function startWithToken(token) {
 }
 
 async function unpair({ revoked = false, expectedToken = null } = {}) {
+  // A stale 401 for a token this page no longer uses must not tear down the
+  // current pairing; only the explicit Unpair button clears unconditionally.
+  if (expectedToken != null && expectedToken !== state.token) return;
   state.authGen += 1;
   state.serial += 1;
   stopPoll();
@@ -250,15 +261,24 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
   state.sessions = [];
   state.date = null;
   state.pending.clear();
+  for (const entry of preloads.values()) {
+    if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+  }
+  preloads.clear();
+  // Another tab may already have stored a new pairing: then the worker keeps
+  // its token and previews, which belong to that pairing.
+  let cleared = true;
   try {
-    if (expectedToken != null) await store.clearTokenIfMatches(expectedToken);
+    if (expectedToken != null) cleared = await store.clearTokenIfMatches(expectedToken);
     else await store.clearToken();
   } catch {
     /* ignore */
   }
-  postTokenToWorker(null);
-  if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-    navigator.serviceWorker.controller.postMessage({ type: 'clearPreviews' });
+  if (cleared) {
+    postTokenToWorker(null);
+    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: 'clearPreviews' });
+    }
   }
   showPairing({ revoked });
 }
@@ -338,16 +358,20 @@ async function showSessions() {
 
 async function loadSessions({ silent = false } = {}) {
   if (!state.api) return;
+  const token = state.token;
+  const authGen = state.authGen;
   if (!silent) el.listError.hidden = true;
   try {
     const sessions = await state.api.sessions();
+    if (authGen !== state.authGen) return;
     state.sessions = sessions;
     el.listError.hidden = true;
     state.unreachable = false;
     renderSync();
     renderSessions();
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true });
+    if (authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true, expectedToken: token });
     state.unreachable = err instanceof ApiError && err.status === 0;
     renderSync();
     if (silent && state.sessions.length) return;
@@ -442,6 +466,8 @@ async function openSession(date) {
 
   const serial = ++state.serial;
   const seq = ++state.fetchSeq;
+  const token = state.token;
+  const authGen = state.authGen;
   cancelStageDrag();
   state.view = 'cull';
   state.date = date;
@@ -468,12 +494,17 @@ async function openSession(date) {
 
   try {
     const body = await state.api.session(date);
-    if (serial !== state.serial) return;
+    if (serial !== state.serial || authGen !== state.authGen) return;
     applySession(body, { initial: true, seq });
     startPoll();
   } catch (err) {
-    if (serial !== state.serial) return;
-    if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true });
+    if (serial !== state.serial || authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true, expectedToken: token });
+    if (err instanceof ApiError && (err.status === 404 || err.finalized)) {
+      // Terminal: the session was finalized or removed. Polling cannot bring it back.
+      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+      return;
+    }
     setStageMessage(
       err instanceof ApiError && err.status === 0
         ? 'Can’t reach your Mac. Retrying…'
@@ -646,12 +677,13 @@ function updateTopbar() {
   el.btnKeep.classList.toggle('active', decision === 'keep');
   el.btnReject.classList.toggle('active', decision === 'reject');
   const locked = state.cropMode; // the crop editor owns the photo until Apply/Cancel
+  const closed = state.sessionClosed; // finalized or gone: nothing can be edited
   el.btnPrev.disabled = !photo || index <= 0 || locked;
   el.btnNext.disabled = !photo || index >= list.length - 1 || locked;
-  el.btnRotate.disabled = !photo || locked;
-  el.btnKeep.disabled = !photo || locked;
-  el.btnReject.disabled = !photo || locked;
-  el.btnCrop.disabled = !photo || !previewReady();
+  el.btnRotate.disabled = !photo || locked || closed;
+  el.btnKeep.disabled = !photo || locked || closed;
+  el.btnReject.disabled = !photo || locked || closed;
+  el.btnCrop.disabled = !photo || !previewReady() || closed;
   el.btnCrop.classList.toggle('edited', Boolean(photo && (photo.crop || Math.abs(photo.tilt) > 0)));
   el.btnCrop.title = photo && (photo.crop || Math.abs(photo.tilt) > 0)
     ? 'Crop and tilt (edited)'
@@ -1116,6 +1148,7 @@ function wireCropGestures() {
   };
   el.cropLayer.addEventListener('pointerup', end);
   el.cropLayer.addEventListener('pointercancel', end);
+  el.cropLayer.addEventListener('lostpointercapture', end);
 }
 
 /** Pointer position inside the turned frame, in its own (unscaled) CSS px. */
@@ -1270,6 +1303,34 @@ function dropPendingRecords(removed) {
   if (droppedAny) recomputeSession();
 }
 
+/**
+ * Another tab resolved outbox records: rebuild this session's pending overlay
+ * from IndexedDB, the shared source of truth, so nothing stays projected that
+ * the store no longer holds (and nothing the store holds is lost).
+ */
+async function reconcilePendingWithStore() {
+  const date = state.date;
+  const authGen = state.authGen;
+  if (!date) return;
+  let records;
+  try {
+    records = (await store.allPending()).filter((rec) => rec.date === date);
+  } catch {
+    return;
+  }
+  if (authGen !== state.authGen || date !== state.date) return;
+  const next = new Map();
+  for (const rec of records) next.set(pendingKey(rec.stem, rec.field), { value: rec.value, at: rec.at });
+  let changed = next.size !== state.pending.size;
+  for (const [key, value] of next) {
+    const current = state.pending.get(key);
+    if (!current || current.at !== value.at || !sameValue(current.value, value.value)) changed = true;
+  }
+  if (!changed) return;
+  state.pending = next;
+  recomputeSession();
+}
+
 function adoptFromSync(date, body, removedRecords, seq) {
   dropPendingRecords(removedRecords);
   if (state.view === 'cull' && state.date === date && state.session) {
@@ -1336,10 +1397,19 @@ function cancelStageDrag() {
   endDrag();
 }
 
+const activePointers = new Set();
+
 function wireStageGestures() {
+  const release = (event) => activePointers.delete(event.pointerId);
   el.stage.addEventListener('pointerdown', (event) => {
+    activePointers.add(event.pointerId);
+    if (activePointers.size > 1) {
+      // A second finger (pinch, accidental palm) cancels the swipe outright.
+      cancelStageDrag();
+      return;
+    }
     if (state.cropMode || state.sessionClosed) return; // the crop handles own the stage
-    if (drag.active) return; // never let a second finger hijack an active swipe
+    if (drag.active) return;
     const photo = currentPhoto();
     if (!photo) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -1399,9 +1469,21 @@ function wireStageGestures() {
     }
   };
 
-  el.stage.addEventListener('pointerup', end);
-  el.stage.addEventListener('pointercancel', cancelStageDrag);
-  el.stage.addEventListener('lostpointercapture', cancelStageDrag);
+  const cancelOwn = (event) => {
+    if (drag.active && event.pointerId === drag.id) cancelStageDrag();
+  };
+  el.stage.addEventListener('pointerup', (event) => {
+    release(event);
+    end(event);
+  });
+  el.stage.addEventListener('pointercancel', (event) => {
+    release(event);
+    cancelOwn(event);
+  });
+  el.stage.addEventListener('lostpointercapture', (event) => {
+    release(event);
+    cancelOwn(event);
+  });
 
   el.stageImg.addEventListener('load', () => {
     state.previewFailedUrl = null;
@@ -1528,8 +1610,13 @@ async function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
   try {
     await navigator.serviceWorker.register('./sw.js', { scope: './' });
-    await navigator.serviceWorker.ready;
-    if (!navigator.serviceWorker.controller) {
+    // `ready` never settles when the first install fails (e.g. offline
+    // precache); boot must not hang on it.
+    const ready = await Promise.race([
+      navigator.serviceWorker.ready.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+    ]);
+    if (ready && !navigator.serviceWorker.controller) {
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, 3000);
         navigator.serviceWorker.addEventListener(

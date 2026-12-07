@@ -74,6 +74,18 @@ public enum LibraryMode: Equatable, Sendable {
         return base == root || base.hasPrefix(root + "/")
     }
 
+    /// Throws when `path` nominally lives under the DEV root but resolves
+    /// outside it (a planted symlink in a default/fallback path). Paths that do
+    /// not claim the dev root are left to their own validation.
+    public static func requireDevContainment(_ path: String, _ label: String) throws {
+        guard current == .dev else { return }
+        let expanded = PCConfig.expandHome(path)
+        guard expanded == devRoot || expanded.hasPrefix(devRoot + "/") else { return }
+        guard devContains(expanded) else {
+            throw FinalizeSafetyError("Development \(label) folder resolves outside the dev library")
+        }
+    }
+
     /// Traps unless the dev root and its config folder are real directories
     /// (not symlinks) and the config file, if present, is a regular file, and
     /// the dev root does not resolve into the real library or config. A
@@ -89,7 +101,7 @@ public enum LibraryMode: Equatable, Sendable {
         }
         // Refuse symlinked data subfolders under the dev root so a planted link
         // cannot redirect DEV Finalize/Ingest into real data.
-        for sub in ["inbox", "archive", "dump"] {
+        for sub in ["inbox", "archive", "dump", "export"] {
             var st = stat()
             let path = devRoot + "/" + sub
             if lstat(path, &st) == 0 {

@@ -57,11 +57,11 @@ public struct CoreFinalizer: SessionFinalizer {
             // The folder went away between the check above and the lock.
             throw CullBackendError.notFound("unknown session \(date)")
         } catch let error as SyncError {
-            throw CullBackendError.failure(error.description)
+            throw CullBackendError.scrubbedFailure(error.description, cfg: cfg)
         } catch let error as FinalizeSafetyError {
-            throw CullBackendError.failure(error.message)
+            throw CullBackendError.scrubbedFailure(error.message, cfg: cfg)
         } catch {
-            throw CullBackendError.failure("finalize \(date) failed: \(error.localizedDescription)")
+            throw CullBackendError.scrubbedFailure("finalize \(date) failed: \(error.localizedDescription)", cfg: cfg)
         }
 
         // The photos are gone from the inbox and the durable §7 marker is
