@@ -40,3 +40,43 @@ Audited at `8d03a59` using `pi/openai-codex/gpt-6.2-sol` (state machine: Mac App
 - [x] **6.1 Shared POSIX safe-I/O helpers & descriptor-pinned listing**: Added `PosixIO.swift` (`writeAll` with `written == 0` guard, `readAll`, `fsyncFD`, `filesIdentical`, `FinalizeDirectory.entryNames`/`readRegular`/`writeAtomic`); validated cached preview JPEG bytes in `PreviewStore.cachedPreviewData`.
 - [x] **6.2 Server/host contract hardening**: Clamped finite crops in `CullServer.normalizedCrop`, exposed `SyncStore.refuseFinalized` for `CoreCullBackend`. (Optional follow-up refactor: typed `SyncFileStatus.State` enum, extracting `CropRect` into a shared micro-target, and splitting `pwa/app.js` into sub-modules.)
 - [x] **6.3 Image pipeline FFI & zero-copy**: Added compile-time ABI layout asserts in Rust (`image-core/src/ffi.rs`) and C (`Sources/CPhotoCullImage/image_core.c`), and switched `PhotoCullImage.take` to zero-copy `Data(bytesNoCopy:)`.
+
+---
+
+# Round 2 — Adversarial Fuzzing & Code-Quality Audit (`262270e`)
+
+Audited at `262270e` using `pi/openai-codex/gpt-6.2-sol` (state-machine fuzzing) and `antigravity/gemini-4-neon` (code quality).
+
+## Round 2 — High Priority
+- [ ] **R2.1 DEV default `export` symlink containment**: Check `export` alongside `inbox`/`archive`/`dump` in `LibraryMode.requireSafeDevRoot()`, and validate `devContains` on DEV default/fallback paths (`LibraryMode`, `Config`, `Finalize`).
+- [ ] **R2.2 Fix `FilmstripPane` O(N²) `@MainActor` `lstat` storm**: Cache resolved `ImageCache.key` per `URL` in `ThumbnailStore` (cleared on `clear()`), keeping `lstat` off `ThumbCell.body` (`ImageLoader`, `ImagePipeline`).
+- [ ] **R2.3 Prevent undeclared/replaced RAW from inheriting stale reject exemption**: In `SyncClient.sync`, exempt a rejected RAW only when both peers agree AND any local RAW at that stem matches the manifest entry verified in this pass (`SyncClient`).
+- [ ] **R2.4 Finalize & Sync directory durability**: Fsync parent directory when `FinalizeDirectory.ensureChildDirectory` creates a new directory; fsync archive directory in same-volume `promoteEditedJPEG`; fsync session directory in `SyncUpload.finish` after promoting a file (`FinalizeSafety`, `Finalize`, `SyncStore`).
+- [ ] **R2.5 Bind Finalize consent to effective per-stem edits**: Include each stem's effective `crop`/`tilt`/`quarterTurns` in `FinalizeConsentSnapshot.matches(_:)` so remote edits while the Finalize sheet is open require fresh confirmation (`FinalizeSafety`, `Finalize`).
+- [ ] **R2.6 Exact snapshot rollback on failed Undo/Redo**: Snapshot the target `Session` before mutating in `undo()`/`redo()`, and `adopt` the exact pre-attempt snapshot (preserving values and stamps) if `persist` fails (`AppState`).
+- [ ] **R2.7 `ImmichEdits` private staging & terminal-error fallback drop**:
+  - In `ImmichHandoff.upload` terminal render error path, call `dropRender(of: source, date: date)` immediately before queuing the fallback original (`ImmichHandoff`).
+  - Stage Mac pre-Finalize renders in a per-invocation temp subdirectory and publish into the live edits directory only via `rekey` under confirmed archive names; guard terminal-error cleanup by `activeArchive` and `dateRevision` (`ImmichEdits`, `ImmichUpload`).
+- [ ] **R2.8 Clear `CullServerHost.desired` on bind failure & simplify `serialized`**: Clear `desired = nil` (only if still `expected`) when `server.start` throws in `reconcile`, and simplify `serialized` without redundant `gate` Task / IUO (`CullServerHost`).
+- [ ] **R2.9 PWA Round 2 fixes (404 split, stale 401, closed-session UI, multi-touch, cross-tab reconcile, SW startup, preset minSize)**:
+  - `pwa/sync.js`: binary-split on `404` when `chunk.length > 1`; propagate `finalized` out of 400/404 splits; narrow network `try/catch` around `api.changes()`; recheck `this.disposed` after awaits before callbacks.
+  - `pwa/app.js`: capture `token` + `authGen` in `loadSessions` and `openSession` with `expectedToken: token` on 401; only clear worker token/previews if `clearTokenIfMatches` matched (or explicit unpair); handle 404/`finalized` in `openSession` via `markSessionClosed` without `startPoll()`; disable `btnRotate`/`btnKeep`/`btnReject`/`btnCrop` when `state.sessionClosed`; cancel stage swipe on 2nd touch (`activePointers`) and guard `pointercancel`/`lostpointercapture` by `pointerId === drag.id`; add `lostpointercapture` to `wireCropGestures`; revoke `preloads` object URLs in `unpair()`; wrap `store.setToken(fromHash)` in `try/catch`; bound `navigator.serviceWorker.ready` wait so a failed first SW install never blocks boot; reconcile `onPeerSync` against IndexedDB `allPending()`.
+  - `pwa/crop.js` & `AppState.constrainTo`: enforce `minSize` on both dimensions together when applying aspect presets.
+  - `pwa/store.js` & `pwa/sw.js`: reset `dbPromise = null` on IDB error/blocked/close/versionchange; close `db` in `sw.js` `readToken()` `finally` and don't cache transient IDB error as `null`; bump `SHELL_CACHE` to `v5`.
+
+## Round 2 — Medium Priority
+- [ ] **R2.10 Equal-stamp sync convergence & `Int64.max` stamp guard**: Guard `Session.nextStamp` against `Int64.max` overflow; use exact normalized crop comparison in `Session.canonicalValue`; let `DecisionSync` exchange equal-stamp differing values so peers converge (`Session`, `DecisionSync`).
+- [ ] **R2.11 `Ingest` stem+kind reservation & `PairRepair` suffixed-stem occupancy**: Reserve by folded stem + media kind in `Ingest` and group same-folder same-stem JPG+RAW before choosing capture date; check target occupancy against all existing RAW stems across all configured RAW extensions in `PairRepair` (`Ingest`, `PairRepair`).
+- [ ] **R2.12 Inactive session remote notice invalidates `ServerSync` & `beginRemoveEmptySessions` request ID**: Call `ServerSync.shared.invalidateStatuses()` on remote change notices for any session; separate stamp-only alignment notices from change notices; guard `beginRemoveEmptySessions` with a monotonic request ID (`AppState`, `DecisionSync`, `CoreCullBackend`).
+- [ ] **R2.13 Multi-date Finalize partial-result handling**: Pre-validate all dates' consent snapshots before moving or process completed dates' Immich rekey/enqueue even if a later date fails (`AppState`, `Finalize`).
+- [ ] **R2.14 Concurrency, error hygiene & SwiftUI lifecycle**:
+  - Move `Tailscale.execute` off `Task.detached` + `DispatchSemaphore.wait` onto `DispatchQueue.global(qos: .utility)` + `withCheckedContinuation` (`RemoteCullSupport`).
+  - Restrict `DecisionSync` 400 legacy fallback to unsupported-field errors (`DecisionSync`).
+  - Move `delegate.operationState = app` and `RemoteCullWiring.installOnce(app: app)` out of `PhotoCullApp.body` into `PhotoCullApp.init()` (`PhotoCullApp`).
+  - Scrub host paths from `CullBackendError.failure` in `CoreCullBackend`/`CoreFinalizer`, and rethrow `CancellationError` in `ImmichClient.send(_:)` (`CoreCullBackend`, `CoreFinalizer`, `ImmichClient`).
+  - Share `renderSlots` semaphore (width 3) between `PreviewStore.generate` and `ImagePipeline.export` (`ImagePipeline`, `PreviewStore`).
+  - Make `ImmichHandoff.stop() async` awaiting the worker task (`ImmichHandoff`, `main.swift`).
+- [ ] **R2.15 Remaining POSIX consolidation, FFI constants & dead code**:
+  - Replace remaining `contentsOfDirectory` on pinned `FinalizeDirectory` (`SyncStore`, `ImmichQueue`, `ServerFinalize`) and `fdopendir(dup(...))` loops (`PreviewStore`, `SyncStore`, `ImmichEdits`, `Ingest`) with `entryNames()` / `PosixIO`; pin `ImmichEdits.remove`/`removeAll` via `FinalizeDirectory`.
+  - Match `pc_status_message` in `image-core/src/ffi.rs` on `Error::* as i32` constants; add `LocalizedError` to `ImageCoreError` (`ffi.rs`, `PhotoCullImage.swift`).
+  - Clean up confirmed dead symbols (`CGImage.nsImage`, `KeyEvent.displayKey`, `KeyMonitor.suspended`, `View.shadowHeavy`, `Decision.glyph`, empty branch in `AppState.handleGlobalKey`), stale comments (`ImmichUpload`, `RemoteCull`, `SessionsPane`), and `AppState.deinit` cleanup.
