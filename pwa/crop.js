@@ -134,6 +134,11 @@ export function constrainCrop(rect, ratio, imageAspect) {
   const cy = start.y + start.h / 2;
   let w = start.w;
   let h = w / r;
+  // Grow both sides together so neither falls under the minimum; the ratio
+  // only gives way where the frame itself cannot fit it.
+  const grow = Math.max(1, MIN_SIZE / w, MIN_SIZE / h);
+  w *= grow;
+  h *= grow;
   if (h > 1) {
     h = 1;
     w = h * r;
@@ -142,6 +147,8 @@ export function constrainCrop(rect, ratio, imageAspect) {
     w = 1;
     h = w / r;
   }
+  w = clamp(w, MIN_SIZE, 1);
+  h = clamp(h, MIN_SIZE, 1);
   const x = clamp(cx - w / 2, 0, 1 - w);
   const y = clamp(cy - h / 2, 0, 1 - h);
   return { x, y, w, h };
@@ -206,34 +213,73 @@ export function resizedCrop(start, handle, dx, dy, aspect, imageAspect) {
 
   // Locked aspect: the preset, expressed in normalized units. Presets are
   // geometric, so divide by the frame's own screen aspect.
-  if (finite(aspect) && aspect > 0 && finite(imageAspect) && imageAspect > 0 && handle !== 'move') {
-    const lock = aspect / imageAspect;
+  const lock =
+    finite(aspect) && aspect > 0 && finite(imageAspect) && imageAspect > 0 && handle !== 'move'
+      ? aspect / imageAspect
+      : null;
+
+  if (lock) {
     switch (handle) {
       case 't':
       case 'b':
         w = h * lock;
-        x = sx + (sw - w) / 2;
         break;
       case 'l':
       case 'r':
         h = w / lock;
-        y = sy + (sh - h) / 2;
-        break;
-      case 'tl':
-      case 'tr':
-        h = w / lock;
-        y = sy + sh - h; // keep the opposite edge anchored
         break;
       default:
         h = w / lock;
         break;
     }
+    // Clamp coupled dimensions together so hitting a frame boundary never breaks the ratio.
+    const maxW = Math.min(1, lock);
+    const maxH = maxW / lock;
+    const minW = Math.max(MIN_SIZE, MIN_SIZE * lock);
+    const minH = minW / lock;
+    w = clamp(w, Math.min(minW, maxW), maxW);
+    h = clamp(w / lock, Math.min(minH, maxH), maxH);
+    w = h * lock;
+
+    switch (handle) {
+      case 't':
+        x = sx + (sw - w) / 2;
+        y = sy + sh - h;
+        break;
+      case 'b':
+        x = sx + (sw - w) / 2;
+        y = sy;
+        break;
+      case 'l':
+        x = sx + sw - w;
+        y = sy + (sh - h) / 2;
+        break;
+      case 'r':
+        x = sx;
+        y = sy + (sh - h) / 2;
+        break;
+      case 'tl':
+        x = sx + sw - w;
+        y = sy + sh - h;
+        break;
+      case 'tr':
+        x = sx;
+        y = sy + sh - h;
+        break;
+      case 'bl':
+        x = sx + sw - w;
+        y = sy;
+        break;
+      default:
+        x = sx;
+        y = sy;
+        break;
+    }
+  } else {
+    w = clamp(w, MIN_SIZE, 1);
+    h = clamp(h, MIN_SIZE, 1);
   }
 
-  w = Math.max(MIN_SIZE, w);
-  h = Math.max(MIN_SIZE, h);
-  if (w > 1) w = 1;
-  if (h > 1) h = 1;
   x = clamp(x, 0, 1 - w);
   y = clamp(y, 0, 1 - h);
   return { x, y, w, h };

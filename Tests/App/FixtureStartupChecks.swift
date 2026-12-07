@@ -252,6 +252,10 @@ enum PairRepair {
         expect(!ordinary.fixtureMode && Calls.shared.count("preferences") >= 2, "ordinary preference behavior preserved via harmless test shadow")
         Calls.shared.reset()
         ordinary.beginIngest()
+        for _ in 0..<1000 {
+            if Calls.shared.count("cards") >= 1 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
         expect(Calls.shared.count("cards") == 1 && ordinary.modal == .ingest, "ordinary ingest entry remains enabled; test shadow never scans /Volumes")
         ordinary.modal = nil; ordinary.checkPairing()
         for _ in 0..<1000 {

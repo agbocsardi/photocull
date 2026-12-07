@@ -7,21 +7,25 @@ import * as store from './store.js';
 
 const FIRST_DELAY = 2000;
 const MAX_DELAY = 60000;
+const MAX_BATCH_CHANGES = 500;
+const MAX_BATCH_BYTES = 900_000;
 
 export class Sync {
-  constructor({ api, seq, onStatus, onSession, onAuthError, onDropped }) {
+  constructor({ api, seq, onStatus, onSession, onAuthError, onDropped, onPeerSync }) {
     this.api = api;
     this.seq = seq || null; // numbers a request at its start; lets callers drop stale bodies
     this.onStatus = onStatus || (() => {});
     this.onSession = onSession || (() => {});
     this.onAuthError = onAuthError || (() => {});
     this.onDropped = onDropped || (() => {});
+    this.onPeerSync = onPeerSync || (() => {});
 
     this.pending = 0;
     // `offline` is the indicator only: reaching the host or not is decided by
     // the request itself, so a retry is never blocked by a stale guess.
     this.offline = !navigator.onLine;
     this.limited = false;
+    this.disposed = false;
 
     this.busy = false;
     this.queued = false;
@@ -29,40 +33,179 @@ export class Sync {
     this.timer = 0;
     this.retryTimer = 0;
 
-    addEventListener('online', () => {
+    this._onOnline = () => {
+      if (this.disposed) return;
       this.offline = false;
       this.backoff = FIRST_DELAY;
       this.publish();
       this.kick();
-    });
-    addEventListener('offline', () => {
+    };
+    this._onOffline = () => {
+      if (this.disposed) return;
       this.offline = true;
       this.publish();
-    });
+    };
+    addEventListener('online', this._onOnline);
+    addEventListener('offline', this._onOffline);
+
+    this.channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('photocull-sync') : null;
+    if (this.channel) {
+      this.channel.onmessage = (event) => {
+        if (this.disposed || !event.data) return;
+        if (event.data.type === 'resolved') {
+          this.onPeerSync(event.data.records || []);
+          this.refresh();
+        }
+      };
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    clearTimeout(this.timer);
+    clearTimeout(this.retryTimer);
+    this.timer = 0;
+    this.retryTimer = 0;
+    removeEventListener('online', this._onOnline);
+    removeEventListener('offline', this._onOffline);
+    if (this.channel) {
+      this.channel.close();
+      this.channel = null;
+    }
   }
 
   publish() {
+    if (this.disposed) return;
     this.onStatus({ pending: this.pending, offline: this.offline, limited: this.limited });
   }
 
   async refresh() {
-    this.pending = await store.pendingCount();
+    if (this.disposed) return 0;
+    const pending = await store.pendingCount();
+    if (this.disposed) return 0;
+    this.pending = pending;
     this.publish();
     return this.pending;
   }
 
   /** Ask for a flush soon (coalesces bursts of edits). */
   kick() {
+    if (this.disposed) return;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.flush(), 100);
   }
 
   schedule(delay) {
+    if (this.disposed) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => this.flush(), delay);
   }
 
+  broadcastResolved(records) {
+    if (this.channel && records && records.length) {
+      try {
+        this.channel.postMessage({ type: 'resolved', records });
+      } catch {
+        /* ignore closed channel */
+      }
+    }
+  }
+
+  chunkGroup(group) {
+    const chunks = [];
+    let current = [];
+    let bytes = 16; // {"changes":[]}
+    for (const rec of group) {
+      const wire = { stem: rec.stem, field: rec.field, value: rec.value, at: rec.at };
+      const size = JSON.stringify(wire).length + 1;
+      if (current.length > 0 && (current.length >= MAX_BATCH_CHANGES || bytes + size > MAX_BATCH_BYTES)) {
+        chunks.push(current);
+        current = [];
+        bytes = 16;
+      }
+      current.push(rec);
+      bytes += size;
+    }
+    if (current.length) chunks.push(current);
+    return chunks;
+  }
+
+  async sendChunk(date, chunk) {
+    if (this.disposed) return { status: 'stopped' };
+    const changes = chunk.map(({ stem, field, value, at }) => ({ stem, field, value, at }));
+    const seq = this.seq ? this.seq() : 0;
+    // Only the request itself decides "offline": a local IndexedDB failure
+    // below must surface as an error, not be mistaken for a network drop.
+    let body;
+    let err = null;
+    try {
+      body = await this.api.changes(date, changes);
+    } catch (e) {
+      err = e;
+    }
+    if (this.disposed) return { status: 'stopped' };
+    if (!err) {
+      this.backoff = FIRST_DELAY;
+      this.limited = false;
+      this.offline = false;
+      const removed = await store.resolveSent(chunk);
+      if (this.disposed) return { status: 'stopped' };
+      this.broadcastResolved(removed);
+      await this.refresh();
+      if (this.disposed) return { status: 'stopped' };
+      this.onSession(date, body, removed, seq);
+      return { status: 'ok' };
+    }
+    if (!(err instanceof ApiError)) {
+      this.offline = true;
+      return { status: 'retry' };
+    }
+    if (err.status === 401) {
+      this.onAuthError();
+      return { status: 'auth' };
+    }
+    if (err.status === 409) {
+      if (err.finalized) return this.dropChunk(date, chunk, err.message, true);
+      // Session locked (e.g. Finalize is running): retry later.
+      this.limited = true;
+      this.publish();
+      return { status: 'retry' };
+    }
+    if (err.status === 0 || err.status >= 500 || err.status === 413) {
+      this.offline = err.status === 0;
+      this.publish();
+      return { status: 'retry' };
+    }
+    if ((err.status === 400 || err.status === 404) && chunk.length > 1) {
+      // Isolate bad record(s) (or a stem the host no longer has) without
+      // discarding valid edits in the same batch.
+      const mid = Math.floor(chunk.length / 2);
+      const left = await this.sendChunk(date, chunk.slice(0, mid));
+      if (left.status === 'auth' || left.status === 'stopped') return left;
+      if (left.status === 'finalized') {
+        // The whole date is gone: the right half cannot land either.
+        return this.dropChunk(date, chunk.slice(mid), 'session finalized', true);
+      }
+      const right = await this.sendChunk(date, chunk.slice(mid));
+      if (right.status === 'auth' || right.status === 'stopped' || right.status === 'finalized') return right;
+      return left.status === 'retry' || right.status === 'retry' ? { status: 'retry' } : { status: 'ok' };
+    }
+    // Single invalid 400 record or 404 (session/stem gone): drop only this chunk.
+    return this.dropChunk(date, chunk, err.message, Boolean(err.finalized));
+  }
+
+  async dropChunk(date, chunk, message, finalized) {
+    const removed = await store.resolveSent(chunk);
+    if (this.disposed) return { status: 'stopped' };
+    this.broadcastResolved(removed);
+    await this.refresh();
+    if (this.disposed) return { status: 'stopped' };
+    this.onDropped({ date, count: chunk.length, message, removed, finalized });
+    return { status: finalized ? 'finalized' : 'dropped' };
+  }
+
   async flush() {
+    if (this.disposed) return;
     if (this.busy) {
       this.queued = true;
       return;
@@ -71,6 +214,7 @@ export class Sync {
     this.queued = false;
     try {
       const records = await store.allPending();
+      if (this.disposed) return;
       this.pending = records.length;
       this.publish();
       if (!records.length) return;
@@ -83,53 +227,34 @@ export class Sync {
 
       let retry = false;
       for (const [date, group] of byDate) {
+        if (this.disposed) return;
         group.sort((a, b) => a.at - b.at);
-        const changes = group.map(({ stem, field, value, at }) => ({ stem, field, value, at }));
-        // Taken before the POST: a body is stale once a newer fetch was applied.
-        const seq = this.seq ? this.seq() : 0;
-
-        try {
-          const body = await this.api.changes(date, changes);
-          this.backoff = FIRST_DELAY;
-          this.limited = false;
-          this.offline = false;
-          const removed = await store.resolveSent(group);
-          await this.refresh();
-          this.onSession(date, body, removed, seq);
-        } catch (err) {
-          if (!(err instanceof ApiError)) {
-            this.offline = true;
-            retry = true; // other dates still get their chance
-            continue;
-          }
-          if (err.status === 401) {
-            this.onAuthError();
-            return;
-          }
-          if (err.status === 409) {
-            // Session locked (e.g. Finalize is running): retry later.
-            this.limited = true;
-            this.publish();
+        const chunks = this.chunkGroup(group);
+        for (const chunk of chunks) {
+          const outcome = await this.sendChunk(date, chunk);
+          if (outcome.status === 'auth' || outcome.status === 'stopped') return;
+          if (outcome.status === 'retry') {
             retry = true;
-            continue;
+            break; // move on to next date; retry this date later
           }
-          if (err.status === 0 || err.status >= 500) {
-            this.offline = err.status === 0;
-            this.publish();
-            retry = true;
-            continue;
+          if (outcome.status === 'finalized') {
+            // Drop any remaining chunks for this finalized date too.
+            const rest = chunks.slice(chunks.indexOf(chunk) + 1).flat();
+            if (rest.length) {
+              const dropped = await this.dropChunk(date, rest, 'session finalized', true);
+              if (dropped.status === 'stopped') return;
+            }
+            break;
           }
-          // 400/404: the session or stem is gone; replaying can never succeed.
-          const removed = await store.resolveSent(group);
-          await this.refresh();
-          this.onDropped({ date, count: group.length, message: err.message, removed });
         }
       }
-      if (retry) this.schedule(this.nextDelay());
+      if (retry && !this.disposed) this.schedule(this.nextDelay());
     } finally {
       this.busy = false;
-      await this.refresh();
-      if (this.queued) this.kick();
+      if (!this.disposed) {
+        await this.refresh();
+        if (this.queued) this.kick();
+      }
     }
   }
 

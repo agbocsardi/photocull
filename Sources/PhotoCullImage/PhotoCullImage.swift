@@ -55,10 +55,11 @@ public struct RenderedPixels: Sendable {
 }
 
 /// A `PC_*` status and the core's static English message for it.
-public struct ImageCoreError: Error, Equatable, CustomStringConvertible {
+public struct ImageCoreError: Error, Equatable, CustomStringConvertible, LocalizedError {
     public var status: Int32
     public var message: String
     public var description: String { "image-core status \(status): \(message)" }
+    public var errorDescription: String? { description }
 }
 
 public enum ImageCore {
@@ -154,12 +155,19 @@ public enum ImageCore {
         }
     }
 
-    /// Copy a core-owned buffer out and release it. The copy is what outlives
-    /// the call; pc_free owns the original.
+    /// Transfer ownership of a core-allocated buffer into a zero-copy `Data`
+    /// whose custom deallocator releases it via `pc_free`.
     private static func take(_ buffer: inout PcBuf) -> Data {
-        defer { pc_free(buffer) }
-        guard let pointer = buffer.ptr, buffer.len > 0 else { return Data() }
-        return Data(bytes: pointer, count: buffer.len)
+        let ptr = buffer.ptr
+        let len = buffer.len
+        buffer = PcBuf(ptr: nil, len: 0)
+        guard let ptr, len > 0 else {
+            if ptr != nil { pc_free(PcBuf(ptr: ptr, len: len)) }
+            return Data()
+        }
+        return Data(bytesNoCopy: ptr, count: len, deallocator: .custom { raw, size in
+            pc_free(PcBuf(ptr: raw.assumingMemoryBound(to: UInt8.self), len: size))
+        })
     }
 }
 

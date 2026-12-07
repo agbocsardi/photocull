@@ -123,7 +123,7 @@ private struct NoSessionsState: View {
     }
 
     /// Opens the Settings window. The settings UI is a real SwiftUI `Settings`
-    /// scene (agent A); `showSettingsWindow:` is the action SwiftUI's own
+    /// scene; `showSettingsWindow:` is the action SwiftUI's own
     /// SettingsLink fires on macOS 14.
     private func openSettings() {
         NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)

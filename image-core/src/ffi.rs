@@ -36,6 +36,12 @@ pub struct PcEdit {
     pub crop_h: f64,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<PcProbe>() == 20);
+    assert!(std::mem::size_of::<PcEdit>() == 56);
+    assert!(std::mem::offset_of!(PcEdit, crop_x) == 24);
+};
+
 fn code(e: Error) -> i32 {
     e as i32
 }
@@ -73,13 +79,18 @@ pub extern "C" fn pc_render_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn pc_status_message(status: i32) -> *const std::ffi::c_char {
+    const INVALID_ARGUMENT: i32 = Error::InvalidArgument as i32;
+    const DECODE_FAILED: i32 = Error::DecodeFailed as i32;
+    const UNSUPPORTED: i32 = Error::Unsupported as i32;
+    const TOO_LARGE: i32 = Error::TooLarge as i32;
+    const INTERNAL: i32 = Error::Internal as i32;
     let s: &'static [u8] = match status {
-        0 => b"ok\0",
-        1 => b"invalid argument\0",
-        2 => b"could not decode the image\0",
-        3 => b"unsupported image\0",
-        4 => b"image too large\0",
-        5 => b"internal image-core error\0",
+        PC_OK => b"ok\0",
+        INVALID_ARGUMENT => b"invalid argument\0",
+        DECODE_FAILED => b"could not decode the image\0",
+        UNSUPPORTED => b"unsupported image\0",
+        TOO_LARGE => b"image too large\0",
+        INTERNAL => b"internal image-core error\0",
         _ => b"unknown image-core status\0",
     };
     s.as_ptr() as *const std::ffi::c_char

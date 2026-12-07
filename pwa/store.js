@@ -17,14 +17,31 @@ function upgrade(db) {
 
 export function openDB() {
   if (dbPromise) return dbPromise;
-  dbPromise = new Promise((resolve, reject) => {
+  const pending = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => upgrade(req.result);
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // A closed or superseded connection is never reused: the next call reopens.
+      const forget = () => {
+        if (dbPromise === pending) dbPromise = null;
+      };
+      db.onclose = forget;
+      db.onversionchange = () => {
+        forget();
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
     req.onblocked = () => reject(new Error('indexedDB blocked'));
   });
-  return dbPromise;
+  dbPromise = pending;
+  // A failed or blocked open is not cached; a later call retries.
+  pending.catch(() => {
+    if (dbPromise === pending) dbPromise = null;
+  });
+  return pending;
 }
 
 function one(request) {
@@ -68,10 +85,26 @@ export async function clearToken() {
   await done(tx);
 }
 
+/** Delete the stored token only if it still equals `expected` (atomic single tx). */
+export async function clearTokenIfMatches(expected) {
+  const db = await openDB();
+  const tx = db.transaction(META, 'readwrite');
+  const meta = tx.objectStore(META);
+  const row = await one(meta.get('token'));
+  const current = row && typeof row.value === 'string' ? row.value : null;
+  if (expected == null || current === expected) {
+    meta.delete('token');
+    await done(tx);
+    return true;
+  }
+  await done(tx);
+  return false;
+}
+
 // ---- outbox ---------------------------------------------------------------
 
 export function changeKey(date, stem, field) {
-  return `${date}|${stem}|${field}`;
+  return JSON.stringify([date, stem, field]);
 }
 
 /**
@@ -88,10 +121,14 @@ export async function putChange({ date, stem, field, value, at }) {
   return key;
 }
 
+export async function allPendingStrict() {
+  const db = await openDB();
+  return await one(db.transaction(OUTBOX, 'readonly').objectStore(OUTBOX).getAll());
+}
+
 export async function allPending() {
   try {
-    const db = await openDB();
-    return await one(db.transaction(OUTBOX, 'readonly').objectStore(OUTBOX).getAll());
+    return await allPendingStrict();
   } catch {
     return [];
   }
@@ -102,27 +139,23 @@ export async function pendingCount() {
 }
 
 /**
- * Delete the entries that were just accepted by the server. An entry whose
- * `at` changed while the request was in flight is a newer local edit and stays
- * in the outbox.
+ * Atomically compare and delete entries that still match what was sent, inside
+ * a single readwrite transaction so a concurrent local edit written while the
+ * request was in flight can never be deleted. Returns the acknowledged records.
  */
 export async function resolveSent(sent) {
-  const current = new Map((await allPending()).map((rec) => [rec.key, rec]));
-  // Only drop an entry that is still exactly what was sent: a newer local edit
-  // may share the key (same `at`) but carry a different value. Values are
-  // compared structurally — a crop comes back from IndexedDB as a fresh
-  // object, so `===` would never match one and the entry would never leave.
-  const keys = sent
-    .filter((rec) => {
-      const now = current.get(rec.key);
-      return now && now.at === rec.at && sameValue(now.value, rec.value);
-    })
-    .map((rec) => rec.key);
-  if (!keys.length) return [];
+  if (!sent || !sent.length) return [];
   const db = await openDB();
   const tx = db.transaction(OUTBOX, 'readwrite');
-  const store = tx.objectStore(OUTBOX);
-  for (const key of keys) store.delete(key);
+  const outbox = tx.objectStore(OUTBOX);
+  const removed = [];
+  for (const rec of sent) {
+    const now = await one(outbox.get(rec.key));
+    if (now && now.at === rec.at && sameValue(now.value, rec.value)) {
+      outbox.delete(rec.key);
+      removed.push(rec);
+    }
+  }
   await done(tx);
-  return keys;
+  return removed;
 }

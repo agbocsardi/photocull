@@ -9,6 +9,11 @@ import PhotoCullImage
 // same quality (q95, docs §8). The ImageIO display helpers below stay on macOS.
 
 public enum ImagePipeline {
+    /// At most three full-resolution image-core decodes at once (~100–150 MB
+    /// each), shared by edited exports and phone previews so a Finalize
+    /// running beside a previewing phone cannot exhaust a small host.
+    static let renderSlots = DispatchSemaphore(value: 3)
+
     /// Read `src`, apply `quarterTurns`, then `tilt`, then `crop` (whichever are
     /// set), and write the core's JPEG to `dst`. When nothing is set, the file
     /// bytes are copied unchanged. This is the single edit pipeline the editor
@@ -36,15 +41,19 @@ public enum ImagePipeline {
                             $0.isFullFrame ? nil : Edit.Crop(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
                         })
         let rendered: Data
-        do { rendered = try ImageCore.render(source, edit: edit) }
-        catch { throw pipelineError("could not render \(src.path): \(error)") }
+        do {
+            renderSlots.wait()
+            defer { renderSlots.signal() }
+            rendered = try ImageCore.render(source, edit: edit)
+        } catch { throw pipelineError("could not render \(src.path): \(error)") }
         if requireMetadata, hasExifAPP1(source), !hasExifAPP1(rendered) {
             throw pipelineError("could not preserve EXIF metadata of \(src.path)")
         }
-        // Atomic = temp file + rename in the destination folder: a symlink
-        // planted at `dst` is replaced, never written through, and a failed
-        // write leaves no partial file (the old ImageIO writer behaved the same).
-        try rendered.write(to: dst, options: .atomic)
+        // Durable atomic write: temp file + fsync + rename + dir fsync in the
+        // destination folder so a symlink at `dst` is replaced and edited bytes
+        // are durable before Finalize trashes the original.
+        let parent = try FinalizeDirectory(dst.deletingLastPathComponent())
+        try parent.writeAtomic(dst.lastPathComponent, data: rendered, mode: 0o644, durable: true)
     }
 
     /// True when a JPEG stream carries an APP1 Exif segment (`FF E1` with the
@@ -331,8 +340,23 @@ public final class ImageCache: @unchecked Sendable {
         totalBytes = 0
     }
 
-    /// Cache key helper: "<path>|<maxPixel>".
-    public static func key(url: URL, maxPixel: Int) -> String { "\(url.path)|\(maxPixel)" }
+    /// Cache key helper: "<path>|<maxPixel>" plus file revision (inode, size,
+    /// mtime) when the file exists on disk so reusing an inbox path after
+    /// Finalize/Ingest never serves stale pixels from the previous capture.
+    public static func key(url: URL, maxPixel: Int) -> String {
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            #if canImport(Darwin)
+            let sec = st.st_mtimespec.tv_sec
+            let nsec = st.st_mtimespec.tv_nsec
+            #else
+            let sec = st.st_mtim.tv_sec
+            let nsec = st.st_mtim.tv_nsec
+            #endif
+            return "\(url.path)|\(maxPixel)|\(st.st_ino):\(st.st_size):\(sec).\(nsec)"
+        }
+        return "\(url.path)|\(maxPixel)"
+    }
 }
 
 #endif

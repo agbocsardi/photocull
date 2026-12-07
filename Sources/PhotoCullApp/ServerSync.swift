@@ -28,6 +28,9 @@ final class ServerSync: ObservableObject {
     private var queued = false
     private var ingesting = false
     private var generation: UInt64 = 0
+    /// Incremented whenever local edits, sidecar merges, or ingest invalidate
+    /// the current wipe badges so an in-flight pass cannot publish stale ones.
+    private var statusRevision: UInt64 = 0
 
     private var service: String? {
         switch LibraryMode.current {
@@ -112,6 +115,7 @@ final class ServerSync: ObservableObject {
     /// The server is the only source of truth, and only for the moment it
     /// answered, which is why nothing here keeps the old answer "just in case".
     func invalidateStatuses() {
+        statusRevision &+= 1
         statuses = []
         guard configured else { return }
         invalidateTask?.cancel()
@@ -127,7 +131,10 @@ final class ServerSync: ObservableObject {
         // Ingest is adding photos to session folders, so the last server
         // report no longer describes them: withhold "safe to wipe" until the
         // pass that runs afterwards reports again.
-        if active { statuses = [] }
+        if active {
+            statusRevision &+= 1
+            statuses = []
+        }
         if !active, queued {
             queued = false
             request()
@@ -141,6 +148,7 @@ final class ServerSync: ObservableObject {
         let server = self.server
         let token = self.token
         let gen = self.generation
+        let rev = self.statusRevision
         let report: @Sendable (String) async -> Void = { [weak self] text in
             guard !Task.isCancelled else { return }
             await self?.show(text, generation: gen)
@@ -157,7 +165,8 @@ final class ServerSync: ObservableObject {
             }
             let cancelled = Task.isCancelled
             await self?.finished(cancelled ? nil : summary,
-                                 sessions: cancelled ? [] : sessions, generation: gen)
+                                 sessions: cancelled ? [] : sessions,
+                                 generation: gen, statusRevision: rev)
         }
     }
 
@@ -165,10 +174,16 @@ final class ServerSync: ObservableObject {
         if configured, gen == generation, task?.isCancelled == false, text != status { status = text }
     }
 
-    private func finished(_ result: String?, sessions: [SyncSessionStatus], generation gen: UInt64) {
+    private func finished(_ result: String?, sessions: [SyncSessionStatus],
+                          generation gen: UInt64, statusRevision rev: UInt64) {
         task = nil
         if gen == generation {
-            statuses = sessions.sorted { $0.date > $1.date }
+            if rev == statusRevision {
+                statuses = sessions.sorted { $0.date > $1.date }
+            } else {
+                statuses = []
+                queued = true
+            }
         }
         if configured, gen == generation, let result, result != status { status = result }
         if queued {

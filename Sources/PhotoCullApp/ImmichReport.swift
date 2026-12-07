@@ -36,8 +36,12 @@ enum ImmichReport {
         #else
         text = (error as? ImmichArchive.Refusal)?.description ?? error.localizedDescription
         #endif
+        #if canImport(PhotoCullImmich)
+        return ImmichSecret.scrub(text, secret: secret)
+        #else
         guard !secret.isEmpty else { return text }
         return text.replacingOccurrences(of: secret, with: "••••")
+        #endif
     }
 
     /// What the pass needs to know about a failure. Anything the Immich client

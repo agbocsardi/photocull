@@ -244,11 +244,21 @@ final class ThumbnailStore: ObservableObject {
     private var announceScheduled = false
     private var failed: Set<String> = []
     private let maxPixel = 256
+    /// Resolved revision keys per URL, so filmstrip `body` passes never `lstat`.
+    /// Cleared with the cache whenever files move or the library changes.
+    private var keys: [URL: String] = [:]
 
     init(decode: @escaping (URL, Int) -> CGImage? = ImagePipeline.thumbnail) { self.decode = decode }
 
-    func thumbnail(for url: URL) -> CGImage? {
+    private func key(for url: URL) -> String {
+        if let key = keys[url] { return key }
         let key = ImageCache.key(url: url, maxPixel: maxPixel)
+        keys[url] = key
+        return key
+    }
+
+    func thumbnail(for url: URL) -> CGImage? {
+        let key = key(for: url)
         if let hit = cache.image(for: key) { return hit }
         guard !failed.contains(key), !queued.contains(key), inFlight[key] == nil else { return nil }
         // ponytail: pending URLs are O(requested session cells); bound only after tested visible-window admission.
@@ -289,17 +299,13 @@ final class ThumbnailStore: ObservableObject {
     }
 
     func cached(for url: URL) -> CGImage? {
-        cache.image(for: ImageCache.key(url: url, maxPixel: maxPixel))
+        cache.image(for: key(for: url))
     }
 
-    func isFailed(_ url: URL) -> Bool { failed.contains(ImageCache.key(url: url, maxPixel: maxPixel)) }
+    func isFailed(_ url: URL) -> Bool { failed.contains(key(for: url)) }
 
     func clear() {
-        epoch += 1; cache.clear(); failed.removeAll(); queue.removeAll(); queued.removeAll(); inFlight.removeAll()
+        epoch += 1; cache.clear(); keys.removeAll(); failed.removeAll(); queue.removeAll(); queued.removeAll(); inFlight.removeAll()
         generation += 1
     }
-}
-
-extension CGImage {
-    var nsImage: NSImage { NSImage(cgImage: self, size: NSSize(width: width, height: height)) }
 }

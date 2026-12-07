@@ -6,6 +6,7 @@ import Glibc
 #endif
 import PhotoCullCore
 import PhotoCullHost
+import PhotoCullImmich
 
 // ServeGate.swift — which library this host may serve, and the bearer token it
 // needs (docs/REMOTE-CULL.md §6).
@@ -158,24 +159,11 @@ enum ServeGate {
     /// no credentials, query, fragment or path, optionally ending in `/api`.
     /// The value is never echoed in an error, so a typed credential cannot leak.
     static func immichOrigin(_ raw: String) -> URL? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, var components = URLComponents(string: text),
-              let host = components.host, !host.isEmpty,
-              let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              components.user == nil, components.password == nil,
-              components.query == nil, components.fragment == nil,
-              components.port.map({ (1...65535).contains($0) }) ?? true,
-              ["", "/", "/api", "/api/"].contains(components.path) else { return nil }
-        components.scheme = scheme
-        components.path = ""
-        return components.url
+        ImmichOrigin.parse(raw)
     }
 
-    /// `::1` arrives without brackets from URLComponents; accept both spellings.
     static func isLoopback(_ host: String?) -> Bool {
-        guard let host else { return false }
-        return ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host.lowercased())
+        ImmichOrigin.isLoopback(host)
     }
 
     // MARK: - Token

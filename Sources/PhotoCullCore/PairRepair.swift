@@ -57,8 +57,14 @@ public enum PairRepair {
             for folder in folders where (try? folder.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
                 let date = folder.lastPathComponent
                 let names = Set(((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []))
-                let upper = Dictionary(uniqueKeysWithValues: names.map { ($0.uppercased(), $0) })
+                // Bucket by folded key so case-sensitive libraries with both A.JPG and a.jpg never trap.
+                let upper = Dictionary(grouping: names, by: { $0.uppercased() })
 
+                // Every RAW stem already present, whatever its RAW extension or
+                // whether it looks suffixed itself (`A_2.RAF` occupies `A_2`,
+                // the target of `A_2_3.RAF`).
+                let rawStems = Set(names.filter { rawExts.contains(($0 as NSString).pathExtension.uppercased()) }
+                    .map { ($0 as NSString).deletingPathExtension.uppercased() })
                 // Group RAW files by their unsuffixed stem.
                 var candidates: [String: [(String, String)]] = [:]  // stem -> [(fileName, ext)]
                 for name in names.sorted() {
@@ -74,8 +80,17 @@ public enum PairRepair {
                 }
 
                 for (base, files) in candidates.sorted(by: { $0.key < $1.key }) {
-                    let hasUnsuffixed = files.contains { splitSuffix(($0.0 as NSString).deletingPathExtension) == nil }
-                    let hasJPG = jpgExts.contains(where: { upper["\(base).\($0)"] != nil })
+                    let hasUnsuffixed = rawStems.contains(base)
+                    let hasJPG = jpgExts.contains(where: { !(upper["\(base).\($0)"] ?? []).isEmpty })
+                    let ambiguousCaseJPG = jpgExts.contains(where: { (upper["\(base).\($0)"] ?? []).count > 1 })
+
+                    // Count eligible suffixed RAWs targeting `base` before planning any rename.
+                    let eligibleCount = files.filter { (name, _) in
+                        let stem = (name as NSString).deletingPathExtension
+                        guard splitSuffix(stem) != nil else { return false }
+                        let hasOwnJPG = jpgExts.contains(where: { !(upper["\(stem.uppercased()).\($0)"] ?? []).isEmpty })
+                        return !hasOwnJPG && hasJPG && !hasUnsuffixed && !ambiguousCaseJPG
+                    }.count
 
                     for (name, ext) in files {
                         let stem = (name as NSString).deletingPathExtension
@@ -87,7 +102,7 @@ public enum PairRepair {
                             continue
                         }
                         // A JPG with the same suffixed stem means this RAW is a real pair.
-                        if jpgExts.contains(where: { upper["\(stem).\($0)"] != nil }) {
+                        if jpgExts.contains(where: { !(upper["\(stem.uppercased()).\($0)"] ?? []).isEmpty }) {
                             actions.append(RepairAction(kind: .alreadyPaired, date: date, from: from,
                                                         to: nil, note: "\(stem).JPG exists"))
                             continue
@@ -99,7 +114,17 @@ public enum PairRepair {
                         }
                         if hasUnsuffixed {
                             actions.append(RepairAction(kind: .ambiguous, date: date, from: from,
-                                                        to: nil, note: "\(base).\(ext) already exists"))
+                                                        to: nil, note: "a RAW named \(base) already exists"))
+                            continue
+                        }
+                        if ambiguousCaseJPG {
+                            actions.append(RepairAction(kind: .ambiguous, date: date, from: from,
+                                                        to: nil, note: "multiple case-folded \(base) JPGs exist"))
+                            continue
+                        }
+                        if eligibleCount > 1 {
+                            actions.append(RepairAction(kind: .ambiguous, date: date, from: from,
+                                                        to: nil, note: "multiple RAW candidates for \(base).JPG"))
                             continue
                         }
                         _ = split
@@ -129,12 +154,14 @@ public enum PairRepair {
                              logDirectory: URL? = nil) throws -> RepairReport {
         let report = plan(cfg: cfg, includeArchive: includeArchive)
         var done: [(from: String, to: String)] = []
+        defer {
+            if !done.isEmpty { try? writeLog(done, to: logDirectory) }
+        }
         for action in report.actions where action.kind == .renamed {
             guard let to = action.to else { continue }
             try FileManager.default.moveItem(at: action.from, to: to)
             done.append((action.from.path, to.path))
         }
-        if !done.isEmpty { try? writeLog(done, to: logDirectory) }
         return RepairReport(actions: report.actions, renamed: report.renamed,
                             unpaired: report.unpaired, ambiguous: report.ambiguous, applied: true)
     }

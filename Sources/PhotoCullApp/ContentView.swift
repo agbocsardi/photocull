@@ -49,9 +49,10 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            KeyMonitor.shared.handler = { [weak app] key in
-                guard let app else { return false }
-                return app.handle(key)
+            let appRef = app
+            KeyMonitor.shared.handler = { [weak appRef] key in
+                guard let appRef else { return false }
+                return appRef.handle(key)
             }
             KeyMonitor.shared.start()
             // `--crop` opens crop mode so the overlay can be inspected in a snapshot.

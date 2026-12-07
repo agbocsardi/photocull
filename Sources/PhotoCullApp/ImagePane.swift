@@ -69,10 +69,13 @@ struct ImagePane: View {
                             }
 
                             if app.cropMode {
+                                let cropAspectValue: Double? = app.cropAspect == .original
+                                    ? (cg.height > 0 ? Double(cg.width) / Double(cg.height) : nil)
+                                    : app.cropAspect.ratio
                                 CropOverlay(
                                     rect: $canvas.cropRect,
                                     imageRect: CGRect(origin: origin, size: shown),
-                                    aspect: app.cropAspect.ratio,
+                                    aspect: cropAspectValue,
                                     onAspectRequest: { app.applyAspect() },
                                     onInteract: {
                                         if app.tiltFocused {
@@ -95,8 +98,13 @@ struct ImagePane: View {
                             DragGesture(minimumDistance: 2)
                                 .onChanged { value in
                                     guard !app.cropMode else { return }
-                                    canvas.pan = CGSize(width: value.translation.width,
-                                                        height: value.translation.height)
+                                    let start = canvas.dragStartPan ?? canvas.pan
+                                    if canvas.dragStartPan == nil { canvas.dragStartPan = start }
+                                    canvas.pan = CGSize(width: start.width + value.translation.width,
+                                                        height: start.height + value.translation.height)
+                                }
+                                .onEnded { _ in
+                                    canvas.dragStartPan = nil
                                 }
                         )
                     }

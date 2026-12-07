@@ -15,23 +15,6 @@ struct KeyEvent {
     var isTab: Bool
     var isSpace: Bool
     var isDelete: Bool
-
-    /// The key as written in the help table, e.g. "j", "J", "Enter", "→".
-    var displayKey: String {
-        if isEscape { return "Esc" }
-        if isReturn { return "Enter" }
-        if isTab { return "Tab" }
-        if isSpace { return "Space" }
-        if isDelete { return "⌫" }
-        switch arrow {
-        case .up: return "↑"
-        case .down: return "↓"
-        case .left: return "←"
-        case .right: return "→"
-        case nil: break
-        }
-        return shift ? chars.uppercased() : chars
-    }
 }
 
 /// Installs a local NSEvent monitor and routes key presses to a handler.
@@ -41,8 +24,6 @@ final class KeyMonitor {
     static let shared = KeyMonitor()
 
     var handler: ((KeyEvent) -> Bool)?
-    /// When true, all keys are passed straight through (e.g. a sheet is up).
-    var suspended = false
     /// Every window hosting ContentView registers itself (see `CullWindowTag`).
     /// Keys typed in any other window (Settings, menu-bar panel) belong to that
     /// window's controls, not the cull keymap. Weak, and re-registered when a
@@ -66,7 +47,7 @@ final class KeyMonitor {
     }
 
     private func route(_ event: NSEvent) -> Bool {
-        guard !suspended, let handler else { return false }
+        guard let handler else { return false }
 
         // The cull keymap belongs to the cull window (and its sheets) only.
         // The Settings scene is a separate key window: keys pressed there —

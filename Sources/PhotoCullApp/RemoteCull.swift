@@ -5,15 +5,9 @@ import PhotoCullCore
 // RemoteCull.swift — the Mac host's "Cull from phone" model.
 //
 // The UI and the persisted pairing key live here; the HTTP server does not.
-// Wave 2 installs the real server through `hooks`:
-//
-//     RemoteCull.shared.hooks = .init(
-//         start: { port, token in try await PhotoCullServer.start(port: port, token: token) },
-//         stop:  { await PhotoCullServer.stop() })
-//     await RemoteCull.shared.resumeIfEnabled()   // once, at launch
-//
-// Until then the default hooks do nothing, so the panel builds and behaves but
-// reports serving without a listener behind it (only reachable from Settings).
+// `RemoteCullWiring` (PhotoCullApp.swift) installs the embedded
+// `CullServerHost` through `hooks` and calls `resumeIfEnabled()` once at
+// launch. Headless check builds keep the default no-op hooks.
 //
 // Everything here is scoped by `LibraryMode`: dev runs use the dev Keychain
 // service and the dev preferences suite, so they can never read or write the
@@ -168,8 +162,8 @@ final class RemoteCull: ObservableObject {
         holdsSleepAssertion = false
     }
 
-    /// Start on launch when the owner left this on. Wave 2 calls this once,
-    /// after installing real hooks; the default hooks stay off.
+    /// Start on launch when the owner left this on. `RemoteCullWiring` calls
+    /// this once, after installing the real hooks.
     func resumeIfEnabled() async {
         guard launchEnabled, !enabled, !busy, !token.isEmpty else { return }
         enabled = true
@@ -198,6 +192,10 @@ final class RemoteCull: ObservableObject {
             pairingNote = "Could not create a pairing key."
             return
         }
+        if RemoteTokenStore.persists && !fresh.saved {
+            pairingNote = "Pairing key could not be saved to your Keychain; kept the previous key."
+            return
+        }
         let wasServing = enabled
         if wasServing {
             await hooks.stop()
@@ -207,9 +205,7 @@ final class RemoteCull: ObservableObject {
         }
         token = fresh.token
         qrCache = nil
-        pairingNote = RemoteTokenStore.persists && !fresh.saved
-            ? "Pairing key could not be saved to your Keychain"
-            : nil
+        pairingNote = nil
         if wasServing {
             await beginServing()
         }

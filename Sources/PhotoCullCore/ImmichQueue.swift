@@ -150,7 +150,7 @@ public enum ImmichQueue {
             throw SyncError.failure("cannot create the Immich spool folder")
         }
         try spool.verifyVisible()
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: spool.url.path)) ?? []
+        let names = (try? spool.entryNames()) ?? []
         var swept = 0
         for name in names where name.hasPrefix(spoolEntryPrefix) {
             var info = stat()
@@ -288,7 +288,7 @@ public enum ImmichQueue {
         try folder.verifyVisible()
         let names: [String]
         do {
-            names = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
+            names = try folder.entryNames()
         } catch {
             throw SyncError.failure("cannot list the folder: \(error.localizedDescription)")
         }
@@ -342,7 +342,7 @@ public enum ImmichQueue {
         try dir.verifyVisible()
         let names: [String]
         do {
-            names = try FileManager.default.contentsOfDirectory(atPath: dir.url.path)
+            names = try dir.entryNames()
         } catch {
             throw SyncError.failure("cannot read \(dir.url.lastPathComponent)")
         }

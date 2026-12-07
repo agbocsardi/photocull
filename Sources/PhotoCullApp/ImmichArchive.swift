@@ -4,6 +4,9 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+#if canImport(PhotoCullImmich)
+import PhotoCullImmich
+#endif
 
 // ImmichArchive.swift — the Mac-side "send this finalized session's keepers to
 // Immich" pass (docs/REMOTE-CULL.md §10).
@@ -67,6 +70,9 @@ enum ImmichArchive {
     /// credentials, query, fragment or path. A trailing `/api` is accepted and
     /// dropped, the same normalization `ImmichClient` applies.
     static func origin(_ raw: String) -> URL? {
+        #if canImport(PhotoCullImmich)
+        return ImmichOrigin.parse(raw)
+        #else
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, var components = URLComponents(string: text),
               let host = components.host, !host.isEmpty,
@@ -79,13 +85,16 @@ enum ImmichArchive {
         components.scheme = scheme
         components.path = ""
         return components.url
+        #endif
     }
 
-    /// Whether `host` is this Mac. `::1` arrives without brackets from
-    /// URLComponents, but the bracketed spelling is accepted too.
     static func isLoopback(_ host: String?) -> Bool {
+        #if canImport(PhotoCullImmich)
+        return ImmichOrigin.isLoopback(host)
+        #else
         guard let host else { return false }
         return ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host.lowercased())
+        #endif
     }
 
     /// The upload gate for one mode. REAL has no host restriction (the owner's
@@ -280,8 +289,12 @@ enum ImmichArchive {
         case .transport, .unexpected:
             return false
         case .http(let status):
+            #if canImport(PhotoCullImmich)
+            return ImmichFailure.isTerminal(status: status)
+            #else
             guard (400..<500).contains(status) else { return false }
             return ![401, 403, 408, 429].contains(status)
+            #endif
         }
     }
 
@@ -314,6 +327,9 @@ enum ImmichArchive {
     /// `EIO`, `EACCES`) may clear, so it is not this. Opened `O_NOFOLLOW` like the
     /// server hand-off's probe before an upload: a planted symlink is refused.
     static func isPermanentlyUnreadable(_ file: URL) -> Bool {
+        #if canImport(PhotoCullImmich)
+        return ImmichSourceProbe.inspect(file) == .permanent
+        #else
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             switch errno {
@@ -325,6 +341,7 @@ enum ImmichArchive {
         var info = stat()
         guard fstat(fd, &info) == 0 else { return false }
         return info.st_mode & S_IFMT != S_IFREG
+        #endif
     }
 
     // MARK: - Upload

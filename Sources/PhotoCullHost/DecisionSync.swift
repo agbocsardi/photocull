@@ -57,7 +57,8 @@ extension SyncClient {
                                               type: "application/json", method: "POST")
                     sent = batch
                 } catch let issue as Issue where issue.statusCode == 400
-                    && hostAcceptsCropTilt && batch.contains(where: \.isCropOrTilt) {
+                    && hostAcceptsCropTilt && batch.contains(where: \.isCropOrTilt)
+                    && Self.rejectsCropTiltField(issue) {
                     // Older servers accept only `decision` and `rotation` (§7):
                     // drop `crop`/`tilt` for this pass and retry the batch with
                     // the two fields they know so the date still converges.
@@ -160,17 +161,24 @@ extension SyncClient {
         let local = try Session.load(folder: folder, strict: true)
         var changes: [PhotoCullCore.SessionChange] = []
         for photo in detail.photos where known.contains(photo.stem) {
-            if let at = photo.stamps?.decision, at > local.stamp(photo.stem, .decision) {
+            // Strictly newer moves; an equal non-zero stamp with a different
+            // value is offered too, and `Session.apply`'s deterministic
+            // tie-break decides, so both peers converge on one value.
+            func newer(_ at: Int64, _ field: SessionField) -> Bool {
+                let mine = local.stamp(photo.stem, field)
+                return at > mine || (at == mine && at > 0 && !Self.holds(Self.push(local, photo.stem, field), photo))
+            }
+            if let at = photo.stamps?.decision, newer(at, .decision) {
                 try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .decision,
                                      value: .decision(Self.decision(photo.decision)), at: at))
             }
-            if let at = photo.stamps?.rotation, at > local.stamp(photo.stem, .rotation) {
+            if let at = photo.stamps?.rotation, newer(at, .rotation) {
                 try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .rotation,
                                      value: .rotation(photo.rotation), at: at))
             }
-            if let at = photo.stamps?.crop, at > local.stamp(photo.stem, .crop) {
+            if let at = photo.stamps?.crop, newer(at, .crop) {
                 try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .crop,
                                      value: .crop(photo.crop.map {
@@ -178,7 +186,7 @@ extension SyncClient {
                                      }),
                                      at: at))
             }
-            if let at = photo.stamps?.tilt, at > local.stamp(photo.stem, .tilt) {
+            if let at = photo.stamps?.tilt, newer(at, .tilt) {
                 try checkClock(at, date: date, stem: photo.stem)
                 changes.append(.init(stem: photo.stem, field: .tilt,
                                      value: .tilt(photo.tilt), at: at))
@@ -216,33 +224,48 @@ extension SyncClient {
         let local = try Session.load(folder: folder, strict: true)
         var out: [Push] = []
         for photo in detail.photos where known.contains(photo.stem) {
-            let decision = local.stamp(photo.stem, .decision)
-            if decision > (photo.stamps?.decision ?? 0) {
-                out.append(Push(stem: photo.stem, field: "decision",
-                                value: .decision(Self.wire(local.get(photo.stem))), at: decision))
-            }
-            let rotation = local.stamp(photo.stem, .rotation)
-            if rotation > (photo.stamps?.rotation ?? 0) {
-                out.append(Push(stem: photo.stem, field: "rotation",
-                                value: .rotation(local.quarterTurns(for: photo.stem)), at: rotation))
-            }
-            let crop = local.stamp(photo.stem, .crop)
-            if crop > (photo.stamps?.crop ?? 0) {
-                let normalized = Session.normalizedCrop(local.crop(for: photo.stem))
-                out.append(Push(stem: photo.stem, field: "crop",
-                                value: .crop(normalized.map {
-                                    PhotoCullServer.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
-                                }),
-                                at: crop))
-            }
-            let tilt = local.stamp(photo.stem, .tilt)
-            if tilt > (photo.stamps?.tilt ?? 0) {
-                out.append(Push(stem: photo.stem, field: "tilt",
-                                value: .tilt(Session.normalizedTilt(local.tilt(for: photo.stem))),
-                                at: tilt))
+            let theirs: [SessionField: Int64] = [.decision: photo.stamps?.decision ?? 0,
+                                                 .rotation: photo.stamps?.rotation ?? 0,
+                                                 .crop: photo.stamps?.crop ?? 0,
+                                                 .tilt: photo.stamps?.tilt ?? 0]
+            for field in [SessionField.decision, .rotation, .crop, .tilt] {
+                let push = Self.push(local, photo.stem, field)
+                let server = theirs[field] ?? 0
+                // Equal non-zero stamps with differing values go too: the
+                // pull before this already adopted the server's value when it
+                // wins the tie-break, so what is left here wins on the host.
+                if push.at > server || (push.at == server && push.at > 0 && !Self.holds(push, photo)) {
+                    out.append(push)
+                }
             }
         }
         return out
+    }
+
+    /// The local value and stamp of one field, in wire form.
+    private static func push(_ local: Session, _ stem: String, _ field: SessionField) -> Push {
+        let at = local.stamp(stem, field)
+        switch field {
+        case .decision:
+            return Push(stem: stem, field: "decision", value: .decision(wire(local.get(stem))), at: at)
+        case .rotation:
+            return Push(stem: stem, field: "rotation", value: .rotation(local.quarterTurns(for: stem)), at: at)
+        case .crop:
+            let normalized = Session.normalizedCrop(local.crop(for: stem))
+            return Push(stem: stem, field: "crop",
+                        value: .crop(normalized.map { PhotoCullServer.CropRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h) }),
+                        at: at)
+        case .tilt:
+            return Push(stem: stem, field: "tilt", value: .tilt(Session.normalizedTilt(local.tilt(for: stem))), at: at)
+        }
+    }
+
+    /// An older host's decoder rejects the unknown `crop`/`tilt` field name
+    /// itself ("Cannot initialize Field from invalid String value crop"). Any
+    /// other 400 — a bad value, a missing key — is a real error and is thrown.
+    private static func rejectsCropTiltField(_ issue: Issue) -> Bool {
+        let message = issue.message
+        return message.contains("Field") && (message.contains("crop") || message.contains("tilt"))
     }
 
     /// Record the host's stamp for every pushed field it reports with the value
@@ -270,7 +293,7 @@ extension SyncClient {
         // next pass pushes the field again. Values do not change, so this is a
         // stamp notice, not a change notice.
         guard !adopted.isEmpty else { return }
-        NotificationCenter.default.post(name: RemoteSessionNotice.applied, object: nil,
+        NotificationCenter.default.post(name: RemoteSessionNotice.aligned, object: nil,
                                         userInfo: [RemoteSessionNotice.dateKey: date,
                                                    RemoteSessionNotice.alignedStampsKey: adopted])
     }
