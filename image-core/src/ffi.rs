@@ -36,6 +36,12 @@ pub struct PcEdit {
     pub crop_h: f64,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<PcProbe>() == 20);
+    assert!(std::mem::size_of::<PcEdit>() == 56);
+    assert!(std::mem::offset_of!(PcEdit, crop_x) == 24);
+};
+
 fn code(e: Error) -> i32 {
     e as i32
 }

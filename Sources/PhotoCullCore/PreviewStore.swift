@@ -529,7 +529,8 @@ public enum PreviewStore {
               let recorded = String(data: stampData, encoding: .utf8) else { return nil }
         let parsed = parseStamp(recorded, expected: expected)
         guard parsed.matched else { return nil }
-        guard let jpeg = try readRegularFile(in: dir, name: previewName, maxBytes: SyncStore.maxPreviewBytes) else {
+        guard let jpeg = try readRegularFile(in: dir, name: previewName, maxBytes: SyncStore.maxPreviewBytes),
+              jpeg.count >= 4, jpeg[0] == 0xFF, jpeg[1] == 0xD8 else {
             return nil
         }
         let etag = parsed.contentTag.map { "\(expected.etag)-\($0)" } ?? expected.etag

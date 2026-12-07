@@ -65,7 +65,7 @@ func finalizePOSIX(_ action: String, code: Int32 = errno) -> Error {
             userInfo: [NSLocalizedDescriptionKey: "\(action): \(String(cString: strerror(code)))"])
 }
 
-struct FinalizeIdentity: Codable, Equatable {
+package struct FinalizeIdentity: Codable, Equatable, Sendable {
     let device: Int32, inode: UInt64, type: UInt16, size: Int64, seconds: Int64, nanos: Int64
     init(_ st: stat) {
         #if canImport(Darwin)
@@ -345,12 +345,42 @@ package struct FinalizeEditedKeeper: Sendable, Equatable {
     }
 }
 
+/// Snapshot of reviewed session decisions and file identities captured when a
+/// Finalize confirmation sheet is prepared, verified under the session lock
+/// before any file moves.
+package struct FinalizeConsentSnapshot: Sendable, Equatable {
+    package let date: String
+    package let decisions: [String: Decision]
+    package let fileIdentities: [String: FinalizeIdentity]
+
+    package init(date: String, decisions: [String: Decision], fileIdentities: [String: FinalizeIdentity]) {
+        self.date = date
+        self.decisions = decisions
+        self.fileIdentities = fileIdentities
+    }
+
+    package func matches(_ preparation: FinalizePreparation) -> Bool {
+        guard date == preparation.date,
+              fileIdentities == preparation.identities else { return false }
+        let currentStems = Set(preparation.stems)
+        guard currentStems == Set(decisions.keys) else { return false }
+        for stem in currentStems {
+            if decisions[stem] != preparation.session.get(stem) { return false }
+        }
+        return true
+    }
+}
+
 /// Everything the session holds, captured under the session lock and before any
 /// destination exists. Handed to `FinalizeHooks.prepare` so a host can refuse a
 /// session without moving a byte (`docs/REMOTE-CULL.md` §8).
 package struct FinalizePreparation {
+    /// Session date folder name.
+    package let date: String
     /// The sidecar as Finalize read it.
     package let session: Session
+    /// Every scanned source file identity (JPGs, RAWs, orphans) keyed by filename.
+    package let identities: [String: FinalizeIdentity]
     /// Every JPG pair on disk in this session folder (uppercased stem and source
     /// JPG path). Uses plain value fields so `FinalizeSafety.swift` stays
     /// standalone for focused check builds.

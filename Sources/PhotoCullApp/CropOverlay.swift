@@ -171,22 +171,51 @@ struct CropOverlay: View {
             switch dragState.handle {
             case .top, .bottom:
                 w = h * lock
-                x = start.x + (start.w - w) / 2
             case .left, .right:
                 h = w / lock
-                y = start.y + (start.h - h) / 2
-            case .topLeft, .topRight:
-                h = w / lock
-                y = start.y + start.h - h  // keep the opposite edge anchored
             default:
                 h = w / lock
             }
-        }
+            // Clamp coupled dimensions together so dragging past a frame boundary
+            // never breaks the locked aspect ratio.
+            let maxW = min(1.0, lock)
+            let maxH = maxW / lock
+            let minW = max(minSize, minSize * lock)
+            let minH = minW / lock
+            w = min(max(w, min(minW, maxW)), maxW)
+            h = min(max(w / lock, min(minH, maxH)), maxH)
+            w = h * lock
 
-        w = max(minSize, w)
-        h = max(minSize, h)
-        if w > 1 { w = 1 }
-        if h > 1 { h = 1 }
+            switch dragState.handle {
+            case .top:
+                x = start.x + (start.w - w) / 2
+                y = start.y + start.h - h
+            case .bottom:
+                x = start.x + (start.w - w) / 2
+                y = start.y
+            case .left:
+                x = start.x + start.w - w
+                y = start.y + (start.h - h) / 2
+            case .right:
+                x = start.x
+                y = start.y + (start.h - h) / 2
+            case .topLeft:
+                x = start.x + start.w - w
+                y = start.y + start.h - h
+            case .topRight:
+                x = start.x
+                y = start.y + start.h - h
+            case .bottomLeft:
+                x = start.x + start.w - w
+                y = start.y
+            default:
+                x = start.x
+                y = start.y
+            }
+        } else {
+            w = min(max(minSize, w), 1)
+            h = min(max(minSize, h), 1)
+        }
         x = min(max(0, x), 1 - w)
         y = min(max(0, y), 1 - h)
 

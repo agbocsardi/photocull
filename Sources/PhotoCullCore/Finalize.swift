@@ -57,22 +57,39 @@ public struct FinalizeResult: Sendable, Equatable {
 
 public enum Finalize {
     public static func summary(cfg: PCConfig, date: String) throws -> FinalizeStats {
+        try summarySnapshot(cfg: cfg, date: date).stats
+    }
+
+    package static func summarySnapshot(cfg: PCConfig, date: String) throws -> (stats: FinalizeStats, snapshot: FinalizeConsentSnapshot) {
         let input = try FinalizeDirectory(inboxFolder(cfg: cfg, date: date))
         let sidecar = try FinalizeSidecar.capture(input)
         let session = try sidecar.session()
         try input.verifyVisible()
-        let (pairs, _) = try FilePairs.scan(folder: input.url, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
+        let (pairs, orphans) = try FilePairs.scan(folder: input.url, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
+        let sources = pairs.flatMap { [$0.jpg] + ($0.raw.map { [$0] } ?? []) } + orphans
+        let identities = try sources.reduce(into: [String: FinalizeIdentity]()) {
+            $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
+        }
         try sidecar.verify(input)
         var keep = 0, reject = 0, undecided = 0, keepRAW = 0, rejectRAW = 0
+        var decisions: [String: Decision] = [:]
         for pair in pairs {
-            switch session.get(pair.stem) {
+            let d = session.get(pair.stem)
+            decisions[pair.stem] = d
+            switch d {
             case .keep: keep += 1; if pair.hasRAW { keepRAW += 1 }
             case .reject: reject += 1; if pair.hasRAW { rejectRAW += 1 }
             case .undecided: undecided += 1
             }
         }
-        return FinalizeStats(date: date, keep: keep, reject: reject, undecided: undecided,
-                             keepRAW: keepRAW, rejectRAW: rejectRAW)
+        for raw in orphans {
+            let s = stem(of: raw)
+            if decisions[s] == nil { decisions[s] = session.get(s) }
+        }
+        let stats = FinalizeStats(date: date, keep: keep, reject: reject, undecided: undecided,
+                                  keepRAW: keepRAW, rejectRAW: rejectRAW)
+        let snapshot = FinalizeConsentSnapshot(date: date, decisions: decisions, fileIdentities: identities)
+        return (stats, snapshot)
     }
 
     @discardableResult
@@ -108,7 +125,7 @@ public enum Finalize {
         }
         guard errno == ENOENT else { throw finalizePOSIX("inspect recovery record") }
         try input.verifyVisible()
-        let leftovers = try FileManager.default.contentsOfDirectory(atPath: input.url.path)
+        let leftovers = try input.entryNames()
             .filter { $0.hasPrefix(".photocull-claims-") }
         guard leftovers.isEmpty else {
             throw FinalizeSafetyError("Manual recovery required; retained claims in \(input.currentPath): \(leftovers.joined(separator: ", "))")
@@ -140,7 +157,9 @@ public enum Finalize {
             rejectOrphans && session.get(stem(of: raw)) == .reject
         }
         let preparation = FinalizePreparation(
+            date: date,
             session: session,
+            identities: identities,
             jpgPairs: pairs.map { ($0.stem, $0.jpg) },
             stems: pairs.map(\.stem) + orphans.map(stem(of:)),
             rejectedNames: pairs.filter { session.get($0.stem) == .reject }
@@ -149,20 +168,38 @@ public enum Finalize {
             editedKeepers: pairs.filter { editedStems.contains($0.stem) }
                 .map { FinalizeEditedKeeper(stem: $0.stem, jpg: $0.jpg.lastPathComponent) })
         try hooks.prepare?(preparation)
-        let archiveURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)).appendingPathComponent(date))
-        let dumpURL = canonical(dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date))
-        try validateOutputs(input: input.url, outputs: dump ? [archiveURL, dumpURL] : [archiveURL])
+        let archiveRootURL = canonical(URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive)))
+        let dumpTarget = dumpOverride ?? URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.dump)).appendingPathComponent(date)
+        let dumpRootURL = canonical(dumpTarget.deletingLastPathComponent())
+        let dumpChildName = dumpTarget.lastPathComponent
+        try FinalizeDirectory.basename(dumpChildName)
+        let plannedArchiveURL = archiveRootURL.appendingPathComponent(date)
+        let plannedDumpURL = dumpRootURL.appendingPathComponent(dumpChildName)
+        try validateOutputs(input: input.url, outputs: dump ? [plannedArchiveURL, plannedDumpURL] : [plannedArchiveURL])
         let fm = FileManager.default
-        try fm.createDirectory(at: archiveURL, withIntermediateDirectories: true)
-        if dump { try fm.createDirectory(at: dumpURL, withIntermediateDirectories: true) }
-        let archive = try FinalizeDirectory(archiveURL)
-        let output = dump ? try FinalizeDirectory(dumpURL) : nil
+        if !fm.fileExists(atPath: archiveRootURL.path) {
+            try fm.createDirectory(at: archiveRootURL, withIntermediateDirectories: true)
+        }
+        let archiveRoot = try FinalizeDirectory(archiveRootURL)
+        let archive = try archiveRoot.ensureChildDirectory(date)
+        let output: FinalizeDirectory?
+        if dump {
+            if !fm.fileExists(atPath: dumpRootURL.path) {
+                try fm.createDirectory(at: dumpRootURL, withIntermediateDirectories: true)
+            }
+            let dumpRoot = try FinalizeDirectory(dumpRootURL)
+            output = try dumpRoot.ensureChildDirectory(dumpChildName)
+        } else {
+            output = nil
+        }
+        let archiveURL = archive.url
+        let dumpURL = output?.url ?? plannedDumpURL
         try validateOutputs(input: input.url, outputs: dump ? [archive.url, output!.url] : [archive.url])
 
         // Phase 1: one destination inventory and pair-consistent in-run reservations.
         var reservations = Set<String>(), inventoried = Set<String>()
-        for dir in dump ? [archiveURL, dumpURL] : [archiveURL] {
-            if inventoried.insert(dir.path).inserted { reservations.formUnion(try destinationReservations(in: dir)) }
+        for dir in dump ? [archive, output!] : [archive] {
+            if inventoried.insert(dir.url.path).inserted { reservations.formUnion(try destinationReservations(in: dir)) }
         }
         var plans: [Plan] = [], jobs: [ExportJob] = []
         for pair in pairs {
@@ -473,9 +510,13 @@ public enum Finalize {
         let turns: Int
     }
     private static func edit(in session: Session, stem: String) -> Edit? {
-        let crop = session.crop(for: stem), tilt = session.tilt(for: stem), turns = session.quarterTurns(for: stem)
-        guard !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0 else { return nil }
-        return Edit(crop: crop, tilt: tilt, turns: turns)
+        let crop = session.crop(for: stem)
+        let rawTilt = session.tilt(for: stem)
+        let tilt = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
+        let effectiveTilt = abs(tilt) >= 0.05 ? tilt : 0
+        let turns = ((session.quarterTurns(for: stem) % 4) + 4) % 4
+        guard !(crop?.isFullFrame ?? true) || effectiveTilt != 0 || turns != 0 else { return nil }
+        return Edit(crop: crop, tilt: effectiveTilt, turns: turns)
     }
 
     /// Keeps the original's modification time on its rendered replacement, so
@@ -510,6 +551,12 @@ public enum Finalize {
         let input = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard input >= 0 else { throw finalizePOSIX("open \(source.path)") }
         defer { close(input) }
+        var opened = stat()
+        guard fstat(input, &opened) == 0,
+              opened.st_mode & S_IFMT == S_IFREG,
+              FinalizeIdentity(st).sameObject(FinalizeIdentity(opened)) else {
+            throw FinalizeSafetyError("Source changed or not a regular file: \(source.path)")
+        }
         let output = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard output >= 0 else { throw finalizePOSIX("create \(destination.path)") }
         var complete = false
@@ -522,16 +569,11 @@ public enum Finalize {
             let n = read(input, &buffer, buffer.count)
             if n < 0 { if errno == EINTR { continue }; throw finalizePOSIX("read \(source.path)") }
             if n == 0 { break }
-            var offset = 0
-            while offset < n {
-                let written = buffer.withUnsafeBytes {
-                    write(output, $0.baseAddress!.advanced(by: offset), n - offset)
-                }
-                if written < 0 { if errno == EINTR { continue }; throw finalizePOSIX("write \(destination.path)") }
-                offset += written
+            try buffer.withUnsafeBytes { raw in
+                try PosixIO.writeAll(fd: output, bytes: UnsafeRawBufferPointer(rebasing: raw.prefix(n)), action: destination.path)
             }
         }
-        guard fsync(output) == 0 else { throw finalizePOSIX("sync \(destination.path)") }
+        try PosixIO.fsyncFD(output, action: destination.path)
         complete = true
     }
 
@@ -549,11 +591,12 @@ public enum Finalize {
             let copy = try archive.privateDirectory(".photocull-stage-")
             defer { try? copy.unlink("copy"); try? archive.removeEmptyChild(copy, requireVisible: false) }
             try hooks.boundary?("archiveEditCopy", destination)
-            try FileManager.default.copyItem(at: stage.url.appendingPathComponent(name),
-                                             to: copy.url.appendingPathComponent("copy"))
+            try copyRegularFile(stage.url.appendingPathComponent(name),
+                                to: copy.url.appendingPathComponent("copy"))
             try setModificationTime(modificationTime, on: copy.url.appendingPathComponent("copy"))
             try copy.verifyVisible(); try archive.verifyVisible()
             try copy.move("copy", to: archive, name: destination.lastPathComponent)
+            try PosixIO.fsyncFD(archive.fd, action: "archive directory \(archive.currentPath)")
             try stage.unlink(name)
         }
     }
@@ -561,7 +604,7 @@ public enum Finalize {
     /// Unlinks every entry of Finalize's own staging folder, then the folder.
     private static func emptyDirectory(_ directory: FinalizeDirectory, in parent: FinalizeDirectory,
                                        requireVisible: Bool = true) {
-        if let names = try? FileManager.default.contentsOfDirectory(atPath: directory.url.path) {
+        if let names = try? directory.entryNames() {
             for name in names { try? directory.unlink(name) }
         }
         try? parent.removeEmptyChild(directory, requireVisible: requireVisible)
@@ -606,7 +649,9 @@ public enum Finalize {
         try hooks.boundary?("copy", stage.url.appendingPathComponent("copy"))
         try verifyOwned(src, claims: claims, input: input, expected: expected)
         try output.verifyVisible(); try stage.verifyVisible()
-        try FileManager.default.copyItem(at: claims.url.appendingPathComponent(src.lastPathComponent), to: stage.url.appendingPathComponent("copy"))
+        try copyRegularFile(claims.url.appendingPathComponent(src.lastPathComponent),
+                            to: stage.url.appendingPathComponent("copy"))
+        try setModificationTime(expected, on: stage.url.appendingPathComponent("copy"))
         try verifyOwned(src, claims: claims, input: input, expected: expected)
         let copied = try stage.readIdentity("copy")
         guard copied.size == expected.size else { throw FinalizeSafetyError("Incomplete claimed copy") }
@@ -614,6 +659,7 @@ public enum Finalize {
         try verifyOwned(src, claims: claims, input: input, expected: expected)
         try stage.verifyVisible(); try output.verifyVisible()
         try stage.move("copy", to: output, name: destination.lastPathComponent)
+        try PosixIO.fsyncFD(output.fd, action: "output directory \(output.currentPath)")
     }
     private static func archiveClaimed(_ src: URL, to output: FinalizeDirectory, destination: URL,
                                        claims: FinalizeDirectory, input: FinalizeDirectory,
@@ -923,8 +969,8 @@ public enum Finalize {
     private static func stem(of url: URL) -> String {
         url.deletingPathExtension().lastPathComponent.uppercased()
     }
-    private static func destinationReservations(in dir: URL) throws -> Set<String> {
-        Set(try FileManager.default.contentsOfDirectory(atPath: dir.path).map { reservationKey(for: dir.appendingPathComponent($0)) })
+    private static func destinationReservations(in dir: FinalizeDirectory) throws -> Set<String> {
+        Set(try dir.entryNames().map { reservationKey(for: dir.url.appendingPathComponent($0)) })
     }
     /// Plans one destination. With `strict` (opt-in, server hosts) a name that
     /// is already in the inventory is refused instead of suffixed.
@@ -976,7 +1022,7 @@ public enum Finalize {
         }
     }
     static func collisionFreeDestination(for src: URL, in dir: URL) -> URL {
-        var reservations = (try? destinationReservations(in: dir)) ?? []
+        var reservations = (try? FinalizeDirectory(dir)).flatMap { try? destinationReservations(in: $0) } ?? []
         return reserveDestination(for: src, in: dir, reservations: &reservations)
     }
 }

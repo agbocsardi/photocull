@@ -51,7 +51,11 @@ final class ImmichHandoff: @unchecked Sendable {
     private let stream: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
     private let log: (String) -> Void
+    private let stateLock = NSLock()
     private var task: Task<Void, Never>?
+    /// Dates whose post-Finalize enqueue failed (e.g. disk full); reported in
+    /// `/api/health` failed count so silent loss is surfaced.
+    private var unqueuedDates: Set<String> = []
 
     init(cfg: PCConfig, target: ServeGate.ImmichTarget, log: @escaping (String) -> Void) throws {
         self.cfg = cfg
@@ -72,6 +76,8 @@ final class ImmichHandoff: @unchecked Sendable {
 
     /// Starts the worker and resumes every date the last run left pending.
     func start() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         guard task == nil else { return }
         signal.yield()
         task = Task { [weak self] in await self?.run() }
@@ -80,8 +86,11 @@ final class ImmichHandoff: @unchecked Sendable {
     /// Stops uploading: the pass and any in-flight transfer are cancelled, and
     /// a half-content spool folder is left for the next startup's sweep.
     func stop() {
-        task?.cancel()
+        stateLock.lock()
+        let active = task
         task = nil
+        stateLock.unlock()
+        active?.cancel()
         signal.finish()
     }
 
@@ -90,8 +99,20 @@ final class ImmichHandoff: @unchecked Sendable {
     func enqueue(_ date: String) {
         do {
             try ImmichQueue.enqueue(cfg: cfg, date: date)
+            stateLock.lock()
+            unqueuedDates.remove(date)
+            stateLock.unlock()
         } catch {
-            log("immich: could not queue \(date): \(describe(error))")
+            let reason = describe(error)
+            log("immich: could not queue \(date): \(reason)")
+            // Record the failure visibly in health even if writing a failed/
+            // marker also fails (e.g. ENOSPC).
+            let wroteFailed = (try? ImmichQueue.fail(cfg: cfg, date: date, reason: "could not queue: \(reason)")) != nil
+            if !wroteFailed {
+                stateLock.lock()
+                unqueuedDates.insert(date)
+                stateLock.unlock()
+            }
             return
         }
         log("immich: queued \(date)")
@@ -100,7 +121,10 @@ final class ImmichHandoff: @unchecked Sendable {
 
     func health() -> ImmichHealth {
         let counts = ImmichQueue.counts(cfg: cfg)
-        return ImmichHealth(pending: counts.pending, failed: counts.failed)
+        stateLock.lock()
+        let unqueued = unqueuedDates.count
+        stateLock.unlock()
+        return ImmichHealth(pending: counts.pending, failed: counts.failed + unqueued)
     }
 
     // MARK: - Worker
@@ -121,13 +145,13 @@ final class ImmichHandoff: @unchecked Sendable {
 
     private func run() async {
         var backoff = Self.retryBase
+        var events = stream.makeAsyncIterator()
         while !Task.isCancelled {
             switch await pass() {
             case .idle:
                 backoff = Self.retryBase
                 // Coalesced enqueue signals: a date queued during the pass is
                 // buffered here, so the worker never sleeps through it.
-                var events = stream.makeAsyncIterator()
                 _ = await events.next()
             case .retry:
                 log("immich: retrying in \(Int(backoff))s")
@@ -251,6 +275,10 @@ final class ImmichHandoff: @unchecked Sendable {
                 created = originalStamp
                 modified = originalStamp
                 substituted.insert(item.deviceAssetId)
+                // Pin the fallback decision before uploading so a crash or
+                // cancellation right after Immich accepts the original cannot
+                // re-upload the render as a second JPG on the next pass.
+                dropRender(of: item, date: date)
             } else if item.kind == .edit {
                 // Defensive: `ImmichQueue.uploads` only makes a render item with
                 // the archived JPG it stands in for on it, so there is nothing to
@@ -412,8 +440,7 @@ final class ImmichHandoff: @unchecked Sendable {
         case .transport, .unexpectedResponse:
             return false
         case .http(let status, _):
-            guard (400..<500).contains(status) else { return false }
-            return ![401, 403, 408, 429].contains(status)
+            return ImmichFailure.isTerminal(status: status)
         }
     }
 
@@ -431,51 +458,13 @@ final class ImmichHandoff: @unchecked Sendable {
         return Self.scrub(text, secret: secret)
     }
 
-    /// `text` with every occurrence of the API key replaced, like the Mac's
-    /// `ImmichReport.text`: a rejected key echoed back in an Immich error body
-    /// must not reach a log line or a failed record.
     private static func scrub(_ text: String, secret: String) -> String {
-        guard !secret.isEmpty else { return text }
-        return text.replacingOccurrences(of: secret, with: "••••")
+        ImmichSecret.scrub(text, secret: secret)
     }
 
-    /// How a source opens right now, and — when it does not — whether the next
-    /// pass could still succeed (§9's rule for a source).
-    ///
-    /// The descriptor is opened with `O_NOFOLLOW`, so a symlink (or anything but
-    /// a regular file) is refused, and the same open proves the archive original
-    /// (or the render) is readable before the client streams it.
-    private enum SourceState: Equatable {
-        /// Opened, and a regular file, with its modification time.
-        case readable(Date)
-        /// `ENOENT`, `ELOOP`, `ENOTDIR`, or an entry that is not a regular file:
-        /// no later pass can read it.
-        case permanent
-        /// Any other open failure (`EMFILE`, `EIO`, `EACCES`…) or a `fstat` that
-        /// failed: the file may be readable next time.
-        case transient
-    }
+    private typealias SourceState = ImmichSourceProbe.State
 
     private static func inspect(_ file: URL) -> SourceState {
-        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            switch errno {
-            case ENOENT, ELOOP, ENOTDIR: return .permanent
-            default: return .transient
-            }
-        }
-        defer { close(fd) }
-        var info = stat()
-        // A descriptor that just opened and still cannot be stat'ed is a local
-        // problem another pass can clear; it is not "this file is gone".
-        guard fstat(fd, &info) == 0 else { return .transient }
-        guard info.st_mode & S_IFMT == S_IFREG else { return .permanent }
-        #if canImport(Darwin)
-        return .readable(Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
-            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000))
-        #else
-        return .readable(Date(timeIntervalSince1970: TimeInterval(info.st_mtim.tv_sec)
-            + TimeInterval(info.st_mtim.tv_nsec) / 1_000_000_000))
-        #endif
+        ImmichSourceProbe.inspect(file)
     }
 }

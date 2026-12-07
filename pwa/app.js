@@ -13,6 +13,7 @@ import {
   normalizeTilt,
   resizedCrop,
   sameCrop,
+  sameValue,
 } from './crop.js';
 import * as store from './store.js';
 import { Sync } from './sync.js';
@@ -22,6 +23,7 @@ const SWIPE_NAV = 64; // px of vertical travel to move to the next photo
 
 const state = {
   token: null,
+  authGen: 0,
   api: null,
   sync: null,
   hostName: '',
@@ -32,23 +34,30 @@ const state = {
 
   sessions: [],
   date: null,
-  session: null, // { date, rev, photos: [{ stem, hasRaw, preview, decision, rotation }] }
+  serverSession: null, // authoritative server body before optimistic overlay
+  session: null, // projected { date, rev, photos: [...] }
+  sessionClosed: false, // true after terminal 404 or 409 finalized
   stem: null,
   filter: 'all',
 
-  pending: new Map(), // "STEM|field" -> value, for the open session
+  pending: new Map(), // JSON([stem, field]) -> { value, at }, for the open session
   lastAt: new Map(), // store key -> highest `at` used (keeps stamps monotonic)
   syncStatus: { pending: 0, offline: false, limited: false },
 
   cropMode: false,
-  draft: null, // { stem, crop, tilt, aspect } while crop mode is open
+  draft: null, // { stem, crop, tilt, aspect, baseCrop, baseTilt, baseRotation }
   layout: null, // crop.js layoutFrame of the photo on screen, in CSS px
+  previewFailedUrl: null,
 
   pollTimer: 0,
   polling: false,
   pushedCull: false,
   unreachable: false,
 };
+
+function pendingKey(stem, field) {
+  return JSON.stringify([stem, field]);
+}
 
 const el = {};
 const views = {};
@@ -175,49 +184,82 @@ function takeTokenFromHash() {
 }
 
 async function startWithToken(token) {
+  state.sync?.dispose();
+  const authGen = ++state.authGen;
   state.token = token;
   state.api = new Api(token);
   state.sync = new Sync({
     api: state.api,
     seq: () => ++state.fetchSeq,
     onStatus: setSyncStatus,
-    onSession: adoptFromSync,
-    onAuthError: () => unpair({ revoked: true }),
+    onSession: (date, body, removed, seq) => {
+      if (authGen !== state.authGen) return;
+      adoptFromSync(date, body, removed, seq);
+    },
+    onAuthError: () => {
+      if (authGen !== state.authGen) return;
+      unpair({ revoked: true, expectedToken: token });
+    },
     onDropped: (info) => {
-      dropPendingKeys(info.removed);
+      if (authGen !== state.authGen) return;
+      dropPendingRecords(info.removed);
+      if (info.finalized && state.view === 'cull' && state.date === info.date) {
+        markSessionClosed('This session was finalized.');
+      }
       toast(`Couldn’t sync ${info.count} change${info.count === 1 ? '' : 's'} (${info.message})`);
-      if (state.view === 'cull' && state.date === info.date) pollOnce();
+      if (state.view === 'cull' && state.date === info.date && !info.finalized) pollOnce();
+    },
+    onPeerSync: (records) => {
+      if (authGen !== state.authGen) return;
+      dropPendingRecords(records);
     },
   });
   postTokenToWorker(token);
-  await state.sync.refresh();
+  const count = await state.sync.refresh();
+  if (count > 0) state.sync.kick();
 
   try {
     const health = await state.api.health();
+    if (authGen !== state.authGen) return;
     state.hostName = (health && health.name) || '';
     el.hostName.textContent = state.hostName;
     el.hostName.title = state.hostName;
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true });
+    if (authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) {
+      return unpair({ revoked: true, expectedToken: token });
+    }
     /* unreachable host: the session list shows the error */
   }
 }
 
-async function unpair({ revoked = false } = {}) {
+async function unpair({ revoked = false, expectedToken = null } = {}) {
+  state.authGen += 1;
+  state.serial += 1;
   stopPoll();
+  cancelStageDrag();
   closeCropEditor();
+  state.sync?.dispose();
+  state.sync = null;
   state.token = null;
   state.api = null;
+  state.serverSession = null;
   state.session = null;
+  state.sessionClosed = false;
   state.stem = null;
   state.sessions = [];
   state.date = null;
+  state.pending.clear();
   try {
-    await store.clearToken();
+    if (expectedToken != null) await store.clearTokenIfMatches(expectedToken);
+    else await store.clearToken();
   } catch {
     /* ignore */
   }
   postTokenToWorker(null);
+  if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: 'clearPreviews' });
+  }
   showPairing({ revoked });
 }
 
@@ -283,8 +325,12 @@ async function render() {
 // ------------------------------------------------------------ session list
 
 async function showSessions() {
+  state.serial += 1;
+  cancelStageDrag();
   state.view = 'sessions';
+  state.serverSession = null;
   state.session = null;
+  state.sessionClosed = false;
   stopPoll();
   setView('sessions');
   await loadSessions();
@@ -396,9 +442,13 @@ async function openSession(date) {
 
   const serial = ++state.serial;
   const seq = ++state.fetchSeq;
+  cancelStageDrag();
   state.view = 'cull';
   state.date = date;
+  state.serverSession = null;
   state.session = null;
+  state.sessionClosed = false;
+  state.previewFailedUrl = null;
   state.stem = null;
   state.filter = 'all';
   closeCropEditor();
@@ -438,11 +488,54 @@ async function loadPending(date) {
   const records = (await store.allPending()).filter((rec) => rec.date === date);
   state.pending.clear();
   for (const rec of records) {
-    state.pending.set(`${rec.stem}|${rec.field}`, rec.value);
+    state.pending.set(pendingKey(rec.stem, rec.field), { value: rec.value, at: rec.at });
     const previous = state.lastAt.get(rec.key) || 0;
     if (rec.at > previous) state.lastAt.set(rec.key, rec.at);
   }
   state.sync?.refresh();
+}
+
+function projectSession(body) {
+  const photos = (Array.isArray(body.photos) ? body.photos : []).map((photo) => {
+    const stem = photo.stem;
+    const pDec = state.pending.get(pendingKey(stem, 'decision'));
+    const pRot = state.pending.get(pendingKey(stem, 'rotation'));
+    const pCrop = state.pending.get(pendingKey(stem, 'crop'));
+    const pTilt = state.pending.get(pendingKey(stem, 'tilt'));
+    return {
+      stem,
+      hasRaw: !!photo.hasRaw,
+      preview: photo.preview,
+      decision: pDec !== undefined ? pDec.value : photo.decision || 'undecided',
+      rotation:
+        pRot !== undefined
+          ? pRot.value
+          : ((Number(photo.rotation) % 4) + 4) % 4 || 0,
+      crop: normalizeCrop(pCrop !== undefined ? pCrop.value : photo.crop),
+      tilt: normalizeTilt(pTilt !== undefined ? pTilt.value : photo.tilt),
+    };
+  });
+  return { date: body.date || state.date, rev: body.rev, photos };
+}
+
+function recomputeSession() {
+  if (!state.serverSession || state.view !== 'cull') return;
+  const previousStem = state.stem;
+  const previousIndex = state.session
+    ? state.session.photos.findIndex((photo) => photo.stem === previousStem)
+    : -1;
+  state.session = projectSession(state.serverSession);
+  retargetStem(previousIndex);
+  renderCull();
+}
+
+function markSessionClosed(message) {
+  state.sessionClosed = true;
+  stopPoll();
+  cancelStageDrag();
+  closeCropEditor();
+  setStageMessage(message || 'Session finalized or no longer available.');
+  updateTopbar();
 }
 
 function applySession(body, { initial = false, seq = 0 } = {}) {
@@ -450,38 +543,43 @@ function applySession(body, { initial = false, seq = 0 } = {}) {
   if (seq && seq < state.appliedSeq) return;
   if (seq) state.appliedSeq = seq;
 
+  // Record observed server stamps so newly authored local edits always out-stamp
+  // what the user is looking at, even if this device's clock lags behind.
+  const date = body.date || state.date;
+  for (const photo of Array.isArray(body.photos) ? body.photos : []) {
+    const stamps = photo.stamps || {};
+    for (const field of ['decision', 'rotation', 'crop', 'tilt']) {
+      const serverAt = Number(stamps[field]) || 0;
+      if (serverAt > 0) {
+        const key = store.changeKey(date, photo.stem, field);
+        if (serverAt > (state.lastAt.get(key) || 0)) state.lastAt.set(key, serverAt);
+      }
+    }
+  }
+
+  state.serverSession = body;
   const previousStem = state.stem;
   const previousIndex = state.session
     ? state.session.photos.findIndex((photo) => photo.stem === previousStem)
     : -1;
-  const photos = (Array.isArray(body.photos) ? body.photos : []).map((photo) => {
-    const stem = photo.stem;
-    const pendingDecision = state.pending.get(`${stem}|decision`);
-    const pendingRotation = state.pending.get(`${stem}|rotation`);
-    // `.has`, not `!== undefined`: a pending clear (crop `null`, tilt `0`) must
-    // survive the next poll just like a pending set does.
-    const crop = state.pending.has(`${stem}|crop`) ? state.pending.get(`${stem}|crop`) : photo.crop;
-    const tilt = state.pending.has(`${stem}|tilt`) ? state.pending.get(`${stem}|tilt`) : photo.tilt;
-    return {
-      stem,
-      hasRaw: !!photo.hasRaw,
-      preview: photo.preview,
-      decision: pendingDecision !== undefined ? pendingDecision : photo.decision || 'undecided',
-      rotation:
-        pendingRotation !== undefined
-          ? pendingRotation
-          : ((Number(photo.rotation) % 4) + 4) % 4 || 0,
-      crop: normalizeCrop(crop),
-      tilt: normalizeTilt(tilt),
-    };
-  });
+  const projected = projectSession(body);
 
-  state.session = { date: body.date || state.date, rev: body.rev, photos };
+  // If the photo currently open in crop mode was rotated elsewhere, its
+  // coordinate frame changed: close the draft so we never save a stale frame.
+  if (state.cropMode && state.draft) {
+    const updated = projected.photos.find((p) => p.stem === state.draft.stem);
+    if (!updated || updated.rotation !== state.draft.baseRotation) {
+      closeCropEditor();
+      toast('Photo changed elsewhere; crop draft closed.');
+    }
+  }
+
+  state.session = projected;
 
   if (initial) {
     const last = Number(body.last_index);
-    const index = Number.isFinite(last) ? Math.min(Math.max(0, Math.trunc(last)), photos.length - 1) : 0;
-    state.stem = photos.length ? photos[index].stem : null;
+    const index = Number.isFinite(last) ? Math.min(Math.max(0, Math.trunc(last)), projected.photos.length - 1) : 0;
+    state.stem = projected.photos.length ? projected.photos[index].stem : null;
   } else {
     // The photo may have been decided elsewhere and left the filtered list:
     // walk the cursor to the next one at the same position.
@@ -601,7 +699,8 @@ function renderPhoto() {
   setStageMessage(null);
   const url = photo.preview || '';
   el.stageImg.hidden = false;
-  if (el.stageImg.dataset.src !== url) {
+  if (el.stageImg.dataset.src !== url || state.previewFailedUrl === url) {
+    state.previewFailedUrl = null;
     el.viewport.hidden = true;
     state.layout = null;
     el.stageImg.removeAttribute('src');
@@ -640,23 +739,33 @@ function cachedObjectUrl(url) {
 }
 
 async function fetchPreviewObjectUrl(url, attempt = 0) {
-  if (!state.token || !url) return;
+  const token = state.token;
+  const authGen = state.authGen;
+  if (!token || !url) return;
   try {
     const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${state.token}` },
+      headers: { Authorization: `Bearer ${token}` },
       credentials: 'same-origin',
     });
+    if (authGen !== state.authGen) return;
     if (response.status === 401) {
-      unpair({ revoked: true });
+      unpair({ revoked: true, expectedToken: token });
       return;
     }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const objectUrl = URL.createObjectURL(await response.blob());
     rememberObjectUrl(url, objectUrl);
-    if (el.stageImg.dataset.src === url) el.stageImg.src = objectUrl;
+    if (el.stageImg.dataset.src === url) {
+      state.previewFailedUrl = null;
+      el.stageImg.src = objectUrl;
+    }
   } catch {
+    if (authGen !== state.authGen) return;
     if (attempt < 1) return fetchPreviewObjectUrl(url, attempt + 1);
-    if (el.stageImg.dataset.src === url) setStageMessage('Preview unavailable.');
+    if (el.stageImg.dataset.src === url) {
+      state.previewFailedUrl = url;
+      setStageMessage('Preview unavailable.');
+    }
   }
 }
 
@@ -759,13 +868,17 @@ function toggleCropMode() {
 
 function enterCropMode() {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || !previewReady()) return;
+  if (!photo || state.cropMode || state.sessionClosed || !previewReady()) return;
+  cancelStageDrag();
   state.cropMode = true;
   state.draft = {
     stem: photo.stem,
     crop: photo.crop ? { ...photo.crop } : { x: 0, y: 0, w: 1, h: 1 },
     tilt: photo.tilt || 0,
     aspect: 'free',
+    baseCrop: photo.crop ? { ...photo.crop } : null,
+    baseTilt: photo.tilt || 0,
+    baseRotation: photo.rotation || 0,
   };
   el.cullControls.hidden = true;
   el.cropControls.hidden = false;
@@ -780,9 +893,9 @@ function enterCropMode() {
 }
 
 /**
- * Leave crop mode. `apply` commits only the fields that really changed, each
- * with its own stamp, so straightening a photo never stamps its crop (or the
- * other way round).
+ * Leave crop mode. `apply` commits only the fields that really changed relative
+ * to the draft's opening snapshot, each with its own stamp, so straightening a
+ * photo never overwrites a crop edited elsewhere (or the other way round).
  */
 function exitCropMode({ apply = false } = {}) {
   if (!state.cropMode) return;
@@ -790,15 +903,19 @@ function exitCropMode({ apply = false } = {}) {
   const photo = currentPhoto();
   closeCropEditor();
 
-  if (apply && draft && photo && draft.stem === photo.stem) {
+  if (apply && draft && photo && draft.stem === photo.stem && !state.sessionClosed) {
     const crop = normalizeCrop(draft.crop);
     const tilt = normalizeTilt(draft.tilt);
-    const cropChanged = !sameCrop(crop, photo.crop);
-    const tiltChanged = Math.abs(tilt - (photo.tilt || 0)) > 1e-9;
-    photo.crop = crop;
-    photo.tilt = tilt;
-    if (cropChanged) commit(photo.stem, 'crop', crop);
-    if (tiltChanged) commit(photo.stem, 'tilt', tilt);
+    const cropChanged = !sameCrop(crop, draft.baseCrop);
+    const tiltChanged = Math.abs(tilt - (draft.baseTilt || 0)) > 1e-9;
+    if (cropChanged) {
+      photo.crop = crop;
+      commit(photo.stem, 'crop', crop);
+    }
+    if (tiltChanged) {
+      photo.tilt = tilt;
+      commit(photo.stem, 'tilt', tilt);
+    }
   }
 
   renderCull();
@@ -1036,7 +1153,7 @@ function preloadAround(list) {
 
 function decide(value) {
   const photo = currentPhoto();
-  if (!photo || state.cropMode) return;
+  if (!photo || state.cropMode || state.sessionClosed) return;
 
   const listBefore = visiblePhotos();
   const indexBefore = listBefore.findIndex((entry) => entry.stem === photo.stem);
@@ -1060,6 +1177,7 @@ function decide(value) {
 
 function step(delta) {
   if (state.cropMode) return;
+  cancelStageDrag();
   const list = visiblePhotos();
   const index = list.findIndex((photo) => photo.stem === state.stem);
   if (index < 0) return;
@@ -1071,7 +1189,7 @@ function step(delta) {
 
 function rotate() {
   const photo = currentPhoto();
-  if (!photo || state.cropMode) return;
+  if (!photo || state.cropMode || state.sessionClosed) return;
   const rotation = ((Number(photo.rotation) || 0) + 1) % 4;
   photo.rotation = rotation;
   fitStage();
@@ -1081,15 +1199,22 @@ function rotate() {
 
 async function commit(stem, field, value) {
   const date = state.date;
-  if (!date) return;
+  if (!date || state.sessionClosed) return;
   const key = store.changeKey(date, stem, field);
+  const pKey = pendingKey(stem, field);
   const at = nextStamp(key);
-  state.pending.set(`${stem}|${field}`, value);
+  state.pending.set(pKey, { value, at });
   try {
     await store.putChange({ date, stem, field, value, at });
     state.sync?.kick();
   } catch (err) {
     console.error('outbox write failed', err);
+    // Roll back only this failed version so a non-durable edit is not shown as saved.
+    const current = state.pending.get(pKey);
+    if (current && current.at === at && sameValue(current.value, value)) {
+      state.pending.delete(pKey);
+      recomputeSession();
+    }
     toast('Couldn’t save that change on this device.');
   }
 }
@@ -1131,20 +1256,22 @@ function renderSync() {
   }
 }
 
-function dropPendingKeys(removedKeys) {
-  for (const key of removedKeys || []) {
-    const first = key.indexOf('|');
-    const last = key.lastIndexOf('|');
-    if (first <= 0 || last <= first) continue;
-    // state.pending holds only the open session: keys from another date's
-    // flush belong to a different pending map.
-    if (key.slice(0, first) !== state.date) continue;
-    state.pending.delete(`${key.slice(first + 1, last)}|${key.slice(last + 1)}`);
+function dropPendingRecords(removed) {
+  let droppedAny = false;
+  for (const rec of removed || []) {
+    if (!rec || rec.date !== state.date) continue;
+    const pKey = pendingKey(rec.stem, rec.field);
+    const current = state.pending.get(pKey);
+    if (current && current.at === rec.at && sameValue(current.value, rec.value)) {
+      state.pending.delete(pKey);
+      droppedAny = true;
+    }
   }
+  if (droppedAny) recomputeSession();
 }
 
-function adoptFromSync(date, body, removedKeys, seq) {
-  dropPendingKeys(removedKeys);
+function adoptFromSync(date, body, removedRecords, seq) {
+  dropPendingRecords(removedRecords);
   if (state.view === 'cull' && state.date === date && state.session) {
     applySession(body, { seq });
   }
@@ -1163,21 +1290,31 @@ function stopPoll() {
 }
 
 async function pollOnce() {
-  if (state.polling || !state.api || state.view !== 'cull' || !state.date) return;
+  if (state.polling || !state.api || state.view !== 'cull' || !state.date || state.sessionClosed) return;
   if (document.visibilityState !== 'visible') return;
   state.polling = true;
+  const serial = state.serial;
+  const authGen = state.authGen;
+  const token = state.token;
   const seq = ++state.fetchSeq;
   try {
     const body = await state.api.session(state.date);
+    if (serial !== state.serial || authGen !== state.authGen) return;
     if (state.view !== 'cull' || state.date !== body.date) return;
     state.unreachable = false;
     renderSync();
     if (!state.session || body.rev !== state.session.rev) {
       applySession(body, { initial: !state.session, seq });
+    } else if (state.previewFailedUrl) {
+      renderPhoto();
     }
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) unpair({ revoked: true });
-    else if (err instanceof ApiError && err.status === 0) {
+    if (serial !== state.serial || authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) {
+      unpair({ revoked: true, expectedToken: token });
+    } else if (err instanceof ApiError && (err.status === 404 || (err.status === 409 && err.finalized))) {
+      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+    } else if (err instanceof ApiError && err.status === 0) {
       state.unreachable = true;
       renderSync();
     }
@@ -1189,12 +1326,22 @@ async function pollOnce() {
 
 // ----------------------------------------------------------------- gestures
 
-const drag = { active: false, id: 0, x0: 0, y0: 0, dx: 0, dy: 0, axis: null, t0: 0 };
+const drag = { active: false, id: 0, x0: 0, y0: 0, dx: 0, dy: 0, axis: null, t0: 0, date: null, stem: null };
+
+function cancelStageDrag() {
+  if (!drag.active) return;
+  drag.active = false;
+  drag.date = null;
+  drag.stem = null;
+  endDrag();
+}
 
 function wireStageGestures() {
   el.stage.addEventListener('pointerdown', (event) => {
-    if (state.cropMode) return; // the crop handles own the stage
-    if (!currentPhoto()) return;
+    if (state.cropMode || state.sessionClosed) return; // the crop handles own the stage
+    if (drag.active) return; // never let a second finger hijack an active swipe
+    const photo = currentPhoto();
+    if (!photo) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     drag.active = true;
     drag.id = event.pointerId;
@@ -1204,6 +1351,8 @@ function wireStageGestures() {
     drag.dy = 0;
     drag.axis = null;
     drag.t0 = performance.now();
+    drag.date = state.date;
+    drag.stem = photo.stem;
     el.frame.classList.remove('animate');
     try {
       el.stage.setPointerCapture(event.pointerId);
@@ -1214,6 +1363,10 @@ function wireStageGestures() {
 
   el.stage.addEventListener('pointermove', (event) => {
     if (!drag.active || event.pointerId !== drag.id) return;
+    if (state.view !== 'cull' || state.date !== drag.date || currentPhoto()?.stem !== drag.stem) {
+      cancelStageDrag();
+      return;
+    }
     drag.dx = event.clientX - drag.x0;
     drag.dy = event.clientY - drag.y0;
 
@@ -1232,9 +1385,13 @@ function wireStageGestures() {
 
   const end = (event) => {
     if (!drag.active || event.pointerId !== drag.id) return;
+    const { dx, dy, axis, date, stem } = drag;
     drag.active = false;
-    const { dx, dy, axis } = drag;
+    drag.date = null;
+    drag.stem = null;
     endDrag();
+    if (state.view !== 'cull' || state.cropMode || state.sessionClosed) return;
+    if (date !== state.date || stem !== currentPhoto()?.stem) return;
     if (axis === 'x' && Math.abs(dx) >= swipeThreshold()) {
       decide(dx > 0 ? 'keep' : 'reject');
     } else if (axis === 'y' && Math.abs(dy) >= SWIPE_NAV) {
@@ -1243,13 +1400,11 @@ function wireStageGestures() {
   };
 
   el.stage.addEventListener('pointerup', end);
-  el.stage.addEventListener('pointercancel', () => {
-    if (!drag.active) return;
-    drag.active = false;
-    endDrag();
-  });
+  el.stage.addEventListener('pointercancel', cancelStageDrag);
+  el.stage.addEventListener('lostpointercapture', cancelStageDrag);
 
   el.stageImg.addEventListener('load', () => {
+    state.previewFailedUrl = null;
     fitStage();
     updateTopbar(); // the crop button needs the preview's pixel size
   });
@@ -1258,6 +1413,7 @@ function wireStageGestures() {
     if (!url) return;
     // The worker path failed (e.g. it had no token yet): retry through fetch().
     if (cachedObjectUrl(url) === el.stageImg.src) {
+      state.previewFailedUrl = url;
       setStageMessage('Preview unavailable.');
       return;
     }
@@ -1285,6 +1441,11 @@ function onKeyDown(event) {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
 
   if (state.cropMode) {
+    // Let focused buttons/inputs handle Enter/Space natively so pressing Enter
+    // on Cancel does not accidentally Apply the draft.
+    const tag = event.target && event.target.tagName;
+    const interactive = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'A';
+    if (interactive && (event.key === 'Enter' || event.key === ' ')) return;
     switch (event.key) {
       case 'Escape':
         event.preventDefault();

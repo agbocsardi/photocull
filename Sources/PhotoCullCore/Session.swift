@@ -225,7 +225,10 @@ public final class Session {
         var crops: [String: CropRect] = [:]
         for (k, v) in raw.crops ?? [:] { crops[k.uppercased()] = v }
         var tilts: [String: Double] = [:]
-        for (k, v) in raw.tilts ?? [:] { tilts[k.uppercased()] = v }
+        for (k, v) in raw.tilts ?? [:] where v.isFinite {
+            let clamped = min(max(v, -45), 45)
+            if abs(clamped) >= 0.05 { tilts[k.uppercased()] = clamped }
+        }
         var rotations: [String: Int] = [:]
         for (k, v) in raw.rotations ?? [:] { rotations[k.uppercased()] = v }
         var stamps: [String: [SessionField: Int64]] = [:]
@@ -297,12 +300,19 @@ public final class Session {
         stamps[stem, default: [:]][field] = at
     }
 
-    /// Set a decision. `at` defaults to now; pass an explicit stamp when
-    /// replaying someone else's change.
+    /// Next monotonic local stamp for `(stem, field)`: strictly greater than any
+    /// previously stored stamp (even if a peer's clock was slightly ahead).
+    public func nextStamp(for stem: String, _ field: SessionField) -> Int64 {
+        max(Self.nowStamp(), stamp(stem, field) + 1)
+    }
+
+    /// Set a decision. `at` defaults to a monotonic local stamp; pass an
+    /// explicit stamp when replaying someone else's change.
     public func set(_ stem: String, _ decision: Decision, at stamp: Int64? = nil) {
         let key = stem.uppercased()
+        let effective = stamp ?? nextStamp(for: key, .decision)
         decisions[key] = decision
-        recordStamp(key, .decision, stamp ?? Self.nowStamp())
+        recordStamp(key, .decision, effective)
     }
 
     public func crop(for stem: String) -> CropRect? {
@@ -311,19 +321,26 @@ public final class Session {
 
     public func setCrop(_ stem: String, _ rect: CropRect?, at stamp: Int64? = nil) {
         let key = stem.uppercased()
+        let effective = stamp ?? nextStamp(for: key, .crop)
         if let rect { crops[key] = rect } else { crops.removeValue(forKey: key) }
-        recordStamp(key, .crop, stamp ?? Self.nowStamp())
+        recordStamp(key, .crop, effective)
     }
 
     public func tilt(for stem: String) -> Double {
         tilts[stem.uppercased()] ?? 0
     }
 
-    /// `nil` (or a near-zero angle) removes the entry.
+    /// `nil` (or a near-zero angle) removes the entry. Clamped to [-45, 45].
     public func setTilt(_ stem: String, _ degrees: Double?, at stamp: Int64? = nil) {
         let key = stem.uppercased()
-        if let degrees, abs(degrees) >= 0.05 { tilts[key] = degrees } else { tilts.removeValue(forKey: key) }
-        recordStamp(key, .tilt, stamp ?? Self.nowStamp())
+        let effective = stamp ?? nextStamp(for: key, .tilt)
+        if let degrees, degrees.isFinite {
+            let clamped = min(max(degrees, -45), 45)
+            if abs(clamped) >= 0.05 { tilts[key] = clamped } else { tilts.removeValue(forKey: key) }
+        } else {
+            tilts.removeValue(forKey: key)
+        }
+        recordStamp(key, .tilt, effective)
     }
 
     public func quarterTurns(for stem: String) -> Int {
@@ -333,36 +350,70 @@ public final class Session {
     /// `nil` (or a multiple of 4) removes the entry.
     public func setQuarter(_ stem: String, _ turns: Int?, at stamp: Int64? = nil) {
         let key = stem.uppercased()
+        let effective = stamp ?? nextStamp(for: key, .rotation)
         let normalized = ((turns ?? 0) % 4 + 4) % 4
         if normalized != 0 { rotations[key] = normalized } else { rotations.removeValue(forKey: key) }
-        recordStamp(key, .rotation, stamp ?? Self.nowStamp())
+        recordStamp(key, .rotation, effective)
     }
 
     // ── Merge ─────────────────────────────────────────────────────────────
 
+    /// Deterministic tie-break string for equal-stamp conflict convergence.
+    private func canonicalValue(for stem: String, field: SessionField) -> String {
+        switch field {
+        case .decision: return get(stem).rawValue
+        case .rotation: return String(quarterTurns(for: stem))
+        case .tilt: return String(format: "%.4f", Session.normalizedTilt(tilt(for: stem)))
+        case .crop:
+            guard let c = Session.normalizedCrop(crop(for: stem)) else { return "" }
+            return String(format: "%.6f,%.6f,%.6f,%.6f", c.x, c.y, c.w, c.h)
+        }
+    }
+
+    private static func canonicalValue(of change: SessionChange) -> String {
+        switch (change.field, change.value) {
+        case (.decision, .decision(let d)): return d.rawValue
+        case (.rotation, .rotation(let t)): return String(((t % 4) + 4) % 4)
+        case (.tilt, .tilt(let d)): return String(format: "%.4f", Session.normalizedTilt(d))
+        case (.crop, .crop(let r)):
+            guard let c = Session.normalizedCrop(r) else { return "" }
+            return String(format: "%.6f,%.6f,%.6f,%.6f", c.x, c.y, c.w, c.h)
+        default: return ""
+        }
+    }
+
     /// Merge `incoming` into the receiver. Per (stem, field) the larger stamp
-    /// wins; an equal stamp keeps the receiver's value — which is why the
-    /// on-disk sidecar is always the receiver. `last_index` is not merged:
-    /// `incoming` (the writer) supplies the cursor that gets written.
+    /// wins; on equal non-zero stamps with differing values, the lexicographically
+    /// greater canonical value wins deterministically so both peers converge.
     public func merged(with incoming: Session) -> Session {
         let out = Session(version: version, decisions: decisions, lastIndex: incoming.lastIndex,
                           crops: crops, tilts: tilts, rotations: rotations, stamps: stamps)
         for field in SessionField.allCases {
             for stem in fieldStems(field).union(incoming.fieldStems(field)) {
                 let theirs = incoming.stamp(stem, field)
-                guard theirs > stamp(stem, field) else { continue }
-                out.assign(field, from: incoming, stem: stem)
-                out.recordStamp(stem, field, theirs)
+                let mine = stamp(stem, field)
+                if theirs > mine {
+                    out.assign(field, from: incoming, stem: stem)
+                    out.recordStamp(stem, field, theirs)
+                } else if theirs == mine, theirs > 0,
+                          incoming.canonicalValue(for: stem, field: field) > canonicalValue(for: stem, field: field) {
+                    out.assign(field, from: incoming, stem: stem)
+                    out.recordStamp(stem, field, theirs)
+                }
             }
         }
         return out
     }
 
-    /// Apply one incoming change with the merge rule: a stamp that is not
-    /// larger than the stored one is ignored, so replays are idempotent.
+    /// Apply one incoming change with the merge rule: a larger stamp wins; an
+    /// equal non-zero stamp breaks ties deterministically by canonical value.
     @discardableResult
     public func apply(_ change: SessionChange) -> Bool {
-        guard change.at > stamp(change.stem, change.field) else { return false }
+        let mine = stamp(change.stem, change.field)
+        let wins = change.at > mine
+            || (change.at == mine && change.at > 0
+                && Self.canonicalValue(of: change) > canonicalValue(for: change.stem, field: change.field))
+        guard wins else { return false }
         switch (change.field, change.value) {
         case (.decision, .decision(let decision)): set(change.stem, decision, at: change.at)
         case (.crop, .crop(let rect)): setCrop(change.stem, rect, at: change.at)

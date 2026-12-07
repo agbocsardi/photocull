@@ -87,6 +87,16 @@ public enum LibraryMode: Equatable, Sendable {
             precondition(lstat(dir, &st) == 0 && st.st_mode & S_IFMT == S_IFDIR,
                          "PhotoCull dev root is not a real directory: \(dir)")
         }
+        // Refuse symlinked data subfolders under the dev root so a planted link
+        // cannot redirect DEV Finalize/Ingest into real data.
+        for sub in ["inbox", "archive", "dump"] {
+            var st = stat()
+            let path = devRoot + "/" + sub
+            if lstat(path, &st) == 0 {
+                precondition(st.st_mode & S_IFMT == S_IFDIR,
+                             "PhotoCull dev subfolder is not a real directory: \(path)")
+            }
+        }
         var st = stat()
         if lstat(devRoot + "/config/config.toml", &st) == 0 {
             precondition(st.st_mode & S_IFMT == S_IFREG, "PhotoCull dev config is not a regular file")

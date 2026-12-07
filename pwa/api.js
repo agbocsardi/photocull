@@ -2,10 +2,11 @@
 // Same-origin only: the PWA is served by the Mac host.
 
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, { finalized = false } = {}) {
     super(message || (status ? `HTTP ${status}` : 'network error'));
     this.name = 'ApiError';
     this.status = status; // 0 = network failure / unreachable host
+    this.finalized = Boolean(finalized);
   }
 }
 
@@ -29,13 +30,15 @@ export class Api {
     if (res.status === 401) throw new ApiError(401, 'unauthorized');
     if (!res.ok) {
       let message = `HTTP ${res.status}`;
+      let finalized = false;
       try {
         const body = await res.json();
         if (body && typeof body.error === 'string') message = body.error;
+        if (body && body.finalized === true) finalized = true;
       } catch {
         /* not JSON */
       }
-      throw new ApiError(res.status, message);
+      throw new ApiError(res.status, message, { finalized });
     }
     return res.json();
   }

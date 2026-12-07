@@ -113,6 +113,13 @@ public struct CoreCullBackend: CullBackend {
 
     public func applyChanges(date: String,
                              changes: [PhotoCullServer.SessionChange]) async throws -> SessionDetail {
+        do {
+            try SyncStore.refuseFinalized(cfg: cfg, date: date)
+        } catch SyncError.finalized(let message) {
+            throw CullBackendError.finalized(message)
+        } catch {
+            // Non-finalized or non-ISO embedded folder name; fall through to folder lookup.
+        }
         let folder = try knownSessionFolder(cfg: cfg, date: date)
         let (items, manifestBytes) = try sessionPhotos(in: folder, date: date)
         let known = Set(items.map(\.stem))

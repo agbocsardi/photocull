@@ -23,9 +23,19 @@ public actor CullServerHost {
         var cfg: PCConfig
         var port: Int
         var token: String
+        var staticRoot: URL?
+    }
+
+    private struct Desired: Equatable {
+        var cfg: PCConfig
+        var port: Int
+        var token: String
+        var staticRoot: URL?
     }
 
     private var running: Running?
+    private var desired: Desired?
+    private var transition: Task<Void, Never>?
     private let hostName: String
 
     public init(hostName: String = ProcessInfo.processInfo.hostName) {
@@ -34,35 +44,84 @@ public actor CullServerHost {
 
     public var isServing: Bool { running != nil }
 
+    /// Runs `body` strictly after any prior lifecycle transition finishes, so
+    /// overlapping `start`/`reconfigure`/`stop` calls never interleave or leave
+    /// a zombie listener running after `stop()`.
+    private func serialized<T>(_ body: @escaping () async throws -> T) async throws -> T {
+        let previous = transition
+        let gate = Task<Void, Never> {
+            await previous?.value
+        }
+        var result: Result<T, Error>!
+        let current = Task<Void, Never> {
+            await gate.value
+            do {
+                result = .success(try await body())
+            } catch {
+                result = .failure(error)
+            }
+        }
+        transition = current
+        await current.value
+        return try result.get()
+    }
+
     /// Starts serving `cfg` on `127.0.0.1:port`. Replaces a previous listener
     /// (same library or not) so the port and token are the ones just handed in.
     public func start(cfg: PCConfig, port: Int, token: String, staticRoot: URL? = nil) async throws {
-        await stop()
-        let server = CullServer()
-        try await server.start(host: CullServer.defaultHost,
-                               port: port,
-                               token: token,
-                               staticRoot: staticRoot ?? PWAStaticRoot.resolve(),
-                               backend: CoreCullBackend(cfg: cfg, hostName: hostName))
-        running = Running(server: server, cfg: cfg, port: port, token: token)
+        let target = Desired(cfg: cfg, port: port, token: token, staticRoot: staticRoot)
+        desired = target
+        try await serialized {
+            try await self.reconcile(expected: target)
+        }
     }
 
     /// Point a running listener at a new config (Settings changed the folders):
     /// same port, same token, fresh backend. A no-op when nothing is serving —
     /// the next `start` picks the new config up by itself.
     public func reconfigure(cfg: PCConfig) async throws {
-        // Only the folders and extensions shape what is served.
-        guard let current = running,
-              current.cfg.paths != cfg.paths || current.cfg.files != cfg.files else { return }
-        running = nil
-        await current.server.stop()
-        try await start(cfg: cfg, port: current.port, token: current.token)
+        guard var target = desired else { return }
+        guard target.cfg.paths != cfg.paths || target.cfg.files != cfg.files else { return }
+        target.cfg = cfg
+        desired = target
+        try await serialized {
+            try await self.reconcile(expected: target)
+        }
     }
 
     public func stop() async {
-        guard let current = running else { return }
-        running = nil
-        await current.server.stop()
+        desired = nil
+        _ = try? await serialized {
+            if let current = self.running {
+                self.running = nil
+                await current.server.stop()
+            }
+        }
+    }
+
+    private func reconcile(expected: Desired) async throws {
+        // Another call superseded this request while we waited for the queue.
+        guard desired == expected else { return }
+        if let current = running {
+            running = nil
+            await current.server.stop()
+        }
+        // Recheck after awaiting stop(): stop() or a newer reconfigure() may have arrived.
+        guard desired == expected else { return }
+        let server = CullServer()
+        try await server.start(host: CullServer.defaultHost,
+                               port: expected.port,
+                               token: expected.token,
+                               staticRoot: expected.staticRoot ?? PWAStaticRoot.resolve(),
+                               backend: CoreCullBackend(cfg: expected.cfg, hostName: hostName))
+        // Recheck after awaiting start(): if stop() or reconfigure() arrived while
+        // binding, tear down the listener immediately instead of leaking it.
+        guard desired == expected else {
+            await server.stop()
+            return
+        }
+        running = Running(server: server, cfg: expected.cfg, port: expected.port,
+                          token: expected.token, staticRoot: expected.staticRoot)
     }
 }
 

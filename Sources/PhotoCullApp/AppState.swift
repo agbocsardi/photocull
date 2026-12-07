@@ -126,12 +126,14 @@ final class AppState: ObservableObject {
     @Published var selectedDates: Set<String> = []
     @Published var modal: Modal? {
         didSet {
+            if modal != nil, commandMode { exitCommandMode() }
             if oldValue == .removeEmptySessions, modal != oldValue { emptySessionCandidates = [] }
             if case .preparing(let token) = bulkOperation,
                pendingFinalize?.token == token, modal != pendingFinalize?.modal {
                 pendingFinalize = nil
                 finalizeStats = []
                 bulkOperation = nil
+                drainDeferredRemoteUpdates()
             }
         }
     }
@@ -148,6 +150,9 @@ final class AppState: ObservableObject {
 
     @Published var cropMode = false
     @Published var cropAspect: CropAspect = .free
+    /// Opening snapshot of the active crop draft so committing only stamps
+    /// fields the user actually changed and detects remote orientation changes.
+    private var cropBase: (stem: String, crop: CropRect?, tilt: Double, turns: Int)?
     /// True while the tilt slider has keyboard focus: arrows then nudge tilt
     /// instead of moving the crop region.
     @Published var tiltFocused = false
@@ -175,6 +180,7 @@ final class AppState: ObservableObject {
     private struct PreparedFinalize {
         let token: UUID, cfg: PCConfig, dates: [String], modal: Modal
         var ready = false
+        var snapshots: [String: FinalizeConsentSnapshot] = [:]
     }
     private var pendingFinalize: PreparedFinalize?
     /// Instance-local native barriers/callback capture. Never selected through config or environment.
@@ -371,6 +377,13 @@ final class AppState: ObservableObject {
         pairs = []
         session = nil
         info = PhotoInfo()
+        cropMode = false
+        cropBase = nil
+        cropAspect = .free
+        tiltFocused = false
+        canvas.resetZoom()
+        canvas.cropRect = .full
+        canvas.cropTilt = 0
         imageLoader.load(url: nil, maxPixel: 0)
     }
 
@@ -384,6 +397,7 @@ final class AppState: ObservableObject {
     func updateConfig(_ new: PCConfig) -> Bool {
         guard permitsOrdinaryIO() else { return false }
         guard bulkOperation == nil else { toastMessage("Wait for the file operation to finish"); return false }
+        guard !cropMode else { toastMessage("Commit or cancel the crop draft first"); return false }
         guard modal != .removeEmptySessions else { return false }
         if let problem = new.validate().first { fail(problem); return false }
         guard flushPersist() else { return false }
@@ -402,6 +416,8 @@ final class AppState: ObservableObject {
         applied.paths.archive = PCConfig.expandHome(applied.paths.archive)
         applied.paths.dump = PCConfig.expandHome(applied.paths.dump)
         clearActiveSession()
+        imageLoader.invalidate()
+        thumbs.clear()
         undoStack.removeAll(); redoStack.removeAll(); selectedDates.removeAll()
         cfg = applied
         cropExportMode = applied.finalize.cropExportMode
@@ -546,11 +562,17 @@ final class AppState: ObservableObject {
         guard bulkOperation == nil else { return }
         guard let edit = undoStack.popLast() else { toastMessage("Nothing to undo"); return }
         edit.revert(edit.target)
+        guard persist(edit.target, edit.date) else {
+            // Persistence failed: roll back the in-memory revert and keep the
+            // entry on the undo stack rather than advancing history and showing success.
+            edit.change(edit.target)
+            undoStack.append(edit)
+            return
+        }
         redoStack.append(edit)
         if edit.target === session { revision += 1 }
-        persist(edit.target, edit.date)
         ServerSync.shared.invalidateStatuses()
-        if edit.target !== session, edit.date == activeDate { reloadSidecar() }
+        if edit.target !== session, edit.date == activeDate { _ = reloadSidecar() }
         refreshRows()
         toastMessage("Undid \(edit.what)")
     }
@@ -559,21 +581,31 @@ final class AppState: ObservableObject {
         guard bulkOperation == nil else { return }
         guard let edit = redoStack.popLast() else { toastMessage("Nothing to redo"); return }
         edit.change(edit.target)
+        guard persist(edit.target, edit.date) else {
+            edit.revert(edit.target)
+            redoStack.append(edit)
+            return
+        }
         undoStack.append(edit)
         if edit.target === session { revision += 1 }
-        persist(edit.target, edit.date)
         ServerSync.shared.invalidateStatuses()
-        if edit.target !== session, edit.date == activeDate { reloadSidecar() }
+        if edit.target !== session, edit.date == activeDate { _ = reloadSidecar() }
         refreshRows()
         toastMessage("Redid \(edit.what)")
     }
 
-    private func persist(_ target: Session, _ date: String) {
-        guard bulkOperation == nil else { return }
+    @discardableResult
+    private func persist(_ target: Session, _ date: String) -> Bool {
+        guard bulkOperation == nil else { return false }
         // The store loads strictly, so permissive browsing cannot turn
         // corrupt/future metadata into a fresh saved sidecar.
-        do { try writeMerge(target, date) }
-        catch { fail("Could not save session: \(error.localizedDescription)") }
+        do {
+            try writeMerge(target, date)
+            return true
+        } catch {
+            fail("Could not save session: \(error.localizedDescription)")
+            return false
+        }
     }
 
     // MARK: - External sidecar changes
@@ -605,30 +637,42 @@ final class AppState: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 let now = Self.sidecarSignature(url)
                 guard now != seen else { continue }
-                seen = now
-                self.reloadSidecar()
+                // Only advance `seen` once the reload actually runs (not deferred
+                // by an active bulk operation like the Finalize sheet).
+                if self.reloadSidecar() {
+                    seen = now
+                }
             }
         }
     }
 
     /// Merge on-disk changes into the active session without writing anything.
     /// Local edits that are not saved yet keep their own newer stamps; an
-    /// unreadable sidecar never replaces what is in memory.
-    private func reloadSidecar() {
-        guard bulkOperation == nil, let session, let date = activeDate else { return }
+    /// unreadable sidecar never replaces what is in memory. Returns `true` when
+    /// the check ran (false when deferred by an active bulk operation).
+    @discardableResult
+    private func reloadSidecar() -> Bool {
+        guard bulkOperation == nil else { return false }
+        guard let session, let date = activeDate else { return true }
         let folder = Library.inboxFolder(cfg: cfg, date: date)
-        guard let disk = try? Session.load(folder: folder, strict: true) else { return }
+        guard let disk = try? Session.load(folder: folder, strict: true) else { return true }
         let merged = disk.merged(with: session)
-        guard !session.hasSameContent(as: merged) else { return }
+        guard !session.hasSameContent(as: merged) else { return true }
         session.adopt(merged)
         revision += 1
         // Another writer (the embedded phone API) changed this session: its
         // decisions may differ from the ones the last server report assumed.
         ServerSync.shared.invalidateStatuses()
         refreshRows()
-        guard !cropMode, let pair = currentPair else { return }
+        if cropMode, let base = cropBase, session.quarterTurns(for: base.stem) != base.turns {
+            cancelCrop()
+            toastMessage("Photo rotated elsewhere; crop draft closed")
+            return true
+        }
+        guard !cropMode, let pair = currentPair else { return true }
         canvas.cropRect = session.crop(for: pair.stem) ?? .full
         canvas.cropTilt = session.tilt(for: pair.stem)
+        return true
     }
 
     // MARK: - Navigation
@@ -697,10 +741,21 @@ final class AppState: ObservableObject {
         remoteRowTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard let self, !Task.isCancelled else { return }
+            // Keep dates queued while a bulk operation owns the UI; they are
+            // drained as soon as bulk ownership ends.
+            guard self.bulkOperation == nil else { return }
             let dates = self.remoteRowDates
             self.remoteRowDates.removeAll()
             for date in dates { self.refreshRow(date) }
         }
+    }
+
+    private func drainDeferredRemoteUpdates() {
+        guard bulkOperation == nil else { return }
+        _ = reloadSidecar()
+        let dates = remoteRowDates
+        remoteRowDates.removeAll()
+        for date in dates { refreshRow(date) }
     }
 
     /// Re-derive one sidebar row. The open session is already in memory (and
@@ -737,9 +792,14 @@ final class AppState: ObservableObject {
     // MARK: - Crop
 
     func enterCropMode() {
-        guard bulkOperation == nil, currentPair != nil else { return }
-        canvas.cropRect = currentCrop ?? .full
-        canvas.cropTilt = currentTilt
+        guard bulkOperation == nil, let stem = currentStem else { return }
+        // Reset pan/zoom so Crop never inherits an off-screen viewport.
+        canvas.resetZoom()
+        let baseCrop = currentCrop
+        let baseTilt = currentTilt
+        cropBase = (stem: stem, crop: baseCrop, tilt: baseTilt, turns: currentQuarterTurns)
+        canvas.cropRect = baseCrop ?? .full
+        canvas.cropTilt = baseTilt
         cropAspect = .free
         cropMode = true
         focusedPane = .image
@@ -749,6 +809,7 @@ final class AppState: ObservableObject {
         guard bulkOperation == nil else { return }
         canvas.cropRect = currentCrop ?? .full
         canvas.cropTilt = currentTilt
+        cropBase = nil
         cropMode = false
     }
 
@@ -760,17 +821,31 @@ final class AppState: ObservableObject {
 
     func commitCrop() {
         guard bulkOperation == nil, let stem = currentStem else { return }
-        let rect = canvas.cropRect.clamped(minSize: 0.02)
+        let base = cropBase
+        cropBase = nil
+        let newCrop = Session.normalizedCrop(canvas.cropRect)
+        let newTilt = Session.normalizedTilt(canvas.cropTilt)
+        let baseCrop = base.flatMap { Session.normalizedCrop($0.crop) }
+        let baseTilt = base.map { Session.normalizedTilt($0.tilt) } ?? 0
+        let cropChanged = newCrop != baseCrop
+        let tiltChanged = abs(newTilt - baseTilt) > 1e-9
         let priorCrop = session?.crop(for: stem)
         let priorTilt = session?.tilt(for: stem)
-        let newCrop: CropRect? = rect.isFullFrame ? nil : rect
-        let newTilt: Double? = abs(canvas.cropTilt) < 0.05 ? nil : canvas.cropTilt
-        run(newCrop == nil ? "clearing the crop" : "cropping \(stem)",
-            change: { s in s.setCrop(stem, newCrop); s.setTilt(stem, newTilt) },
-            revert: { s in s.setCrop(stem, priorCrop); s.setTilt(stem, priorTilt) })
+        if cropChanged || tiltChanged {
+            let tiltOpt: Double? = newTilt == 0 ? nil : newTilt
+            run(newCrop == nil ? "clearing the crop" : "cropping \(stem)",
+                change: { s in
+                    if cropChanged { s.setCrop(stem, newCrop) }
+                    if tiltChanged { s.setTilt(stem, tiltOpt) }
+                },
+                revert: { s in
+                    if cropChanged { s.setCrop(stem, priorCrop) }
+                    if tiltChanged { s.setTilt(stem, priorTilt) }
+                })
+        }
         refreshRows()
         cropMode = false
-        toastMessage(newCrop == nil ? (newTilt == nil ? "Crop cleared" : "Tilt saved")
+        toastMessage(newCrop == nil ? (newTilt == 0 ? "Crop cleared" : "Tilt saved")
                                      : "Crop saved")
     }
 
@@ -807,13 +882,23 @@ final class AppState: ObservableObject {
 
     func resetTilt() { guard bulkOperation == nil else { return }; canvas.cropTilt = 0 }
 
+    /// Displayed pixel aspect (width/height) after EXIF orientation AND user quarter-turns.
+    private func displayedImageAspect() -> Double? {
+        guard let pair = currentPair,
+              let size = ImagePipeline.orientedPixelSize(url: pair.jpg),
+              size.width > 0, size.height > 0 else { return nil }
+        let quarterSwapped = (currentQuarterTurns % 2) != 0
+        let w = Double(quarterSwapped ? size.height : size.width)
+        let h = Double(quarterSwapped ? size.width : size.height)
+        return w / h
+    }
+
     /// Constrain `cropRect` to the selected aspect ratio, anchored at its centre.
     func applyAspect() {
         guard bulkOperation == nil else { return }
         guard let ratio = cropAspect.ratio else {
-            if cropAspect == .original, let pair = currentPair,
-               let size = ImagePipeline.orientedPixelSize(url: pair.jpg), size.height > 0 {
-                constrainTo(Double(size.width) / Double(size.height))
+            if cropAspect == .original, let imageAspect = displayedImageAspect() {
+                constrainTo(imageAspect)
             }
             return
         }
@@ -822,10 +907,10 @@ final class AppState: ObservableObject {
 
     private func constrainTo(_ ratio: Double) {
         // `ratio` is geometric (w/h on screen); normalized coords span the
-        // image's own width/height, so scale by the inverse image aspect.
-        guard let pair = currentPair,
-              let size = ImagePipeline.orientedPixelSize(url: pair.jpg), size.height > 0 else { return }
-        let r = ratio * Double(size.height) / Double(size.width)
+        // displayed image's width/height (including quarter-turns), so divide
+        // by the displayed image aspect.
+        guard let imageAspect = displayedImageAspect(), imageAspect > 0 else { return }
+        let r = ratio / imageAspect
         let cx = canvas.cropRect.x + canvas.cropRect.w / 2
         let cy = canvas.cropRect.y + canvas.cropRect.h / 2
         var w = canvas.cropRect.w
@@ -976,13 +1061,14 @@ final class AppState: ObservableObject {
                 }
                 guard preparationMatches(token) else { return }
                 guard flushPersist(ownedBy: .preparing(token)) else { cancelPreparation(token); return }
-                let stats = try await Self.onNativeQueue {
-                    let stats = try dates.map { try Finalize.summary(cfg: capturedConfig, date: $0) }
+                let pairs = try await Self.onNativeQueue {
+                    let pairs = try dates.map { try Finalize.summarySnapshot(cfg: capturedConfig, date: $0) }
                     try hooks?.boundary?("summaryAfter", token)
-                    return stats
+                    return pairs
                 }
                 guard preparationMatches(token) else { return }
-                finalizeStats = stats
+                finalizeStats = pairs.map(\.stats)
+                pendingFinalize?.snapshots = Dictionary(uniqueKeysWithValues: pairs.map { ($0.snapshot.date, $0.snapshot) })
                 pendingFinalize?.ready = true
                 // Ownership remains held for the entire confirmation sheet lifetime.
             } catch {
@@ -1000,11 +1086,13 @@ final class AppState: ObservableObject {
     private func cancelPreparation(_ token: UUID) {
         guard bulkOperation == .preparing(token) else { return }
         pendingFinalize = nil; finalizeStats = []; bulkOperation = nil; modal = nil
+        drainDeferredRemoteUpdates()
     }
 
     func confirmFinalize() {
         guard let prepared = pendingFinalize, prepared.ready, preparationMatches(prepared.token), !cropMode else { return }
         let token = prepared.token, dates = prepared.dates, cfg = prepared.cfg
+        let snapshots = prepared.snapshots
         let exportMode = cropExportMode, hooks = operationHooks
         bulkOperation = .finalize(token) // Transition first: modal dismissal cannot cancel native work.
         pendingFinalize = nil; modal = nil
@@ -1022,8 +1110,17 @@ final class AppState: ObservableObject {
             do {
                 let result = try await Self.onNativeQueue {
                     try hooks?.boundary?("finalizeBefore", token)
+                    var runHooks = hooks?.finalize ?? FinalizeHooks()
+                    let existingPrepare = runHooks.prepare
+                    runHooks.prepare = { preparation in
+                        if let expected = snapshots[preparation.date], !expected.matches(preparation) {
+                            throw FinalizeSafetyError(
+                                "Session \(preparation.date) changed since Finalize was opened; please review and confirm again.")
+                        }
+                        try existingPrepare?(preparation)
+                    }
                     let result = try Finalize.runMulti(cfg: cfg, dates: dates, dump: cfg.finalize.exportJPGs, cropMode: exportMode,
-                                                        hooks: hooks?.finalize ?? FinalizeHooks())
+                                                        hooks: runHooks)
                     try hooks?.boundary?("finalizeAfter", token)
                     return result
                 }
@@ -1080,6 +1177,10 @@ final class AppState: ObservableObject {
         undoStack.removeAll { affected.contains($0.date) }
         redoStack.removeAll { affected.contains($0.date) }
         if let date = activeDate, affected.contains(date) { clearActiveSession() }
+        // Invalidate pixel caches so a reused inbox filename after Finalize or
+        // Ingest can never show the previous capture's pixels.
+        imageLoader.invalidate()
+        thumbs.clear()
         selectedDates.subtract(affected)
         bulkOperation = nil
         // Ingest, pair repair, finalize and empty-cleanup all change what the
@@ -1089,6 +1190,7 @@ final class AppState: ObservableObject {
         reloadLibrary()
         if let reopen, sessions.contains(where: { $0.date == reopen }) { open(date: reopen) }
         else if activeDate == nil, let first = sessions.first { open(date: first.date) }
+        drainDeferredRemoteUpdates()
     }
 
     // MARK: - Phone previews
@@ -1122,9 +1224,16 @@ final class AppState: ObservableObject {
     func beginRemoveEmptySessions(date: String? = nil) {
         guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let dates = sessions.filter { $0.total == 0 && (date == nil || $0.date == date) }.map(\.date)
-        emptySessionCandidates = Finalize.emptySessions(cfg: cfg, dates: dates)
-        guard !emptySessionCandidates.isEmpty else { toastMessage("No empty sessions to remove"); return }
-        modal = .removeEmptySessions
+        let capturedConfig = cfg
+        Task {
+            let candidates = (try? await Self.onNativeQueue {
+                Finalize.emptySessions(cfg: capturedConfig, dates: dates)
+            }) ?? []
+            guard self.bulkOperation == nil, self.modal == nil, self.cfg == capturedConfig else { return }
+            self.emptySessionCandidates = candidates
+            guard !candidates.isEmpty else { self.toastMessage("No empty sessions to remove"); return }
+            self.modal = .removeEmptySessions
+        }
     }
 
     func confirmRemoveEmptySessions() {
@@ -1156,10 +1265,14 @@ final class AppState: ObservableObject {
 
     func beginIngest() {
         guard permitsOrdinaryIO(), canStartBulk(), modal == nil, flushPersist() else { return }
-        detectedCards = Ingest.detectSDCards()
-        if ingestSource.isEmpty, let first = detectedCards.first { ingestSource = first.path }
         ingestProgress = IngestProgress()
         modal = .ingest
+        Task {
+            let cards = (try? await Self.onNativeQueue { Ingest.detectSDCards() }) ?? []
+            guard self.modal == .ingest else { return }
+            self.detectedCards = cards
+            if self.ingestSource.isEmpty, let first = cards.first { self.ingestSource = first.path }
+        }
     }
 
     func startIngest() {
@@ -1345,13 +1458,15 @@ final class AppState: ObservableObject {
 
     /// Returns true when the key was consumed.
     func handle(_ key: KeyEvent) -> Bool {
+        // Modal sheets always take priority so Cmd-Z or a hidden command buffer
+        // can never mutate the background session while a sheet is open.
+        if let modal { return handleModalKey(key, modal: modal) }
         if key.command {
             guard key.chars == "z" else { return false }
             if key.shift { redo() } else { undo() }
             return true
         }
         if commandMode { return handleCommandKey(key) }
-        if let modal { return handleModalKey(key, modal: modal) }
         if cropMode { return handleCropKey(key) }
         return handleGlobalKey(key)
     }
@@ -1387,7 +1502,9 @@ final class AppState: ObservableObject {
             if !commandBuffer.isEmpty { commandBuffer.removeLast() }
             return true
         }
-        if key.chars.count == 1 { commandBuffer += key.chars }
+        if key.chars.count == 1 {
+            commandBuffer += key.shift ? key.chars.uppercased() : key.chars
+        }
         return true
     }
 
@@ -1495,16 +1612,10 @@ final class AppState: ObservableObject {
 
         switch key.chars {
         case "j":
-            focusedPane == .sessions ? moveCursor(.next) : nav(.next)
+            focusedPane == .sessions ? moveCursor(.next) : nav(.next, skipDecided: key.shift)
             return true
         case "k":
-            focusedPane == .sessions ? moveCursor(.prev) : nav(.prev)
-            return true
-        case "J":
-            focusedPane == .sessions ? moveCursor(.next) : nav(.next, skipDecided: true)
-            return true
-        case "K":
-            focusedPane == .sessions ? moveCursor(.prev) : nav(.prev, skipDecided: true)
+            focusedPane == .sessions ? moveCursor(.prev) : nav(.prev, skipDecided: key.shift)
             return true
         default: return false
         }

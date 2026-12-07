@@ -65,14 +65,14 @@ enum RemoteTokenStore {
         return RemoteKey(token: fresh, saved: writeKeychain(fresh))
     }
 
-    /// Replace the key: every phone paired with the old one is invalidated.
+    /// Replace the key in place: `writeKeychain` updates the existing item
+    /// without deleting it first, so a Keychain failure leaves the old key intact.
     static func regenerate() -> RemoteKey? {
         guard let fresh = generate() else { return nil }
         if service == nil {
             fixtureToken = fresh
             return RemoteKey(token: fresh, saved: false)
         }
-        deleteKeychain()
         return RemoteKey(token: fresh, saved: writeKeychain(fresh))
     }
 

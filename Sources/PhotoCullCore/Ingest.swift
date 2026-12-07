@@ -124,8 +124,6 @@ public enum Ingest {
             // because the collision counter map and the createdFolder cache
             // are order-dependent state. Only the byte copies move to phase 2.
             var jobs: [CopyJob] = []
-            // Collision map per date folder: date → uppercased stem → count.
-            var collisions: [String: [String: Int]] = [:]
             var inboxDir: FinalizeDirectory?
             // Keep at most one open date descriptor in phase 1 so imports
             // spanning hundreds of dates never hit macOS's 256-FD soft limit.
@@ -158,26 +156,86 @@ public enum Ingest {
                 return dir
             }
 
+            // Group files by (source folder, capture date, uppercased stem) so a
+            // JPG+RAW capture from the same camera folder always shares one
+            // collision suffix, while separate folders with the same stem
+            // (e.g. 100FUJI/A.JPG + 101RAW/A.RAF) still pair when unsuffixed.
+            struct CaptureItem {
+                let file: URL
+                let size: Int64?
+                let date: String
+                let stem: String
+                let ext: String
+            }
+            struct CaptureKey: Hashable {
+                let date: String
+                let dir: String
+                let upperStem: String
+            }
+            var groupOrder: [CaptureKey] = []
+            var groups: [CaptureKey: [CaptureItem]] = [:]
             for (file, fileSize) in files {
-                _ = progressBox.update { $0.current = file.lastPathComponent }
                 let date = ExifReader.captureDate(url: file)
-                let destDir = try openDest(date)
+                let base = file.lastPathComponent
+                let ext = file.pathExtension
+                let stem = ext.isEmpty ? base : String(base.dropLast(ext.count + 1))
+                let key = CaptureKey(date: date, dir: file.deletingLastPathComponent().path, upperStem: stem.uppercased())
+                if groups[key] == nil { groupOrder.append(key) }
+                groups[key, default: []].append(CaptureItem(file: file, size: fileSize, date: date, stem: stem, ext: ext))
+            }
 
-                var seen = collisions[date] ?? [:]
-                let destName = safeDestName(file, seen: &seen)
-                collisions[date] = seen
+            var claimedNames: [String: Set<String>] = [:]
+            for key in groupOrder {
+                guard let items = groups[key], !items.isEmpty else { continue }
+                let destDir = try openDest(key.date)
+                var claimed = claimedNames[key.date] ?? []
 
-                if sameFile(in: destDir, name: destName, srcSize: fileSize) {
-                    result.skipped += 1
-                    _ = progressBox.update { $0.skipped = result.skipped }
-                } else {
-                    jobs.append(CopyJob(src: file, date: date,
-                                        destIdentity: destDir.identity, destName: destName))
+                func candidateName(_ item: CaptureItem, suffix: Int) -> String {
+                    if suffix == 1 { return item.file.lastPathComponent }
+                    return item.ext.isEmpty ? "\(item.stem)_\(suffix)" : "\(item.stem)_\(suffix).\(item.ext)"
                 }
-                if !result.folders.contains(date) {
-                    result.folders.append(date)
+
+                // Pick the smallest suffix where every member of this capture is
+                // either an exact byte-identical match on disk or a free slot.
+                var suffix = 1
+                while true {
+                    var conflict = false
+                    for item in items {
+                        let name = candidateName(item, suffix: suffix)
+                        if claimed.contains(name.uppercased()) {
+                            conflict = true
+                            break
+                        }
+                        var st = stat()
+                        if fstatat(destDir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                            if !sameFile(in: destDir, name: name, src: item.file, srcSize: item.size) {
+                                conflict = true
+                                break
+                            }
+                        }
+                    }
+                    if !conflict { break }
+                    suffix += 1
                 }
-                report()
+
+                for item in items {
+                    _ = progressBox.update { $0.current = item.file.lastPathComponent }
+                    let destName = candidateName(item, suffix: suffix)
+                    claimed.insert(destName.uppercased())
+
+                    if sameFile(in: destDir, name: destName, src: item.file, srcSize: item.size) {
+                        result.skipped += 1
+                        _ = progressBox.update { $0.skipped = result.skipped }
+                    } else {
+                        jobs.append(CopyJob(src: item.file, date: key.date,
+                                            destIdentity: destDir.identity, destName: destName))
+                    }
+                    if !result.folders.contains(key.date) {
+                        result.folders.append(key.date)
+                    }
+                    report()
+                }
+                claimedNames[key.date] = claimed
             }
             lastDest = nil
 
@@ -271,15 +329,22 @@ public enum Ingest {
     }
 
     /// True when `name` exists inside `dir` as a regular file with the same
-    /// byte size as the source.
-    static func sameFile(in dir: FinalizeDirectory, name: String, srcSize: Int64?) -> Bool {
+    /// byte size AND identical byte contents as `src`.
+    static func sameFile(in dir: FinalizeDirectory, name: String, src: URL, srcSize: Int64?) -> Bool {
         guard let srcSize else { return false }
         var st = stat()
         guard fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-              st.st_mode & S_IFMT == S_IFREG else {
+              st.st_mode & S_IFMT == S_IFREG,
+              Int64(st.st_size) == srcSize else {
             return false
         }
-        return Int64(st.st_size) == srcSize
+        let dstFD = openat(dir.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard dstFD >= 0 else { return false }
+        defer { close(dstFD) }
+        let srcFD = open(src.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else { return false }
+        defer { close(srcFD) }
+        return (try? PosixIO.filesIdentical(fdA: dstFD, fdB: srcFD)) ?? false
     }
 
     private static func removeAllFiles(in dir: FinalizeDirectory) {

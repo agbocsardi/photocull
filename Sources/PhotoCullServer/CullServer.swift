@@ -466,12 +466,11 @@ private func normalizedCrop(_ rect: CropRect) throws -> CropRect? {
     for value in [rect.x, rect.y, rect.w, rect.h] where !value.isFinite {
         throw HTTPError(.badRequest, message: "crop values must be finite numbers")
     }
-    for value in [rect.x, rect.y, rect.w, rect.h] where value < 0 || value > 1 {
-        throw HTTPError(.badRequest, message: "crop values must be within 0...1")
-    }
     guard rect.w > 0, rect.h > 0 else {
         throw HTTPError(.badRequest, message: "crop width and height must be greater than 0")
     }
+    // Clamp like Core (`CropRect.clamped`) and the PWA (`normalizeCrop`) so
+    // tiny floating-point overshoots (e.g. -1e-12 or 1.0000001) never 400.
     let w = min(max(rect.w, 0.02), 1)
     let h = min(max(rect.h, 0.02), 1)
     let x = min(max(rect.x, 0), 1 - w)

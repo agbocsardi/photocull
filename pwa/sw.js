@@ -9,7 +9,7 @@
 // so this worker adds it. The token lives in IndexedDB next to the outbox and is
 // also pushed in by the page on every load.
 
-const SHELL_CACHE = 'photocull-shell-v3';
+const SHELL_CACHE = 'photocull-shell-v4';
 const PREVIEW_CACHE = 'photocull-preview-v1';
 const PREVIEW_LIMIT = 400; // ~400 previews ≈ a few hundred MB at the top end
 
@@ -33,16 +33,15 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(SHELL_CACHE);
+      // Require every shell asset to succeed before activating so a partial
+      // precache can never replace a working older shell cache.
       await Promise.all(
         SHELL.map(async (path) => {
           const url = new URL(path, self.location).href;
-          try {
-            // `reload` skips the HTTP cache so an update really picks up new bytes.
-            const response = await fetch(url, { cache: 'reload' });
-            if (response.ok) await cache.put(url, response);
-          } catch {
-            /* a single missing file must not abort the install */
-          }
+          // `reload` skips the HTTP cache so an update really picks up new bytes.
+          const response = await fetch(url, { cache: 'reload' });
+          if (!response.ok) throw new Error(`precache failed for ${path}: HTTP ${response.status}`);
+          await cache.put(url, response);
         }),
       );
       await self.skipWaiting();
@@ -67,8 +66,11 @@ let cachedToken;
 
 self.addEventListener('message', (event) => {
   const data = event.data;
-  if (data && data.type === 'token') {
+  if (!data) return;
+  if (data.type === 'token') {
     cachedToken = typeof data.token === 'string' ? data.token : null;
+  } else if (data.type === 'clearPreviews') {
+    event.waitUntil(caches.delete(PREVIEW_CACHE));
   }
 });
 
@@ -157,9 +159,14 @@ async function cachedPreview(request) {
   const cached = await cache.match(request.url);
   if (cached) return cached;
 
-  const token = await readToken();
   const headers = new Headers();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const explicitAuth = request.headers.get('Authorization');
+  if (explicitAuth) {
+    headers.set('Authorization', explicitAuth);
+  } else {
+    const token = await readToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  }
 
   let response;
   try {

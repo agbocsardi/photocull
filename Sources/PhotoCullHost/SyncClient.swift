@@ -323,10 +323,31 @@ public struct SyncClient: Sendable {
         let sidecar = try Session.load(folder: folder, strict: true)
         let current = try SyncLedger.localPhotos(folder: folder, cfg: cfg)
         let unsyncable = try SyncUnsyncable.scan(folder: folder, photos: current)
-        var rejects = Set(current.filter { sidecar.get($0.stem) == .reject }.map(\.stem))
-        rejects.formUnion(remote.photos.filter { $0.decision == .reject }.map(\.stem))
-        return (skipped, SyncLedger.status(date: date, photos: current, rejects: rejects,
-                                           states: reported, checked: checked, unsyncable: unsyncable))
+        // Revalidate every current local file against the exact manifest entry
+        // this pass hashed and verified, so a file replaced mid-pass under the
+        // same name is never credited with the old file's `complete` status.
+        var verifiedStates: [String: SyncFileState.State] = [:]
+        for photo in current {
+            for url in [photo.jpg, photo.raw].compactMap({ $0 }) {
+                let name = url.lastPathComponent
+                if reported[name] == .complete,
+                   let expected = entries[name],
+                   let nowStamp = try? SyncHash.stamp(fileAt: url.path),
+                   nowStamp == expected.stamp {
+                    verifiedStates[name] = .complete
+                } else {
+                    verifiedStates[name] = .missing
+                }
+            }
+        }
+        // Exempt a RAW only when BOTH the Mac sidecar and the server agree on
+        // `reject`: if either side un-rejected it (or has not converged yet),
+        // require the RAW before claiming "safe to wipe".
+        let localRejects = Set(current.filter { sidecar.get($0.stem) == .reject }.map(\.stem))
+        let remoteRejects = Set(remote.photos.filter { $0.decision == .reject }.map(\.stem))
+        let agreedRejects = localRejects.intersection(remoteRejects)
+        return (skipped, SyncLedger.status(date: date, photos: current, rejects: agreedRejects,
+                                           states: verifiedStates, checked: checked, unsyncable: unsyncable))
     }
 
     // MARK: - Rendered edited keepers (§7)

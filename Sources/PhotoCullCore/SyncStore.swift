@@ -546,7 +546,7 @@ public enum SyncStore {
 
     /// Every write for a finalized date is a 409 that names the reason, so a
     /// Mac pass can skip it instead of failing (§7).
-    static func refuseFinalized(cfg: PCConfig, date: String) throws {
+    public static func refuseFinalized(cfg: PCConfig, date: String) throws {
         guard try isFinalized(cfg: cfg, date: date) else { return }
         throw finalizedError(date)
     }
@@ -745,6 +745,10 @@ public enum SyncStore {
             // first, then session — the same order as `SyncUpload.finish`.
             let session = try lockSession(sessionDir, date: date)
             defer { session.releaseLock() }
+            // Recheck the finalized marker and folder visibility under both
+            // locks so a PUT that raced Finalize cannot reopen a finalized date.
+            try refuseFinalized(cfg: cfg, date: date)
+            try sessionDir.verifyVisible()
             guard session.identity.sameObject(sessionDir.identity) else {
                 throw SyncError.conflict("session \(date) changed; retry")
             }

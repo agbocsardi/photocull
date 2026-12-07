@@ -198,6 +198,10 @@ final class RemoteCull: ObservableObject {
             pairingNote = "Could not create a pairing key."
             return
         }
+        if RemoteTokenStore.persists && !fresh.saved {
+            pairingNote = "Pairing key could not be saved to your Keychain; kept the previous key."
+            return
+        }
         let wasServing = enabled
         if wasServing {
             await hooks.stop()
@@ -207,9 +211,7 @@ final class RemoteCull: ObservableObject {
         }
         token = fresh.token
         qrCache = nil
-        pairingNote = RemoteTokenStore.persists && !fresh.saved
-            ? "Pairing key could not be saved to your Keychain"
-            : nil
+        pairingNote = nil
         if wasServing {
             await beginServing()
         }

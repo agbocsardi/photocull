@@ -107,9 +107,10 @@ public enum ImmichEdits {
     public static func isEdited(session: Session, stem: String) -> Bool {
         guard session.get(stem) != .reject else { return false }
         let crop = session.crop(for: stem)
-        let tilt = session.tilt(for: stem)
-        let turns = session.quarterTurns(for: stem)
-        return !(crop?.isFullFrame ?? true) || tilt != 0 || turns != 0
+        let rawTilt = session.tilt(for: stem)
+        let tilt = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
+        let turns = ((session.quarterTurns(for: stem) % 4) + 4) % 4
+        return !(crop?.isFullFrame ?? true) || abs(tilt) >= 0.05 || turns != 0
     }
 
     /// Plan directly from a session and scanned pairs already captured under a
@@ -119,11 +120,14 @@ public enum ImmichEdits {
                             destinationFolder: URL) -> [Job] {
         var jobs: [Job] = []
         for pair in jpgPairs where isEdited(session: session, stem: pair.stem) {
+            let rawTilt = session.tilt(for: pair.stem)
+            let clamped = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
+            let tilt = abs(clamped) >= 0.05 ? clamped : 0
             jobs.append(Job(date: date, stem: pair.stem, source: pair.jpg,
                             destination: destinationFolder.appendingPathComponent(pair.stem + "-edit.jpg"),
                             crop: session.crop(for: pair.stem),
-                            tilt: session.tilt(for: pair.stem),
-                            quarterTurns: session.quarterTurns(for: pair.stem)))
+                            tilt: tilt,
+                            quarterTurns: ((session.quarterTurns(for: pair.stem) % 4) + 4) % 4))
         }
         return jobs
     }
@@ -186,31 +190,51 @@ public enum ImmichEdits {
     /// leave an edit on a stem Finalize reused.
     public static func rekey(_ jobs: [Job], archivedNames: [String: String]) throws {
         var failures: [String] = []
-        for job in jobs {
-            do { try rekey(job, archivedNames: archivedNames) }
-            catch { failures.append("\(job.destination.lastPathComponent): \(error.localizedDescription)") }
+        // Group by directory and perform two-phase exclusive renames so
+        // rekeying `A-edit.jpg` -> `A_2-edit.jpg` can never overwrite
+        // `A_2-edit.jpg` before it is moved to `A_2_2-edit.jpg`.
+        let byFolder = Dictionary(grouping: jobs, by: { $0.destination.deletingLastPathComponent() })
+        for (folder, folderJobs) in byFolder {
+            let directory: FinalizeDirectory
+            do { directory = try FinalizeDirectory(folder) } catch {
+                failures.append("\(folder.path): \(error.localizedDescription)")
+                continue
+            }
+            struct Staged {
+                let job: Job
+                let tempName: String
+                let wanted: String
+            }
+            var staged: [Staged] = []
+            // Phase 1: remove unarchived renders; move renamed renders to unique temp names.
+            for job in folderJobs {
+                let renderName = job.destination.lastPathComponent
+                guard let archived = archivedNames[job.source.lastPathComponent] else {
+                    _ = try? directory.unlink(renderName)
+                    continue
+                }
+                let stem = URL(fileURLWithPath: archived).deletingPathExtension().lastPathComponent
+                let wanted = stem.uppercased() + "-edit.jpg"
+                guard wanted != renderName else { continue }
+                let tempName = ".rekey-\(UUID().uuidString).jpg"
+                if exclusiveRename(directory.fd, renderName, directory.fd, tempName) == 0 {
+                    staged.append(Staged(job: job, tempName: tempName, wanted: wanted))
+                } else {
+                    let reason = String(cString: strerror(errno))
+                    _ = try? directory.unlink(renderName)
+                    failures.append("\(renderName): \(folder.path)/\(renderName) → \(wanted): \(reason)")
+                }
+            }
+            // Phase 2: promote every staged temp render to its final archive stem exclusively.
+            for item in staged {
+                if exclusiveRename(directory.fd, item.tempName, directory.fd, item.wanted) != 0 {
+                    let reason = String(cString: strerror(errno))
+                    _ = try? directory.unlink(item.tempName)
+                    failures.append("\(item.job.destination.lastPathComponent): \(folder.path)/\(item.wanted): \(reason)")
+                }
+            }
         }
         guard failures.isEmpty else { throw EditError.cannotName(failures.joined(separator: "; ")) }
-    }
-
-    private static func rekey(_ job: Job, archivedNames: [String: String]) throws {
-        let folder = job.destination.deletingLastPathComponent()
-        let directory = try FinalizeDirectory(folder)
-        let renderName = job.destination.lastPathComponent
-        guard let archived = archivedNames[job.source.lastPathComponent] else {
-            _ = try? directory.unlink(renderName)
-            return
-        }
-        let stem = URL(fileURLWithPath: archived).deletingPathExtension().lastPathComponent
-        let wanted = stem.uppercased() + "-edit.jpg"
-        guard wanted != renderName else { return }
-        guard renameat(directory.fd, renderName, directory.fd, wanted) == 0 else {
-            let reason = String(cString: strerror(errno))
-            // Never leave the edit on its inbox stem: Finalize may have given
-            // that stem to an older photo in the archive.
-            _ = try? directory.unlink(renderName)
-            throw EditError.cannotName("\(folder.path)/\(renderName) → \(wanted): \(reason)")
-        }
     }
 
     // MARK: - Cleanup
