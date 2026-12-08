@@ -100,7 +100,7 @@ async function init() {
 function cacheElements() {
   const ids = [
     'view-pair', 'view-sessions', 'view-cull',
-    'pair-title', 'pair-body',
+    'pair-title', 'pair-body', 'pair-form', 'pair-input', 'pair-submit', 'pair-error',
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
@@ -151,6 +151,10 @@ function wireEvents() {
   el.refresh.addEventListener('click', () => loadSessions());
   el.listErrorRetry.addEventListener('click', () => loadSessions());
   el.unpair.addEventListener('click', unpair);
+  el.pairForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    pairFromInput();
+  });
 
   wireStageGestures();
   wireCropGestures();
@@ -188,6 +192,42 @@ function takeTokenFromHash() {
   const url = location.pathname + location.search;
   history.replaceState(null, '', url || '/');
   return token.trim() || null;
+}
+
+// A Home Screen web app on iOS has its own storage, so a token stored by the
+// Safari tab never reaches it: let the user paste the token (or the whole link).
+async function pairFromInput() {
+  const raw = el.pairInput.value.trim();
+  const hash = raw.indexOf('#token=');
+  let token = hash >= 0 ? raw.slice(hash + 7) : raw;
+  try {
+    token = decodeURIComponent(token);
+  } catch {
+    /* keep raw */
+  }
+  token = token.trim();
+  if (!token) return;
+  el.pairSubmit.disabled = true;
+  el.pairError.hidden = true;
+  try {
+    await new Api(token).health();
+  } catch (err) {
+    el.pairError.textContent = err instanceof ApiError && err.status === 401
+      ? 'That token was not accepted.'
+      : `Couldn’t reach the server (${err.message}).`;
+    el.pairError.hidden = false;
+    return;
+  } finally {
+    el.pairSubmit.disabled = false;
+  }
+  try {
+    await store.setToken(token);
+  } catch (err) {
+    console.warn('could not store the pairing token', err);
+  }
+  el.pairInput.value = '';
+  startWithToken(token);
+  render();
 }
 
 async function startWithToken(token) {

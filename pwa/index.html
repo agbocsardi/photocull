@@ -27,6 +27,12 @@
       On your Mac, turn on <strong>Cull from phone</strong> in PhotoCull and open the link
       it shows (or scan its QR code) on this device.
     </p>
+    <form id="pair-form" class="pair-form" autocomplete="off">
+      <input id="pair-input" type="password" placeholder="Or paste the token or pairing link"
+             autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Token or pairing link">
+      <button id="pair-submit" class="mini-btn" type="submit">Pair</button>
+    </form>
+    <p id="pair-error" class="pair-error" hidden></p>
   </div>
 </section>
 
