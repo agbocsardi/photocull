@@ -155,7 +155,9 @@ to delete when no upload is running.
 ## 8. Finalize on the server
 
 A decided session can be finalized where its photos live
-([REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)):
+([REMOTE-CULL.md §8](REMOTE-CULL.md#8-server-side-finalize)) — from the phone
+with **Finalize…** in the session's culling view (shown because this host's
+`/api/health` carries `"finalize": true`), or by hand:
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \

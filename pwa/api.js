@@ -1,5 +1,5 @@
 // HTTP client for the PhotoCull API v1 (docs/REMOTE-CULL.md §3).
-// Same-origin only: the PWA is served by the Mac host.
+// Same-origin only: the PWA is served by the Mac host or by photocull-serve.
 
 export class ApiError extends Error {
   constructor(status, message, { finalized = false } = {}) {
@@ -61,6 +61,17 @@ export class Api {
     return this.request(`/api/sessions/${encodeURIComponent(date)}/changes`, {
       method: 'POST',
       body: JSON.stringify({ changes }),
+    });
+  }
+
+  /**
+   * Server-side Finalize (REMOTE-CULL.md §8). Only hosts whose health says
+   * `finalize: true` have the route. Returns the finalized session's summary.
+   */
+  finalize(date) {
+    return this.request(`/api/sessions/${encodeURIComponent(date)}/finalize`, {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
     });
   }
 }

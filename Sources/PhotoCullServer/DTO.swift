@@ -31,15 +31,20 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     /// Optional and additive: absent unless the host has the Immich hand-off
     /// configured, so a client that does not know it sees the old body.
     public var immich: ImmichHealth?
+    /// Optional and additive: `true` only on a host that registers
+    /// `POST /api/sessions/{date}/finalize` (§8); absent everywhere else, so the
+    /// Mac's embedded API keeps its old body and the PWA hides Finalize there.
+    public var finalize: Bool?
 
     public init(ok: Bool = true, api: Int = 1, name: String, mode: String, upload: Bool,
-                immich: ImmichHealth? = nil) {
+                immich: ImmichHealth? = nil, finalize: Bool? = nil) {
         self.ok = ok
         self.api = api
         self.name = name
         self.mode = mode
         self.upload = upload
         self.immich = immich
+        self.finalize = finalize
     }
 }
 

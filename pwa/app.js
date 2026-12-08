@@ -2,7 +2,10 @@
 //
 // Decisions are applied optimistically to local state and queued in IndexedDB
 // (see store.js); sync.js flushes the queue and hands back the authoritative
-// session body. The PWA never finalizes, deletes or moves anything.
+// session body. The PWA never deletes or moves anything itself; its one
+// destructive action is asking a home server (`photocull-serve`, health
+// `finalize: true`) to run its own Finalize after an explicit confirmation
+// (docs/REMOTE-CULL.md §8). The Mac's embedded host has no such route.
 
 import { Api, ApiError } from './api.js';
 import {
@@ -27,6 +30,9 @@ const state = {
   api: null,
   sync: null,
   hostName: '',
+  canFinalize: null, // health `finalize: true`; null until health answered
+  finalizing: false, // a server Finalize request (or its pre-flush) is running
+  finCounts: null, // keep/reject/undecided the open Finalize sheet shows
   view: 'boot',
   serial: 0,
   fetchSeq: 0, // bumped at every session request start (poll, POST, open)
@@ -109,6 +115,8 @@ function cacheElements() {
     'cull-controls', 'crop-controls', 'crop-reset', 'crop-cancel', 'crop-apply',
     'tilt-range', 'tilt-readout', 'tilt-zero',
     'btn-keep', 'btn-reject', 'btn-prev', 'btn-next', 'btn-rotate', 'btn-crop', 'toast',
+    'btn-finalize', 'finalize-sheet', 'fin-date', 'fin-counts', 'fin-body', 'fin-error',
+    'fin-cancel', 'fin-confirm',
   ];
   for (const id of ids) el[toCamel(id)] = document.getElementById(id);
   views.pair = el.viewPair;
@@ -133,6 +141,9 @@ function wireEvents() {
   el.btnNext.addEventListener('click', () => step(1));
   el.btnRotate.addEventListener('click', () => rotate());
   el.btnCrop.addEventListener('click', () => toggleCropMode());
+  el.btnFinalize.addEventListener('click', openFinalizeSheet);
+  el.finCancel.addEventListener('click', closeFinalizeSheet);
+  el.finConfirm.addEventListener('click', confirmFinalize);
 
   el.cropReset.addEventListener('click', resetDraft);
   el.cropCancel.addEventListener('click', () => exitCropMode({ apply: false }));
@@ -144,7 +155,7 @@ function wireEvents() {
     btn.addEventListener('click', () => setDraftAspect(btn.dataset.ratio));
   }
 
-  for (const btn of document.querySelectorAll('.filter-btn')) {
+  for (const btn of document.querySelectorAll('.filter-btn[data-filter]')) {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
   }
 
@@ -266,18 +277,28 @@ async function startWithToken(token) {
   const count = await state.sync.refresh();
   if (count > 0) state.sync.kick();
 
+  await loadHealth();
+}
+
+async function loadHealth() {
+  if (!state.api) return;
+  const token = state.token;
+  const authGen = state.authGen;
   try {
     const health = await state.api.health();
     if (authGen !== state.authGen) return;
     state.hostName = (health && health.name) || '';
     el.hostName.textContent = state.hostName;
     el.hostName.title = state.hostName;
+    // Only photocull-serve advertises the §8 route; the Mac's API omits it.
+    state.canFinalize = Boolean(health && health.finalize === true);
+    updateTopbar();
   } catch (err) {
     if (authGen !== state.authGen) return;
     if (err instanceof ApiError && err.status === 401) {
       return unpair({ revoked: true, expectedToken: token });
     }
-    /* unreachable host: the session list shows the error */
+    /* unreachable host: the session list shows the error; retried on the next load */
   }
 }
 
@@ -294,6 +315,7 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
   state.sync = null;
   state.token = null;
   state.api = null;
+  state.canFinalize = null;
   state.serverSession = null;
   state.session = null;
   state.sessionClosed = false;
@@ -338,6 +360,7 @@ function setView(name) {
   if (name !== 'cull') {
     stopPoll();
     closeCropEditor();
+    closeFinalizeSheet();
   }
 }
 
@@ -407,6 +430,7 @@ async function loadSessions({ silent = false } = {}) {
     state.sessions = sessions;
     el.listError.hidden = true;
     state.unreachable = false;
+    if (state.canFinalize === null) loadHealth();
     renderSync();
     renderSessions();
   } catch (err) {
@@ -537,6 +561,7 @@ async function openSession(date) {
     if (serial !== state.serial || authGen !== state.authGen) return;
     applySession(body, { initial: true, seq });
     startPoll();
+    if (state.canFinalize === null) loadHealth();
   } catch (err) {
     if (serial !== state.serial || authGen !== state.authGen) return;
     if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true, expectedToken: token });
@@ -728,10 +753,12 @@ function updateTopbar() {
   el.btnCrop.title = photo && (photo.crop || Math.abs(photo.tilt) > 0)
     ? 'Crop and tilt (edited)'
     : 'Crop and tilt';
+  el.btnFinalize.hidden = !state.canFinalize || !state.session || closed;
+  el.btnFinalize.disabled = locked || state.finalizing;
 }
 
 function renderFilters() {
-  for (const btn of document.querySelectorAll('.filter-btn')) {
+  for (const btn of document.querySelectorAll('.filter-btn[data-filter]')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.filter === state.filter));
   }
 }
@@ -1390,7 +1417,8 @@ function stopPoll() {
   state.pollTimer = 0;
 }
 
-async function pollOnce() {
+async function pollOnce({ force = false } = {}) {
+  if (!force && !el.finalizeSheet.hidden) return; // the open sheet shows a snapshot
   if (state.polling || !state.api || state.view !== 'cull' || !state.date || state.sessionClosed) return;
   if (document.visibilityState !== 'visible') return;
   state.polling = true;
@@ -1562,6 +1590,15 @@ function onKeyDown(event) {
   if (state.view !== 'cull') return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
 
+  if (!el.finalizeSheet.hidden) {
+    // The sheet owns the keyboard: no shortcut confirms; Enter/Space press only the focused sheet button.
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeFinalizeSheet();
+    }
+    return;
+  }
+
   if (state.cropMode) {
     // Let focused buttons/inputs handle Enter/Space natively so pressing Enter
     // on Cancel does not accidentally Apply the draft.
@@ -1680,6 +1717,228 @@ async function registerServiceWorker() {
 function postTokenToWorker(token) {
   const controller = navigator.serviceWorker && navigator.serviceWorker.controller;
   if (controller) controller.postMessage({ type: 'token', token });
+}
+
+// ------------------------------------------------------- server Finalize
+
+/** Counts of the session as this device shows it, pending local edits included. */
+function sessionCounts() {
+  return countDecisions(state.session ? state.session.photos : []);
+}
+
+function countDecisions(photos) {
+  const counts = { keep: 0, reject: 0, undecided: 0, total: 0 };
+  for (const photo of photos) {
+    counts.total += 1;
+    if (photo.decision === 'keep') counts.keep += 1;
+    else if (photo.decision === 'reject') counts.reject += 1;
+    else counts.undecided += 1;
+  }
+  return counts;
+}
+
+function sameCounts(a, b) {
+  return a.keep === b.keep && a.reject === b.reject && a.undecided === b.undecided;
+}
+
+function renderFinalizeCounts({ keep, reject, undecided }) {
+  el.finCounts.textContent = '';
+  el.finCounts.append(
+    countSpan('keep', keep),
+    countSpan('reject', reject),
+    countSpan('undecided', undecided),
+  );
+}
+
+/** Shows `counts` in the sheet; they are what a confirm tap agrees to. */
+function showFinalizePlan(counts) {
+  state.finCounts = counts;
+  renderFinalizeCounts(counts);
+  if (counts.undecided > 0) {
+    el.finBody.textContent =
+      `${counts.undecided} photo${counts.undecided === 1 ? ' is' : 's are'} still undecided. ` +
+      'The server only finalizes a session where every photo is kept or rejected.';
+  } else {
+    el.finBody.textContent =
+      `The server moves ${counts.keep} keeper${counts.keep === 1 ? '' : 's'} to its archive and ` +
+      `${counts.reject} reject${counts.reject === 1 ? '' : 's'} to its trash folder, which it ` +
+      'empties after its retention period. The session leaves the inbox. ' +
+      'This cannot be undone from the app.';
+  }
+  el.finConfirm.disabled = counts.undecided > 0;
+}
+
+function openFinalizeSheet() {
+  if (!state.canFinalize || !state.session || state.sessionClosed || state.cropMode) return;
+  cancelStageDrag();
+  stopPoll(); // the sheet shows a snapshot; polling resumes when it closes
+  el.finDate.textContent = state.date;
+  el.finError.hidden = true;
+  el.finCancel.textContent = 'Cancel';
+  el.finConfirm.hidden = false;
+  showFinalizePlan(sessionCounts());
+  el.finalizeSheet.hidden = false;
+  el.viewCull.inert = true; // Keep / Reject behind the sheet take no keys or taps
+  el.finCancel.focus();
+}
+
+function hideFinalizeSheet() {
+  el.finalizeSheet.hidden = true;
+  el.viewCull.inert = false;
+}
+
+function closeFinalizeSheet() {
+  if (state.finalizing || !el.finalizeSheet || el.finalizeSheet.hidden) return;
+  hideFinalizeSheet();
+  if (state.view === 'cull' && !state.sessionClosed) startPoll();
+}
+
+function showFinalizeError(message) {
+  el.finError.textContent = message;
+  el.finError.hidden = false;
+}
+
+/**
+ * Reads the session straight from the server (pollOnce may be busy and skip),
+ * adopts it, and returns the server's own counts — what Finalize would move.
+ */
+async function fetchServerCounts(date, stale) {
+  const seq = ++state.fetchSeq;
+  const body = await state.api.session(date);
+  if (stale()) return null;
+  if (state.view === 'cull' && state.date === body.date) {
+    state.unreachable = false;
+    applySession(body, { seq });
+  }
+  return countDecisions(
+    (Array.isArray(body.photos) ? body.photos : []).map((photo) => ({ decision: photo.decision })),
+  );
+}
+
+async function confirmFinalize() {
+  if (state.finalizing || !state.api || !state.date || state.sessionClosed || !state.finCounts) return;
+  const date = state.date;
+  const serial = state.serial;
+  const authGen = state.authGen;
+  const token = state.token;
+  const shown = state.finCounts; // what the user just agreed to
+  // The user left this session (history back) or unpaired while it ran.
+  const stale = () => serial !== state.serial || authGen !== state.authGen;
+  let phase = 'sync'; // sync -> verify -> finalize: only `finalize` can have moved anything
+  let lockConfirm = false; // the outcome needs a look before another attempt
+  state.finalizing = true;
+  el.finConfirm.disabled = true;
+  el.finCancel.disabled = true;
+  el.finError.hidden = true;
+  el.finConfirm.textContent = 'Syncing…';
+  updateTopbar();
+  try {
+    // The server finalizes what it has: every local decision must be there first.
+    const left = state.sync ? await state.sync.settle(date) : 0;
+    if (stale()) return;
+    if (left !== 0) {
+      showFinalizeError(
+        left > 0
+          ? `${left} change${left === 1 ? '' : 's'} on this device ${left === 1 ? 'has' : 'have'} not reached the server yet. Nothing was finalized; try again once synced.`
+          : 'Sync stopped. Nothing was finalized.',
+      );
+      return;
+    }
+    // settle() can drop a rejected change, and another device or the Mac can
+    // change a decision while the sheet is open: compare with the server now.
+    phase = 'verify';
+    el.finConfirm.textContent = 'Checking…';
+    const now = await fetchServerCounts(date, stale);
+    if (!now) return;
+    if (!sameCounts(now, shown)) {
+      showFinalizePlan(now);
+      showFinalizeError(
+        'The counts changed on the server since this sheet opened. Nothing was finalized; ' +
+          (now.undecided > 0 ? 'decide the remaining photos first.' : 'check them and tap Finalize again.'),
+      );
+      return;
+    }
+    phase = 'finalize';
+    el.finConfirm.textContent = 'Finalizing…';
+    const summary = await state.api.finalize(date);
+    const total = num(summary && summary.total);
+    const keep = num(summary && summary.keep);
+    const reject = num(summary && summary.reject);
+    const text =
+      `Finalized ${total} photo${total === 1 ? '' : 's'}: ` +
+      `${keep} moved to the archive, ${reject} to the server’s trash.`;
+    if (authGen !== state.authGen) return;
+    state.sessions = state.sessions.filter((entry) => entry.date !== date);
+    if (stale()) {
+      toast(`${date}: ${text}`);
+      if (state.view === 'sessions') loadSessions({ silent: true });
+      return;
+    }
+    renderFinalizeCounts({ keep, reject, undecided: num(summary && summary.undecided) });
+    el.finBody.textContent = text;
+    el.finConfirm.hidden = true;
+    el.finCancel.textContent = 'Done';
+    markSessionClosed('This session was finalized.');
+  } catch (err) {
+    if (authGen !== state.authGen) return;
+    const status = err instanceof ApiError ? err.status : -1;
+    if (status === 401) {
+      unpair({ revoked: true, expectedToken: token });
+      return;
+    }
+    let reason;
+    if (phase !== 'finalize') {
+      reason = status === 0
+        ? 'Can’t reach the server. Nothing was finalized.'
+        : `Couldn’t check the session: ${err.message}. Nothing was finalized.`;
+    } else if (status === 0 || status === -1) {
+      // The request may have reached the server and run; a retry would 404 then.
+      lockConfirm = true;
+      reason =
+        'No answer from the server, so whether this session was finalized is unknown. ' +
+        'Go back and reopen it to check.';
+    } else if (status === 500) {
+      // A failed move can leave photos half moved, with a recovery record.
+      lockConfirm = true;
+      reason =
+        `Finalize failed on the server: ${err.message}. Some photos may already have moved; ` +
+        'check the server log and the session’s recovery record before trying again.';
+    } else {
+      // 409 undecided / still arriving / collision / locked, 404, 400:
+      // the server's own words say why.
+      reason = `Not finalized: ${err.message}`;
+    }
+    if (stale()) {
+      toast(`${date}: ${reason}`);
+      return;
+    }
+    showFinalizeError(reason);
+    if (status === 404 || (status === 409 && err.finalized)) {
+      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+    } else if (status === 409) {
+      // Show what the server sees now (e.g. a photo reset to undecided elsewhere).
+      try {
+        const now = await fetchServerCounts(date, stale);
+        if (now && !stale()) showFinalizePlan(now);
+      } catch (refreshErr) {
+        if (!stale() && refreshErr instanceof ApiError && (refreshErr.status === 404 || refreshErr.finalized)) {
+          markSessionClosed(refreshErr.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+        }
+        /* otherwise keep the refusal text; the counts stay as they were */
+      }
+    }
+  } finally {
+    state.finalizing = false;
+    el.finCancel.disabled = false;
+    el.finConfirm.textContent = 'Finalize';
+    if (stale() || state.view !== 'cull') {
+      hideFinalizeSheet();
+    } else {
+      el.finConfirm.disabled =
+        lockConfirm || state.sessionClosed || !state.finCounts || state.finCounts.undecided > 0;
+      updateTopbar();
+    }
+  }
 }
 
 // -------------------------------------------------------------------- toast
