@@ -17,9 +17,9 @@ echo "==> scripts/build-image-core.sh"
 UNIVERSAL="${UNIVERSAL:-0}" "$ROOT/scripts/build-image-core.sh"
 
 echo "==> swift build -c $CONF --product PhotoCull ${ARCH_FLAGS[*]:-}"
-swift build -c "$CONF" --product PhotoCull ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
+swift build --build-system native -c "$CONF" --product PhotoCull ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
 
-BIN="$(swift build -c "$CONF" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --show-bin-path)"
+BIN="$(swift build --build-system native -c "$CONF" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --show-bin-path)"
 APP="$ROOT/dist/PhotoCull.app"
 
 rm -rf "$APP"
