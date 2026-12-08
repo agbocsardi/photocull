@@ -2,6 +2,36 @@
    Ink palette and accents mirror the Mac app icon (icon/NOTES.md):
    ink #2B322E → #191F1C, blades teal → green, amber for crop. */
 
+/* Installed iOS 26+ web apps draw a Liquid Glass edge blur just below the status
+   bar, over the page. Top content clears it by an extra 1rem in standalone mode,
+   and an opaque band (.status-backdrop, index.html) covers the status bar and that
+   zone. Same fix as the durable-nanobot PWA. */
+:root { --inset-top: env(safe-area-inset-top, 0px); }
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    :root { --inset-top: calc(env(safe-area-inset-top, 0px) + 1rem); }
+  }
+}
+
+.status-backdrop { display: none; }
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    .status-backdrop {
+      display: block;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: max(6px, var(--inset-top));
+      background: var(--ink-0);
+      pointer-events: none;
+      z-index: 1000;
+    }
+    /* Match the culling top bar. */
+    body:has(#view-cull:not([hidden])) .status-backdrop { background: var(--ink-1); }
+  }
+}
+
 :root {
   --ink-0: #101412;
   --ink-1: #171C1A;
@@ -80,7 +110,7 @@ button {
 .pair {
   align-items: center;
   justify-content: center;
-  padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+  padding: max(24px, var(--inset-top)) 24px max(24px, env(safe-area-inset-bottom));
 }
 
 .pair-card {
@@ -126,7 +156,7 @@ button {
 
 /* ---------- session list ---------- */
 
-.sessions { padding-top: env(safe-area-inset-top); }
+.sessions { padding-top: var(--inset-top); }
 
 .page-head {
   padding: 14px 16px 10px;
@@ -270,7 +300,7 @@ button {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: calc(6px + env(safe-area-inset-top)) 12px 8px;
+  padding: calc(6px + var(--inset-top)) 12px 8px;
   background: var(--ink-1);
   border-bottom: 1px solid var(--line);
 }
@@ -626,7 +656,7 @@ button {
   .nav-btn { min-height: 36px; }
   .crop-action { min-height: 38px; }
   .tilt-range { height: 28px; }
-  .topbar { padding-top: calc(2px + env(safe-area-inset-top)); padding-bottom: 6px; }
+  .topbar { padding-top: calc(2px + var(--inset-top)); padding-bottom: 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
