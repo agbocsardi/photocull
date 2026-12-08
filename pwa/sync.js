@@ -28,6 +28,7 @@ export class Sync {
     this.disposed = false;
 
     this.busy = false;
+    this.running = Promise.resolve(); // the flush pass in progress, for settle()
     this.queued = false;
     this.backoff = FIRST_DELAY;
     this.timer = 0;
@@ -204,12 +205,32 @@ export class Sync {
     return { status: finalized ? 'finalized' : 'dropped' };
   }
 
-  async flush() {
-    if (this.disposed) return;
+  /**
+   * Send everything queued now and report what is still waiting for `date`:
+   * waits out a pass already running, then runs one more. Server Finalize
+   * calls this so the host sees every local change before it moves photos.
+   */
+  async settle(date) {
+    if (this.disposed) return -1;
+    clearTimeout(this.timer);
+    if (this.running) await this.running;
+    if (this.disposed) return -1;
+    await this.flush();
+    if (this.disposed) return -1;
+    return (await store.allPending()).filter((rec) => rec.date === date).length;
+  }
+
+  flush() {
+    if (this.disposed) return Promise.resolve();
     if (this.busy) {
       this.queued = true;
-      return;
+      return this.running;
     }
+    this.running = this.runFlush();
+    return this.running;
+  }
+
+  async runFlush() {
     this.busy = true;
     this.queued = false;
     try {

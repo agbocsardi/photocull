@@ -80,6 +80,10 @@ A host with the Immich hand-off configured (§9) adds
 for good. The field is absent everywhere else, so a client that ignores it sees
 the same body as before.
 
+A host that registers §8's `POST /api/sessions/{date}/finalize`
+(`photocull-serve`) adds `"finalize": true`. The Mac's embedded API omits the
+field, so a client shows a Finalize action only where the field is `true`.
+
 ### GET /api/sessions
 ```json
 {"sessions": [{"date": "2026-11-20", "total": 120, "keep": 30, "reject": 12,
@@ -613,7 +617,15 @@ rejects into a trash folder of its own.
 
 ### POST /api/sessions/{date}/finalize
 Only hosts that register it have it — `photocull-serve`, like §7 — so on the
-Mac's embedded API the path is an ordinary 404.
+Mac's embedded API the path is an ordinary 404. Those hosts say so in
+`GET /api/health` with `"finalize": true` (§3).
+
+The PWA offers it as **Finalize…** in a session's culling view, only when health
+says `finalize: true`. Before it sends `{"confirm": true}` it flushes its offline
+change queue for that date and refuses, client-side, while any change is still
+pending; its confirm sheet shows the keep / reject / undecided counts and what
+moves where, and a refusal shows the body's `error` text. This is the PWA's only
+destructive request; it never finalizes on the Mac.
 
 Body optional: `{"confirm": true}`, or no body at all; anything else – any other
 field, any other value, invalid JSON – is a 400. The field records the client's

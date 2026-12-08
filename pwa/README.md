@@ -3,8 +3,9 @@
 The phone side of **Cull from phone**. Plain HTML/CSS/ES modules: no build step,
 no npm, no CDN, works offline once installed. The Mac host serves this directory
 at `/` next to the `/api` routes described in
-[`docs/REMOTE-CULL.md`](../docs/REMOTE-CULL.md); the PWA adds nothing to that
-contract and never finalizes, deletes or moves a file.
+[`docs/REMOTE-CULL.md`](../docs/REMOTE-CULL.md). It never deletes or moves a
+file itself; its one destructive request is asking a home server to run its own
+Finalize (below). On the Mac's embedded host it never finalizes anything.
 
 ## Files
 
@@ -80,6 +81,26 @@ and clears when it is full-frame within 0.5%.
 transform and the outbox comparisons can never drift apart; it matches
 `image-core`'s `cover_scale`/`crop_rect` and the Mac's `CropOverlay`/
 `AppState.commitCrop` rules.
+
+## Server Finalize (home server only)
+
+`photocull-serve` answers `GET /api/health` with `"finalize": true`; the Mac's
+embedded API does not, and there the button never appears. On a home server the
+culling view's filter row carries **Finalize…** (amber). It opens a sheet with
+the session's keep / reject / undecided counts as this device shows them and
+what will happen: keepers to the server's archive, rejects to its trash folder
+(emptied after `--trash-retention-days`), the session leaves the inbox, and it
+cannot be undone from the app. With undecided photos the confirm button stays
+disabled (the server would refuse with 409 anyway).
+
+Tapping **Finalize** first flushes the offline queue (`Sync.settle`) and refuses
+if any change for that date is still pending, so the server finalizes exactly
+what the phone shows. Then it POSTs `{"confirm": true}` to
+`/api/sessions/{date}/finalize` (REMOTE-CULL §8). The buttons are disabled while
+it runs (no double submit), `Esc` cancels the sheet and `Enter` never confirms.
+Success shows the server's summary and closes the session; a refusal (409
+undecided / still arriving / collision / locked, 404, 500) shows the server's
+`error` text, and a 409 re-reads the session so the counts match the server.
 
 ## Offline-first
 

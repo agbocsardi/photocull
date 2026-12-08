@@ -137,9 +137,11 @@ extension CullServer {
                                   upload: Bool, finalize: (any SessionFinalizer)?) {
         router.get("api/health") { _, _ in
             // §9: only a host with the Immich hand-off answers with the field.
+            // §8: only a host with the finalize route says so (`finalize: true`).
             let immich = await finalize?.immichHealth()
             return try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
-                                                   upload: upload, immich: immich))
+                                                   upload: upload, immich: immich,
+                                                   finalize: finalize == nil ? nil : true))
         }
 
         router.get("api/sessions") { _, _ in
