@@ -102,6 +102,9 @@ struct ContentView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
             }
+            // macOS 26 draws the principal item in a glass capsule; without inset
+            // the trailing badge runs into its rounded end.
+            .padding(.horizontal, 10)
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
