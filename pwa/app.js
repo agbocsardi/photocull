@@ -32,6 +32,7 @@ const state = {
   hostName: '',
   canFinalize: null, // health `finalize: true`; null until health answered
   finalizing: false, // a server Finalize request (or its pre-flush) is running
+  finCounts: null, // keep/reject/undecided the open Finalize sheet shows
   view: 'boot',
   serial: 0,
   fetchSeq: 0, // bumped at every session request start (poll, POST, open)
@@ -154,7 +155,7 @@ function wireEvents() {
     btn.addEventListener('click', () => setDraftAspect(btn.dataset.ratio));
   }
 
-  for (const btn of document.querySelectorAll('.filter-btn')) {
+  for (const btn of document.querySelectorAll('.filter-btn[data-filter]')) {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
   }
 
@@ -757,7 +758,7 @@ function updateTopbar() {
 }
 
 function renderFilters() {
-  for (const btn of document.querySelectorAll('.filter-btn')) {
+  for (const btn of document.querySelectorAll('.filter-btn[data-filter]')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.filter === state.filter));
   }
 }
@@ -1590,7 +1591,7 @@ function onKeyDown(event) {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
 
   if (!el.finalizeSheet.hidden) {
-    // The sheet owns the keyboard; Enter never confirms a Finalize by itself.
+    // The sheet owns the keyboard: no shortcut confirms; Enter/Space press only the focused sheet button.
     if (event.key === 'Escape') {
       event.preventDefault();
       closeFinalizeSheet();
@@ -1722,14 +1723,22 @@ function postTokenToWorker(token) {
 
 /** Counts of the session as this device shows it, pending local edits included. */
 function sessionCounts() {
+  return countDecisions(state.session ? state.session.photos : []);
+}
+
+function countDecisions(photos) {
   const counts = { keep: 0, reject: 0, undecided: 0, total: 0 };
-  for (const photo of state.session ? state.session.photos : []) {
+  for (const photo of photos) {
     counts.total += 1;
     if (photo.decision === 'keep') counts.keep += 1;
     else if (photo.decision === 'reject') counts.reject += 1;
     else counts.undecided += 1;
   }
   return counts;
+}
+
+function sameCounts(a, b) {
+  return a.keep === b.keep && a.reject === b.reject && a.undecided === b.undecided;
 }
 
 function renderFinalizeCounts({ keep, reject, undecided }) {
@@ -1741,36 +1750,46 @@ function renderFinalizeCounts({ keep, reject, undecided }) {
   );
 }
 
-function openFinalizeSheet() {
-  if (!state.canFinalize || !state.session || state.sessionClosed || state.cropMode) return;
-  cancelStageDrag();
-  stopPoll(); // the sheet shows a snapshot; polling resumes when it closes
-  const counts = sessionCounts();
-  el.finDate.textContent = state.date;
+/** Shows `counts` in the sheet; they are what a confirm tap agrees to. */
+function showFinalizePlan(counts) {
+  state.finCounts = counts;
   renderFinalizeCounts(counts);
-  el.finError.hidden = true;
-  el.finCancel.textContent = 'Cancel';
-  el.finConfirm.hidden = false;
   if (counts.undecided > 0) {
     el.finBody.textContent =
       `${counts.undecided} photo${counts.undecided === 1 ? ' is' : 's are'} still undecided. ` +
       'The server only finalizes a session where every photo is kept or rejected.';
-    el.finConfirm.disabled = true;
   } else {
     el.finBody.textContent =
       `The server moves ${counts.keep} keeper${counts.keep === 1 ? '' : 's'} to its archive and ` +
       `${counts.reject} reject${counts.reject === 1 ? '' : 's'} to its trash folder, which it ` +
       'empties after its retention period. The session leaves the inbox. ' +
       'This cannot be undone from the app.';
-    el.finConfirm.disabled = false;
   }
+  el.finConfirm.disabled = counts.undecided > 0;
+}
+
+function openFinalizeSheet() {
+  if (!state.canFinalize || !state.session || state.sessionClosed || state.cropMode) return;
+  cancelStageDrag();
+  stopPoll(); // the sheet shows a snapshot; polling resumes when it closes
+  el.finDate.textContent = state.date;
+  el.finError.hidden = true;
+  el.finCancel.textContent = 'Cancel';
+  el.finConfirm.hidden = false;
+  showFinalizePlan(sessionCounts());
   el.finalizeSheet.hidden = false;
+  el.viewCull.inert = true; // Keep / Reject behind the sheet take no keys or taps
   el.finCancel.focus();
+}
+
+function hideFinalizeSheet() {
+  el.finalizeSheet.hidden = true;
+  el.viewCull.inert = false;
 }
 
 function closeFinalizeSheet() {
   if (state.finalizing || !el.finalizeSheet || el.finalizeSheet.hidden) return;
-  el.finalizeSheet.hidden = true;
+  hideFinalizeSheet();
   if (state.view === 'cull' && !state.sessionClosed) startPoll();
 }
 
@@ -1779,14 +1798,34 @@ function showFinalizeError(message) {
   el.finError.hidden = false;
 }
 
+/**
+ * Reads the session straight from the server (pollOnce may be busy and skip),
+ * adopts it, and returns the server's own counts — what Finalize would move.
+ */
+async function fetchServerCounts(date, stale) {
+  const seq = ++state.fetchSeq;
+  const body = await state.api.session(date);
+  if (stale()) return null;
+  if (state.view === 'cull' && state.date === body.date) {
+    state.unreachable = false;
+    applySession(body, { seq });
+  }
+  return countDecisions(
+    (Array.isArray(body.photos) ? body.photos : []).map((photo) => ({ decision: photo.decision })),
+  );
+}
+
 async function confirmFinalize() {
-  if (state.finalizing || !state.api || !state.date || state.sessionClosed) return;
+  if (state.finalizing || !state.api || !state.date || state.sessionClosed || !state.finCounts) return;
   const date = state.date;
   const serial = state.serial;
   const authGen = state.authGen;
   const token = state.token;
+  const shown = state.finCounts; // what the user just agreed to
   // The user left this session (history back) or unpaired while it ran.
   const stale = () => serial !== state.serial || authGen !== state.authGen;
+  let phase = 'sync'; // sync -> verify -> finalize: only `finalize` can have moved anything
+  let lockConfirm = false; // the outcome needs a look before another attempt
   state.finalizing = true;
   el.finConfirm.disabled = true;
   el.finCancel.disabled = true;
@@ -1805,6 +1844,21 @@ async function confirmFinalize() {
       );
       return;
     }
+    // settle() can drop a rejected change, and another device or the Mac can
+    // change a decision while the sheet is open: compare with the server now.
+    phase = 'verify';
+    el.finConfirm.textContent = 'Checking…';
+    const now = await fetchServerCounts(date, stale);
+    if (!now) return;
+    if (!sameCounts(now, shown)) {
+      showFinalizePlan(now);
+      showFinalizeError(
+        'The counts changed on the server since this sheet opened. Nothing was finalized; ' +
+          (now.undecided > 0 ? 'decide the remaining photos first.' : 'check them and tap Finalize again.'),
+      );
+      return;
+    }
+    phase = 'finalize';
     el.finConfirm.textContent = 'Finalizing…';
     const summary = await state.api.finalize(date);
     const total = num(summary && summary.total);
@@ -1827,35 +1881,61 @@ async function confirmFinalize() {
     markSessionClosed('This session was finalized.');
   } catch (err) {
     if (authGen !== state.authGen) return;
-    if (err instanceof ApiError && err.status === 401) {
+    const status = err instanceof ApiError ? err.status : -1;
+    if (status === 401) {
       unpair({ revoked: true, expectedToken: token });
       return;
     }
-    const reason = err instanceof ApiError && err.status === 0
-      ? 'Can’t reach the server. Nothing was finalized.'
-      // 409 undecided / still arriving / collision / locked, 404, 400, 500:
+    let reason;
+    if (phase !== 'finalize') {
+      reason = status === 0
+        ? 'Can’t reach the server. Nothing was finalized.'
+        : `Couldn’t check the session: ${err.message}. Nothing was finalized.`;
+    } else if (status === 0 || status === -1) {
+      // The request may have reached the server and run; a retry would 404 then.
+      lockConfirm = true;
+      reason =
+        'No answer from the server, so whether this session was finalized is unknown. ' +
+        'Go back and reopen it to check.';
+    } else if (status === 500) {
+      // A failed move can leave photos half moved, with a recovery record.
+      lockConfirm = true;
+      reason =
+        `Finalize failed on the server: ${err.message}. Some photos may already have moved; ` +
+        'check the server log and the session’s recovery record before trying again.';
+    } else {
+      // 409 undecided / still arriving / collision / locked, 404, 400:
       // the server's own words say why.
-      : `Not finalized: ${err.message}`;
+      reason = `Not finalized: ${err.message}`;
+    }
     if (stale()) {
       toast(`${date}: ${reason}`);
       return;
     }
     showFinalizeError(reason);
-    if (err instanceof ApiError && err.status === 404) {
-      markSessionClosed('This session is no longer available.');
-    } else if (err instanceof ApiError && err.status === 409) {
+    if (status === 404 || (status === 409 && err.finalized)) {
+      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+    } else if (status === 409) {
       // Show what the server sees now (e.g. a photo reset to undecided elsewhere).
-      await pollOnce({ force: true });
-      if (!stale() && state.session) renderFinalizeCounts(sessionCounts());
+      try {
+        const now = await fetchServerCounts(date, stale);
+        if (now && !stale()) showFinalizePlan(now);
+      } catch (refreshErr) {
+        if (!stale() && refreshErr instanceof ApiError && (refreshErr.status === 404 || refreshErr.finalized)) {
+          markSessionClosed(refreshErr.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+        }
+        /* otherwise keep the refusal text; the counts stay as they were */
+      }
     }
   } finally {
     state.finalizing = false;
     el.finCancel.disabled = false;
     el.finConfirm.textContent = 'Finalize';
     if (stale() || state.view !== 'cull') {
-      el.finalizeSheet.hidden = true;
+      hideFinalizeSheet();
     } else {
-      el.finConfirm.disabled = state.sessionClosed || sessionCounts().undecided > 0;
+      el.finConfirm.disabled =
+        lockConfirm || state.sessionClosed || !state.finCounts || state.finCounts.undecided > 0;
       updateTopbar();
     }
   }

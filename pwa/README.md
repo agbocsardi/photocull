@@ -94,13 +94,24 @@ cannot be undone from the app. With undecided photos the confirm button stays
 disabled (the server would refuse with 409 anyway).
 
 Tapping **Finalize** first flushes the offline queue (`Sync.settle`) and refuses
-if any change for that date is still pending, so the server finalizes exactly
-what the phone shows. Then it POSTs `{"confirm": true}` to
-`/api/sessions/{date}/finalize` (REMOTE-CULL §8). The buttons are disabled while
-it runs (no double submit), `Esc` cancels the sheet and `Enter` never confirms.
-Success shows the server's summary and closes the session; a refusal (409
-undecided / still arriving / collision / locked, 404, 500) shows the server's
+if any change for that date is still pending. Then it re-reads the session from
+the server and compares its keep / reject / undecided counts with the ones the
+sheet showed: if another device changed a decision, or the server refused one of
+this device's changes while it flushed, the sheet shows the new counts, says they
+changed, and needs a fresh tap. Only then does it POST `{"confirm": true}` to
+`/api/sessions/{date}/finalize` (REMOTE-CULL §8). So the server finalizes what
+the sheet showed *as the server holds it*; decisions the Mac has made but not yet
+uploaded are invisible to the phone and the server alike. The buttons are
+disabled while it runs (no double submit) and the culling view behind the sheet
+is `inert`, so keys and taps cannot reach Keep / Reject. `Esc` cancels; focus
+starts on Cancel, and `Enter` / `Space` only press the focused sheet button.
+Success shows the server's summary and closes the session. A refusal (409
+undecided / still arriving / collision / locked, 404, 400) shows the server's
 `error` text, and a 409 re-reads the session so the counts match the server.
+A 500 reads "Finalize failed on the server" and keeps Finalize disabled: a move
+may have failed halfway and left a recovery record (see `docs/DEVELOPMENT.md`),
+so check the server log first. With no answer at all the outcome is unknown —
+reopen the session to check (if it went through, it is gone).
 
 ## Offline-first
 
