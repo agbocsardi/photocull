@@ -361,7 +361,7 @@ extension CullServer {
 extension CullServer {
     /// Registered only on hosts that accept a client's library (`photocull-serve`).
     /// The legacy `/api/sync` routes above stay registered next to these until
-    /// the Mac's `SyncClient` moves to this flow (docs/ARCHITECTURE.md Slice 4).
+    /// Slice 5 removes them together with the retired Mac sync client.
     private static func addUploadRoutes(to router: Router<BasicRequestContext>,
                                         upload: any UploadReceiver) {
         // Declare or resume a session. Idempotent, so a retried request is safe.

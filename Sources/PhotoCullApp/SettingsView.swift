@@ -100,8 +100,8 @@ struct SettingsView: View {
                     .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
                 RemoteCullPanel(remote: .shared)
                     .tabItem { Label("Cull from phone", systemImage: "iphone") }
-                ServerSyncPanel(sync: .shared, fixture: readOnly)
-                    .tabItem { Label("Server sync", systemImage: "arrow.up.circle") }
+                HomeServerPanel()
+                    .tabItem { Label("Home Server", systemImage: "server.rack") }
                 GeneralTab(draft: draft, readOnly: readOnly)
                     .tabItem { Label("General", systemImage: "gearshape") }
             }
@@ -140,6 +140,28 @@ struct SettingsView: View {
             }
         }
         .padding(Metric.sheetPadding)
+    }
+}
+
+// MARK: - Home Server
+
+/// Placeholder for the Local Library vs. Home Server switch (Slice 5,
+/// docs/ARCHITECTURE.md §4.3). The legacy date-addressed sync client is gone:
+/// it could not work against this branch's session-id API, and the unified host
+/// (Slice 4) replaces it.
+private struct HomeServerPanel: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.elementGap) {
+            Text("Home Server").font(Typo.headline).foregroundStyle(Palette.label)
+            Text("Home Server mode is coming in the next step. Until then PhotoCull runs "
+                 + "this Mac’s local library, and “Cull from phone” serves it from this Mac.")
+                .font(Typo.body)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(Metric.sheetPadding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 

@@ -1598,7 +1598,6 @@ final class AppState: ObservableObject {
         let token = UUID(), cfg = cfg, hooks = operationHooks
         let source = ingestSource.trimmingCharacters(in: .whitespacesAndNewlines)
         bulkOperation = .ingest(token)
-        ServerSync.shared.setIngesting(true)
         var progress = IngestProgress(); progress.running = true; ingestProgress = progress
         let throttle = ProgressThrottle()
         let publish: @Sendable (IngestProgress) -> Void = { [weak self] p in
@@ -1606,7 +1605,6 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.acceptIngestProgress(p, token: token) }
         }
         Task {
-            defer { ServerSync.shared.setIngesting(false) }
             // Capture authoritative callback totals even if MainActor publications are throttled/queued.
             let outcome: Result<IngestResult, Error>
             do {
@@ -1635,7 +1633,6 @@ final class AppState: ObservableObject {
                 // Ingest can add to any date: old pair lists/undo references must be reloaded, not saved.
                 finishFileOperation(affected: knownSessionDates)
                 warmPreviews(result.folders, cfg: cfg)
-                ServerSync.shared.request()
                 toastMessage("Ingested \(result.copied) files into \(result.folders.count) session(s)")
             case .failure(let error):
                 terminal.error = error.localizedDescription; ingestProgress = terminal

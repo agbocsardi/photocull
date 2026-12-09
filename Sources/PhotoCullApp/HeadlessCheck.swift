@@ -82,7 +82,10 @@ enum HeadlessCheck {
             let folder = Library.inboxFolder(cfg: cfg, date: newest.date)
             let pairs = try Library.pairs(cfg: cfg, date: newest.date)
             let session = try Session.load(folder: folder)
-            print("\ninspecting \(newest.date): \(pairs.count) pairs, last_index \(session.lastIndex)")
+            // `last_index` is the legacy sidecar's: the app's cursor lives in
+            // AppDefaults, keyed by library root + folder (docs/SLICE-3-PLAN.md).
+            // Kept as a disk diagnostic, not as anything the app reads back.
+            print("\ninspecting \(newest.date): \(pairs.count) pairs, legacy sidecar last_index \(session.lastIndex)")
             guard let first = pairs.first else { return 0 }
 
             print("  first: \(first.jpg.lastPathComponent) raw=\(first.rawExt ?? "—") decision=\(session.get(first.stem).rawValue)")

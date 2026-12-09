@@ -1,6 +1,6 @@
 # Slice 3 plan — the Mac on `LibraryClient`
 
-Status: **3a and 3b landed (2026-12-11), 3c next.** Design spec:
+Status: **3a, 3b and 3c landed (2026-12-11).** Design spec:
 [ARCHITECTURE.md](ARCHITECTURE.md) §1, §2, §4.1, §4.3. This note is the map for 3b/3c;
 the deviations the implementation found are listed under "3b: what landed" at the end.
 
@@ -111,12 +111,7 @@ uploads, the Immich queue and Finalize all stay.
   Finalize and the Immich queue ownership as above, `discardSession`, cropped count,
   fixture checks with a store-backed test client. `scripts/check-all.sh
   --with-fixture-startup` passes.
-- **3c:** delete what nothing calls any more: `SessionStore`'s merge helper, the
-  `.photocull.json` writer (only the finalize write-through is left), `ServerSync`/
-  `DecisionSync`/`SyncClient` (and the status badges that read them), `ImmichUpload`/
-  `ImmichArchive` (their pass, retry list and renderer are now unreachable except for a
-  legacy retry the owner starts by hand), `HeadlessCheck`'s sidecar read, plus docs (§6 of
-  ARCHITECTURE).
+- **3c (landed):** deleted what nothing called any more: `SessionStore`'s remote-change applier and stamp-alignment writers (the finalize write-through stays), `ServerSync`/`DecisionSync`/`SyncClient` and the status badges that read them (the Settings tab is now a "Home Server" placeholder), `ImmichUpload`/`ImmichArchive`'s pass, retry list and archive scanner (the settings state and the address/mode gate stay), and `HeadlessCheck`'s sidecar read is now a labelled diagnostic. `/api/sync` and `CoreSyncReceiver` stay until Slice 5c; `photocull-serve` still registers them.
 
 ## 3b: what landed, and where the plan was wrong
 
@@ -170,4 +165,5 @@ the same event into the window.
 (as the plan says), so the sidebar's "safe to wipe" badge can be stale until that entry
 point is hidden — it cannot work against this branch's server anyway. `ImmichUploads`
 still holds the Mac's Immich settings, the Keychain key and a legacy retry list whose pass
-only the owner's Retry button starts.
+only the owner's Retry button starts. 3c removed the entry point and the retry list; the
+settings state and the address/mode gate stay.
