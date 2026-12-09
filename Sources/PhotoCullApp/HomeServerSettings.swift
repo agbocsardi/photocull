@@ -142,7 +142,7 @@ final class HomeServerSettings: ObservableObject {
             return false
         }
         let text = rawServer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let origin = SyncStore.serverOrigin(text, mode: LibraryMode.current) else {
+        guard let origin = WireValidation.serverOrigin(text, mode: LibraryMode.current) else {
             status = LibraryMode.current == .real
                 ? "Enter the server’s HTTPS address, without a path."
                 : "Enter the server’s HTTPS address, or http://127.0.0.1:<port> for a DEV "
