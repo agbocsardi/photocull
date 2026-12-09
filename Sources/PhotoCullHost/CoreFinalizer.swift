@@ -253,7 +253,8 @@ public struct CoreFinalizer: SessionFinalizer {
         return SessionSummary(id: finalized.id, date: date,
                               status: finalized.status.rawValue, rev: finalized.rev,
                               total: result.total, keep: result.keep,
-                              reject: result.reject, undecided: 0)
+                              reject: result.reject, undecided: 0,
+                              folder: date)
     }
 
     /// `recovering` → `finalizing` for a session a crash left behind, or no-op

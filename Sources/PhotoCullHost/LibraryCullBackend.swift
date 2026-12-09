@@ -154,7 +154,10 @@ public struct LibraryCullBackend: CullBackend {
                                       total: row.total, keep: row.keep, reject: row.reject,
                                       undecided: row.undecided,
                                       verified: upload?.verified ?? 0,
-                                      required: upload?.required ?? 0)
+                                      required: upload?.required ?? 0,
+                                      // The sidebar keys by folder name, and `date`
+                                      // is not unique (two shoots, one day).
+                                      folder: record.folderName)
             }
     }
 
@@ -384,7 +387,8 @@ public struct LibraryCullBackend: CullBackend {
         // `last_index` was the legacy sidecar's cursor; `state.db` has no
         // equivalent, so a client opens on the first photo.
         return SessionDetail(id: record.id, date: record.date, status: record.status.rawValue,
-                             rev: record.rev, lastIndex: 0, photos: photos)
+                             rev: record.rev, lastIndex: 0, photos: photos,
+                             folder: record.folderName)
     }
 
     /// `/api/sessions/<id>/photos/<stem>/<kind>?v=<etag>`, each path component

@@ -161,10 +161,14 @@ public struct SessionSummary: Codable, Sendable, Equatable {
     /// Declared files that must still arrive. A rejected photo's RAW is never
     /// sent, so it is not required (the same rule the finalize refusal applies).
     public var required: Int?
+    /// The session's folder name on the host (`sessions.folder_name`), which is
+    /// what the Mac keys its sidebar by and what this session's archive/trash
+    /// folders are named. Additive: a client that ignores it falls back to `id`.
+    public var folder: String?
 
     public init(id: String, date: String, status: String, rev: Int64,
                 total: Int, keep: Int, reject: Int, undecided: Int,
-                verified: Int? = nil, required: Int? = nil) {
+                verified: Int? = nil, required: Int? = nil, folder: String? = nil) {
         self.id = id
         self.date = date
         self.status = status
@@ -175,6 +179,7 @@ public struct SessionSummary: Codable, Sendable, Equatable {
         self.undecided = undecided
         self.verified = verified
         self.required = required
+        self.folder = folder
     }
 }
 
@@ -397,19 +402,24 @@ public struct SessionDetail: Codable, Sendable, Equatable {
     public var lastIndex: Int
     /// Ascending stem, the order the Mac app shows.
     public var photos: [SessionPhoto]
+    /// The session's folder name on the host (`sessions.folder_name`). The
+    /// session list and the Finalize result carry it too; it is additive and a
+    /// client that ignores it falls back to `id`.
+    public var folder: String?
 
     public init(id: String, date: String, status: String, rev: Int64,
-                lastIndex: Int, photos: [SessionPhoto]) {
+                lastIndex: Int, photos: [SessionPhoto], folder: String? = nil) {
         self.id = id
         self.date = date
         self.status = status
         self.rev = rev
         self.lastIndex = lastIndex
         self.photos = photos
+        self.folder = folder
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, date, status, rev, photos
+        case id, date, status, rev, photos, folder
         case lastIndex = "last_index"
     }
 }
