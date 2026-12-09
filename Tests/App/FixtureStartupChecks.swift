@@ -214,7 +214,13 @@ enum PairRepair {
         expect(try Data(contentsOf: config) == original, "all config controls restored exactly")
 
         Calls.shared.reset()
-        let app = startup.makeAppState() // Real initializer, default initializeAppearance:true, no NSApp/default prefs.
+        // The generated fixture's library client is a test-local, store-backed
+        // stand-in: the checks compile App sources against Core only.
+        let app = startup.makeAppState(makeClient: TestLibraryClient.factory())
+        // Real initializer, default initializeAppearance:true, no NSApp/default prefs.
+        for _ in 0..<1000 where app.pairs.isEmpty {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
         expect(app.fixtureMode && app.pairs.count == 6 && app.appearance == .system, "fixture startup opens only generated session")
         expect(Calls.shared.count("preferences") == 0, "fixture initializer skips appearance preference reads/writes")
         app.appearance = .system
@@ -234,8 +240,18 @@ enum PairRepair {
         app.setIndex(2); app.enterCropMode(); app.applyAspect(); app.cropAspect = .square; app.applyAspect()
         app.nudgeTilt(2); app.commitCrop(); app.mark(.keep)
         expect(app.index == 3 && app.decision(for: "03_BLUE_EDIT_KEEP") == .keep, "fixture decision auto-advance remains supported")
-        let session = try Session.load(folder: sidecar.deletingLastPathComponent(), strict: true)
-        expect(session.crop(for: "03_BLUE_EDIT_KEEP")?.isFullFrame == false && session.tilt(for: "03_BLUE_EDIT_KEEP") == 2,
+        // The decisions and edits are the store's, under the fixture's own root:
+        // no `.photocull.json` is created inside the generated inbox.
+        expect(!fm.fileExists(atPath: sidecar.path), "fixture decisions never create a sidecar")
+        var stored: DecisionRecord?
+        for _ in 0..<1000 {
+            stored = (try? await app.client?.session(id: app.openSessionID ?? ""))?
+                .decision("03_BLUE_EDIT_KEEP")
+            if stored?.decision == .keep, stored?.crop != nil, stored?.tilt == 2 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        expect(stored?.decision == .keep, "fixture decision landed in the fixture's own store")
+        expect(stored?.crop?.isFullFrame == false && stored?.tilt == 2,
                "fixture crop/tilt persist only under explicit inbox")
         app.beginFinalizeCurrent()
         for _ in 0..<1000 {
@@ -246,9 +262,11 @@ enum PairRepair {
         app.modal = nil
         expect(app.bulkOperation == nil && app.prepareForTermination(), "fixture cancel/termination flush supported; no Finalize confirmation")
         // Keep fixture generation virgin after test-side decisions, preserving every JPEG/marker.
-        try fm.removeItem(at: sidecar)
+        if fm.fileExists(atPath: sidecar.path) { try fm.removeItem(at: sidecar) }
         Calls.shared.reset()
-        let ordinary = AppState(cfg: startup.fixtureConfig!, initializeAppearance: true)
+        let ordinary = AppState(cfg: startup.fixtureConfig!,
+                                makeClient: TestLibraryClient.factory(),
+                                initializeAppearance: true)
         expect(!ordinary.fixtureMode && Calls.shared.count("preferences") >= 2, "ordinary preference behavior preserved via harmless test shadow")
         Calls.shared.reset()
         ordinary.beginIngest()

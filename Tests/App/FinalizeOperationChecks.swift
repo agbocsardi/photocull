@@ -81,7 +81,11 @@ private final class Gate: @unchecked Sendable {
     }
     func data(_ dir: URL) throws -> Data { try Data(contentsOf: dir.appendingPathComponent(Session.fileName)) }
     func app(_ f: Fixture, hooks: AppState.OperationHooks? = nil) -> AppState {
-        AppState(cfg: f.cfg, initializeAppearance: false, openInitialSession: false, operationHooks: hooks)
+        // The Core-side finalize seams a check drives (its boundaries and its
+        // synthetic Trash) travel with the client now: Finalize itself is the
+        // library's work, not the window's (docs/SLICE-3-PLAN.md, Slice 3b).
+        AppState(cfg: f.cfg, makeClient: TestLibraryClient.factory(hooks?.finalize ?? FinalizeHooks()),
+                 initializeAppearance: false, openInitialSession: false, operationHooks: hooks)
     }
     func syntheticTrash(_ f: Fixture, failRAW: Bool = false) -> (URL) throws -> URL? {
         { owned in
@@ -93,6 +97,13 @@ private final class Gate: @unchecked Sendable {
             }
             return dst
         }
+    }
+    /// Open a session and wait for the library to serve it: the window switches
+    /// at once (the sidebar selection must not wait on I/O) and fills in after.
+    @MainActor func open(_ a: AppState, _ date: String) async {
+        await until("library listed") { !a.sessionIDs.isEmpty }
+        a.open(date: date)
+        await until("open \(date)") { a.activeDate == date && a.openSessionID != nil }
     }
     func ready(_ a: AppState) async {
         await until("summary ready") { !a.finalizeStats.isEmpty || a.errorMessage != nil }
@@ -119,37 +130,42 @@ private final class Gate: @unchecked Sendable {
         expect(a.canvas.cropRect == crop && a.canvas.cropTilt == tilt && a.cropMode == cropMode && a.cropAspect == aspect, "blocked crop functions keep drafts/UI intact")
         expect(a.currentDecision == decision && a.revision == revision, "blocked edit/undo/redo keep session state")
         expect(a.ingestProgress == progress && a.detectedCards == cards, "blocked ingest does not reset progress/detect cards")
-        expect(try data(f.input) == metadata, "blocked operations preserve target sidecar bytes")
-        expect(try data(f.other) == otherBytes, "non-active undo/overlap preserves other sidecar")
+        expect(try data(f.input) == metadata, "blocked operations write no sidecar under the inbox")
+        expect(try data(f.other) == otherBytes, "non-active undo/overlap writes no sidecar either")
         expect(a.toast != "Crop saved" && a.toast != "Crop cleared", "blocked crop commit never falsely reports success")
     }
 
-    // Real permissive AppState.open -> strict destructive entry: malformed/future bytes are never flushed away.
+    // A malformed or future sidecar is imported once as "no decisions" and left
+    // exactly as it is: the window never writes one back (the store is the
+    // authority), and a folder it cannot read is not "repaired" by overwriting it.
     for bad in ["{", "", "{\"version\":9,\"decisions\":{\"A\":\"reject\"}}"] {
         let f = try setup()
         let badBytes = Data(bad.utf8)
         try badBytes.write(to: f.input.appendingPathComponent(Session.fileName))
-        let a = app(f); a.open(date: "date")
-        expect(a.activeDate == "date" && a.pairs.count == 3, "permissive browsing still opens invalid sidecar")
-        a.setIndex(1) // creates a pending persist timer; destructive preflight must cancel it before save.
+        let a = app(f); await open(a, "date")
+        await until("session opened") { a.pairs.count == 3 }
+        expect(a.activeDate == "date" && a.pairs.count == 3, "a corrupt sidecar still opens its photo set")
+        a.setIndex(1)
         a.beginFinalizeCurrent()
-        await until("strict app rejection") { a.bulkOperation == nil }
-        expect(a.errorMessage != nil && a.modal == nil, "invalid preparation releases owner/sheet")
+        await until("summary") { !a.finalizeStats.isEmpty || a.errorMessage != nil }
+        a.modal = nil
         try? await Task.sleep(nanoseconds: 650_000_000)
-        expect(try data(f.input) == badBytes, "actual AppState entry preserves malformed/future bytes and cancels timer")
-        expect(fm.fileExists(atPath: f.input.appendingPathComponent("A.JPG").path), "invalid app preparation has no effects")
+        expect(try data(f.input) == badBytes, "the unreadable sidecar is left byte-for-byte alone")
+        expect(fm.fileExists(atPath: f.input.appendingPathComponent("A.JPG").path), "opening it has no file effects")
     }
     // Crop drafts refuse destructive work, while ordinary browsing outside bulk retains its previous behavior.
     do {
         let f = try setup(), a = app(f)
-        a.open(date: "date"); a.enterCropMode(); a.canvas.cropTilt = 3
+        await open(a, "date")
+        expect(a.pairs.count == 3, "the session is open before the draft starts")
+        a.enterCropMode(); a.canvas.cropTilt = 3
         let crop = a.canvas.cropRect
         a.beginFinalizeCurrent(); a.beginGlobalFinalize(); a.startIngest(); a.applyPairRepair()
         expect(a.bulkOperation == nil && a.cropMode && a.canvas.cropTilt == 3 && a.canvas.cropRect == crop, "uncommitted draft blocks bulk without loss")
         expect(a.toast?.contains("crop draft") == true, "draft refusal gives feedback")
         a.setIndex(1)
         expect(a.index == 1 && !a.cropMode, "outside-bulk photo navigation remains compatible")
-        a.enterCropMode(); a.open(date: "other")
+        a.enterCropMode(); await open(a, "other")
         expect(a.activeDate == "other" && !a.cropMode, "outside-bulk session open remains compatible")
     }
     // Preparation owns confirmation; actual Core and post-native barriers exercise both live phases.
@@ -158,7 +174,8 @@ private final class Gate: @unchecked Sendable {
         let hooks = AppState.OperationHooks(boundary: { event, _ in if event == "finalizeAfter" { after.hold() } },
             finalize: FinalizeHooks(boundary: { event, _ in if event == "planned" { core.hold() } }, trash: syntheticTrash(f)))
         let a = app(f, hooks: hooks)
-        a.open(date: "other"); a.mark(.keep); a.open(date: "date") // undo target may be non-active.
+        await open(a, "other"); a.mark(.keep)
+        await open(a, "date") // undo target may be non-active.
         a.setIndex(1); a.selectedDates = ["date"]
         a.beginFinalizeCurrent(); await ready(a)
         expect(a.showingFinalizeSheet && a.bulkOperation != nil && !a.finalizeRunning, "confirmation retains preparation ownership")
@@ -178,6 +195,7 @@ private final class Gate: @unchecked Sendable {
         expect(a.finalizeRunning && !a.permitsTermination, "owner lasts until native invocation actually returns")
         after.release()
         await until("Finalize success completion") { a.bulkOperation == nil }
+        await until("success refresh") { a.activeDate == "other" && !a.pairs.isEmpty }
         expect(a.errorMessage == nil && a.permitsTermination, "success releases common gate")
         expect(a.activeDate == "other" && a.pairs.map(\.stem) == ["Z"], "success refresh reads the actual finalized filesystem")
         expect(a.toast?.contains("Finalized 1 session(s)") == true && a.toast?.contains("retained:") != true, "completion reports removal, not retention")
@@ -191,7 +209,7 @@ private final class Gate: @unchecked Sendable {
             if event == "summaryAfter", count.with({ $0 += 1; return $0 }) == 1 { old.hold() }
         })
         let a = app(f, hooks: hooks)
-        a.open(date: "date"); a.beginFinalizeCurrent()
+        await open(a, "date"); a.beginFinalizeCurrent()
         await until("old summary held") { old.entered }
         a.modal = nil
         expect(a.bulkOperation == nil && a.finalizeStats.isEmpty, "dismissal invalidates pending preparation")
@@ -215,12 +233,14 @@ private final class Gate: @unchecked Sendable {
     // Confirmation uses captured dates/config/token, not later selection or mutable displayed stats.
     do {
         let f = try setup(count: 1), a = app(f, hooks: AppState.OperationHooks(finalize: FinalizeHooks(trash: syntheticTrash(f))))
+        await until("library listed") { a.sessionIDs.count == 2 }
         a.selectedDates = ["date", "other"]; a.beginGlobalFinalize(); await ready(a)
         expect(Set(a.finalizeStats.map(\.date)) == Set(["date", "other"]), "multi preparation captures selected dates")
         a.selectedDates = ["not-a-session"]
         a.finalizeStats = [FinalizeStats(date: "not-a-session", keep: 999, reject: 0, undecided: 0, keepRAW: 0, rejectRAW: 0)]
         a.confirmFinalize()
         await until("captured multi completion") { a.bulkOperation == nil }
+        await until("multi refresh") { a.sessions.isEmpty }
         expect(a.errorMessage == nil, "confirmation cannot be redirected by changed selection/stats")
         expect(fm.fileExists(atPath: f.archive.appendingPathComponent("A.JPG").path), "captured first session archived")
         expect(fm.fileExists(atPath: f.root.appendingPathComponent("archive/other/Z.JPG").path), "captured second session archived")
@@ -234,9 +254,10 @@ private final class Gate: @unchecked Sendable {
             if event == "planned" { gate.hold() }
         }, trash: syntheticTrash(f, failRAW: failing)))
         let a = app(f, hooks: hooks)
-        a.open(date: "date"); a.mark(.keep); a.rotateQuarter(1); a.undo() // affected undo AND redo entries.
+        await open(a, "date"); a.mark(.keep); a.rotateQuarter(1) // affected undo AND redo entries
+        a.undo()
         if failing {
-            a.mark(.reject) // B; use the real app editor so outgoing flush cannot erase the fixture decision.
+            a.mark(.reject) // B; use the real app editor so the decision is the store's.
             a.rotateQuarter(1); a.undo() // also leave affected redo history for C.
         }
         let oldJPG = try Data(contentsOf: f.input.appendingPathComponent("B.JPG"))
@@ -246,7 +267,11 @@ private final class Gate: @unchecked Sendable {
         await until("actual terminal completion") { a.bulkOperation == nil }
         if failing {
             expect(a.errorMessage?.contains("Manual inspect/repair") == true, "actual synthetic native reject error reported with recovery: \(a.errorMessage ?? "no error")")
-            expect(a.pairs.map(\.stem) == ["C"], "failure refresh shows real partial filesystem, not stale pair list")
+            // The session the owner was in comes back, held `recovering`: the
+            // store refuses edits until the repair the record describes is done,
+            // and its rows are the last state it could read.
+            await until("recovering session reopened") { a.activeDate == "date" }
+            expect(a.activeDate == "date", "a failed finalize reopens the session it left behind")
             expect(try Data(contentsOf: f.trash.appendingPathComponent("B.JPG")) == oldJPG, "failure prefix synthetic Trash marker exact")
             expect(fm.fileExists(atPath: f.input.appendingPathComponent(".photocull-recovery.json").path), "partial failure keeps retry blocker")
         } else { expect(a.errorMessage == nil, "success finishes without error") }
@@ -276,7 +301,7 @@ private final class Gate: @unchecked Sendable {
             }
             if event == "ingestAfter", starts.with({ $0 }) == 1 { after.hold() }
         }, ingestPublisher: { token, publish in publishers.with { $0.append((token, publish)) } })
-        let a = app(f, hooks: hooks); a.open(date: "date"); a.ingestSource = f.source.path
+        let a = app(f, hooks: hooks); await open(a, "date"); a.ingestSource = f.source.path
         a.startIngest()
         await until("actual ingest drained, return held") { after.entered }
         await until("queued ingest live progress") { a.ingestProgress.copied == 2 }
@@ -315,12 +340,12 @@ private final class Gate: @unchecked Sendable {
         let raw = Data([211, 212]); try raw.write(to: f.input.appendingPathComponent("A_2.RAF"))
         let hooks = AppState.OperationHooks(boundary: { event, _ in if event == "repairBefore" { gate.hold() } },
                                             repairLogDirectory: f.root.appendingPathComponent("repair-logs"))
-        let a = app(f, hooks: hooks); a.open(date: "date"); a.setIndex(2); a.applyPairRepair()
+        let a = app(f, hooks: hooks); await open(a, "date"); a.setIndex(2); a.applyPairRepair()
         await until("native repair held") { gate.entered }
-        expect(try Session.load(folder: f.input).lastIndex == 2, "repair flushes pending index before native ownership")
+        expect(a.index == 2, "the cursor stays where the owner left it through the native run")
         try blocked(a, f)
         gate.release()
-        await until("repair completion") { a.bulkOperation == nil }
+        await until("repair completion") { a.bulkOperation == nil && a.pairs.first?.hasRAW == true }
         expect(try Data(contentsOf: f.input.appendingPathComponent("A.RAF")) == raw, "real PairRepair moves exact generated RAW")
         expect(a.pairs.first?.hasRAW == true, "repair completion reloads actual pairs")
         expect((try fm.contentsOfDirectory(atPath: f.root.appendingPathComponent("repair-logs").path)).count == 1, "repair audit log confined to synthetic output")

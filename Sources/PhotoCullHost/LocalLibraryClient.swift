@@ -87,6 +87,19 @@ public struct LocalLibraryClient: LibraryClient {
         self.inbox = URL(fileURLWithPath: roots.inbox)
     }
 
+    /// The client for a host that already runs the embedded server: it shares
+    /// that server's bus, which is what makes a phone edit an event in the Mac
+    /// window (docs/SLICE-3-PLAN.md, Wiring). The bus type stays out of the app
+    /// shell, which is the point of taking the host.
+    public init(cfg: PCConfig, server: CullServerHost,
+                mode: LibraryMode = LibraryMode.current,
+                immichConfigured: @escaping @Sendable () -> Bool = { false },
+                log: @escaping @Sendable (String) -> Void = { _ in },
+                trash: (@Sendable (URL) throws -> URL?)? = nil) throws {
+        try self.init(cfg: cfg, events: server.events, mode: mode,
+                      immichConfigured: immichConfigured, log: log, trash: trash)
+    }
+
     // MARK: - Sessions
 
     public func sessions() async throws -> [LibrarySessionSummary] {
@@ -97,11 +110,22 @@ public struct LocalLibraryClient: LibraryClient {
             try InboxReconcile.syncInbox(store: store, config: configuration, inbox: inbox)
             let counts = try store.cullCounts()
             let progress = try store.uploadProgress()
+            var isDirectory: ObjCBool = false
             return try store.sessions()
                 // A `finalizing` session is in flight and a `finalized` one is
                 // gone: neither is listed (§2.4). `recovering` is listed so the
                 // owner can see what needs repair.
                 .filter { $0.status == .open || $0.status == .recovering }
+                // A session whose folder the owner removed has no photos left to
+                // cull: its row is history (an open row is never auto-deleted,
+                // because a vanished folder is not the same as an empty one).
+                .filter { record in
+                    let folder = InboxReconcile.inboxFolder(inbox: inbox,
+                                                            folderName: record.folderName)
+                    return FileManager.default.fileExists(atPath: folder.path,
+                                                          isDirectory: &isDirectory)
+                        && isDirectory.boolValue
+                }
                 .map { record in
                     LibrarySessionSummary(
                         session: record,
@@ -490,7 +514,7 @@ public struct LocalLibraryClient: LibraryClient {
                 reopen(store, sessionID: sessionID, resumed: resumed)
                 if error is FinalizeSafetyError {
                     throw LibraryClientError.finalizeRefused(
-                        sessionID: sessionID, reason: "\(error)")
+                        sessionID: sessionID, reason: error.localizedDescription)
                 }
                 throw LibraryClientError.finalizeRefused(
                     sessionID: sessionID,

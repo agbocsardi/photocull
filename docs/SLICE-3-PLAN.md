@@ -1,8 +1,8 @@
 # Slice 3 plan — the Mac on `LibraryClient`
 
-Status: **3a landed (2026-12-11), 3b/3c next.** Design spec: [ARCHITECTURE.md](ARCHITECTURE.md)
-§1, §2, §4.1, §4.3. This note is the map for 3b/3c; it does not describe AppState code
-that exists yet.
+Status: **3a and 3b landed (2026-12-11), 3c next.** Design spec:
+[ARCHITECTURE.md](ARCHITECTURE.md) §1, §2, §4.1, §4.3. This note is the map for 3b/3c;
+the deviations the implementation found are listed under "3b: what landed" at the end.
 
 ## Where things live, and why
 
@@ -25,18 +25,20 @@ the fixture checks pass a test-local stub client (Core protocol only).
 
 ## AppState → `LibraryClient` map (`Sources/PhotoCullApp/AppState.swift`)
 
+The implementation notes for each row are in "3b: what landed" at the end.
+
 | Today | Line | Becomes |
 |---|---|---|
-| `sessions`/`reloadLibrary()` | 104, 382–384 | `client.sessions()`; rows key on `session.id`, `session.date` is display only; `FolderStatus` from `counts`; the cropped badge needs a `COUNT(crop_json)` column (3b). |
-| `pairs`, `open(date:)` (`Session.load` + `Library.pairs`) | 109, 455–477 | `client.session(id:)`; the view model keeps `(stem, hasRAW, decision, crop, tilt, turns)` and resolves bytes through `client.image(sessionID:stem:variant:)`. |
+| `sessions`/`reloadLibrary()` | 104, 382–384 | `client.sessions()`; the row's `date` is the session's **folder name** (what the owner sees), with a folder→id map beside it; `FolderStatus` from `counts`; the crop badge comes from the new `COUNT(crop_json)` rollup. |
+| `pairs`, `open(date:)` (`Session.load` + `Library.pairs`) | 109, 455–477 | `client.session(id:)`; the snapshot now carries each photo's display asset (`assets`), so a session open is one call rather than one per photo, and the view model keeps `(stem, hasRAW, decision, crop, tilt, turns)` in memory. |
 | `session`, `currentDecision`/`currentCrop`/`currentTilt`/`currentQuarterTurns` | 115, 344–372 | In-memory snapshot + draft; no reference-typed `Session`. |
 | `loadCurrent()`: `ExifReader.read`, `imageLoader.load` | 480–500 | Native; the URL comes from `client.image(.display)`. `PhotoRecord.exifJSON` replaces the per-photo read; ImageIO decode stays. |
 | `refreshRow(_:)`/`refreshRows()` | 797–821 | Refetch the list for an unknown id or `.resync`, one session for the open one; `rev` suppresses our own echo. |
 | `ServerSync.shared.invalidateStatuses()`, `watchSidecar()`/`reloadSidecar()`/`SidecarSignature`, `adoptRemoteStamps` | 289…1242, 646–706, 307–315 | Deleted; one `Task` over `client.changes()` replaces them, and the store's LWW owns stamps. |
 | `mark`/`clearDecision`/`rotateQuarter`/`commitCrop`/`clearCrop`, `run()`+`persist`/`writeMerge`/`flushPersist`/`schedulePersist` | 738–901, 509–640 | One `[SessionChange]` batch per action (`at:` = action time) through `client.apply(changes:sessionID:)`, adopting the returned snapshot. The debounce and the merge disappear; undo/redo write a **new** stamp (an undo is a new last writer). |
-| `session?.lastIndex` (cursor) | 715 | No store column: drop it or keep it in `AppDefaults`. |
+| `session?.lastIndex` (cursor) | 715 | No store column: `AppDefaults`, keyed by **library root + folder name** so two libraries with a folder of the same name never share a cursor; a fixture launch keeps it in memory only. A legacy sidecar's `last_index` is not imported. |
 | `observeRemoteChanges()`/`scheduleRemoteRow`/`drainDeferredRemoteUpdates` | 280–306, 771–791 | The one `client.changes()` task; the `bulkOperation` refresh guard stays. |
-| `openInPreview`/`revealInFinder`, card detection, `PairRepair`, `emptySessions`/`removeEmptySessions`, `warmPreviews`/`discardPreviews`, `ImageLoader`, crop geometry, undo stacks, sheets, toasts | 1030–1048, 1324–1334, 1397–1455, 1275–1318, 1252–1270 | Stay native. The URL for the first two comes from `client.image`. **Gap:** removing an empty session leaves its store row; 3b adds `LibraryStore.discardSession(id:)`. |
+| `openInPreview`/`revealInFinder`, card detection, `PairRepair`, `emptySessions`/`removeEmptySessions`, `warmPreviews`/`discardPreviews`, `ImageLoader`, crop geometry, undo stacks, sheets, toasts | 1030–1048, 1324–1334, 1397–1455, 1275–1318, 1252–1270 | Stay native. The URL for the first two comes from the snapshot's asset. Removing an empty session now also calls `client.discardSessions(ids:)`, which drops the row through the new `LibraryStore.discardSession(id:)`. |
 | Views (`SessionsPane`, `InfoPane`, `FilmstripPane`, `ContentView`) | `SessionsPane:27`, `InfoPane:24–78`, `FilmstripPane:26–54`, `ContentView:81–97` | Field plumbing only (`id` vs `date`); no client calls in views. |
 | `HeadlessCheck.swift --check` | 68–84 | 3c: read the store, or keep the disk read as a diagnostic. |
 
@@ -105,9 +107,67 @@ uploads, the Immich queue and Finalize all stay.
   `InboxReconcile.syncInbox`, per-session `cullCounts`/`uploadProgress`, the two-folder
   root gate shared with `PCConfig.validate`. Tests: `PhotoCullTests --suite
   LocalLibraryClient` (74 checks).
-- **3b:** AppState on the client (the map above), the entry-point wiring, Mac Finalize and
-  the Immich queue ownership as above, `discardSession`, cropped count, fixture checks with
-  a stub client. Then `scripts/check-all.sh --with-fixture-startup`.
-- **3c:** delete what nothing calls any more: `SessionStore` writes, the `.photocull.json`
-  writer, sidecar polling, `ServerSync`/`DecisionSync`/`SyncClient`, `ImmichUpload`/
-  `ImmichArchive`, plus docs (§6 of ARCHITECTURE).
+- **3b (landed):** AppState on the client (the map above), the entry-point wiring, Mac
+  Finalize and the Immich queue ownership as above, `discardSession`, cropped count,
+  fixture checks with a store-backed test client. `scripts/check-all.sh
+  --with-fixture-startup` passes.
+- **3c:** delete what nothing calls any more: `SessionStore`'s merge helper, the
+  `.photocull.json` writer (only the finalize write-through is left), `ServerSync`/
+  `DecisionSync`/`SyncClient` (and the status badges that read them), `ImmichUpload`/
+  `ImmichArchive` (their pass, retry list and renderer are now unreachable except for a
+  legacy retry the owner starts by hand), `HeadlessCheck`'s sidecar read, plus docs (§6 of
+  ARCHITECTURE).
+
+## 3b: what landed, and where the plan was wrong
+
+**Fixed in the plan.** `AppState` opens a session with **one** client call, not one per
+photo: `LibrarySessionSnapshot` carries a display `asset` per stem, because
+`image(sessionID:stem:variant:)` per photo would open one SQLite connection per photo
+(N for a session, on the main thread) — the same reason a remote client would want the
+URLs in the snapshot rather than N requests.
+
+**The sidebar keeps the folder name as its key.** The plan suggested keying rows on
+`session.id`; every view already keys on the folder name the owner reads, and the store's
+ids are opaque. `AppState` keeps a `folder → id` map instead, so `SessionsPane`,
+`MenuBarView` and `FilmstripPane` needed no changes and `open(date:)` stayed the same call.
+
+**Consent needs a type in the protocol.** The "changed since Finalize was opened" refusal
+is a Mac behaviour the plan wants kept, so `LibraryFinalizeRequest` carries the sheet's
+`FinalizeConsentSnapshot` (now public) and the client checks it inside Finalize's `prepare`
+hook, after the claim and before any destination exists. `finalizeSummary(sessionIDs:)`
+serves both the sheet's numbers and that baseline from the store, so opening the sheet no
+longer reads a stale sidecar either.
+
+**Shared, not copied.** `FinalizeStorePolicy` (Core) is the one still-arriving check, the
+one "sidecar built from the store", and the one store-based summary; `CoreFinalizer` and
+`LocalLibraryClient` both call it. `FinalizePreparation.plannedArchiveNames` is filled by
+`Finalize.run` right before `beforeMoves`, so `FinalizeQueue.stage` names the file the
+archive really holds even when Finalize suffixed it. `ServerFinalize.run`'s `beforeMoves`
+now hands the preparation rather than three of its fields.
+
+**A session whose folder is gone is not listed.** `sessions()` hides an `open`/`recovering`
+session with no folder on disk (the store row stays). The old UI scanned the disk and
+would have dropped it; without this a folder the owner deleted stayed in the sidebar
+forever.
+
+**Immich on the Mac.** `ImmichUpload.prepareEdits`/`attachEdits`/`enqueue` are deleted:
+Finalize stages the rows and commits them `pending`, and the entry point starts one
+`ImmichUploader` for the library root (kicked with the new `ImmichUploader.kick()` when a
+run commits). `FinalizeOperationChecks`' finalize hooks travel with the client, because
+Finalize is the library's work now, not the window's.
+
+**The app check harness.** `Tests/App/TestLibraryClient.swift` is a Core-only,
+store-backed stand-in for `LocalLibraryClient`: the harness compiles app sources against
+Core only, so a `LocalLibraryClient`-shaped client cannot link there. It covers AppState's
+side of the seam (stamped writes into the store, the change stream, the sheet from the
+store); the mode gate, shared bus, ingest reporting, Immich staging and the store-finalize
+order stay with the real client's suites (`--suite LocalLibraryClient`, `--suite
+MacFinalize`). A phone write reaching AppState is checked at both levels: the Host suite
+drives a real `CullServer` backend into the client's stream, and the App suite publishes
+the same event into the window.
+
+**Deferred to 3c.** `ServerSync.shared.invalidateStatuses()` calls are gone from AppState
+(as the plan says), so the sidebar's "safe to wipe" badge can be stale until that entry
+point is hidden — it cannot work against this branch's server anyway. `ImmichUploads`
+still holds the Mac's Immich settings, the Keychain key and a legacy retry list whose pass
+only the owner's Retry button starts.

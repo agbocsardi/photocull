@@ -174,7 +174,7 @@ build_regular_checks() {
   for check in "$@"; do
     case "$check" in
       core) ;; # Uses the SwiftPM product.
-      edit-rendering|image-loading|navigation|finalize-operation)
+      edit-rendering|image-loading|navigation|finalize-operation|app-library)
         # All ordinary app checks link one module of real app sources, with no
         # application entry point. Fixture checks can't use this module: their
         # shadows must be compiled in the same module as the code they guard.
@@ -187,9 +187,13 @@ build_regular_checks() {
           image-loading) name=ImageLoadingChecks ;;
           navigation) name=NavigationChecks ;;
           finalize-operation) name=FinalizeOperationChecks ;;
+          app-library) name=AppLibraryChecks ;;
         esac
+        # The store-backed stand-in for the Host client every app check builds
+        # its AppState with (the harness compiles App sources against Core only).
         compile_check "$BUILD/$name" -parse-as-library -I "$CORE" -I "$app" \
-          "$tests/App/$name.swift" "$app/libPhotoCullAppChecks.a" "$CORE/libPhotoCullCore.a" ;;
+          "$tests/App/$name.swift" "$tests/App/TestLibraryClient.swift" \
+          "$app/libPhotoCullAppChecks.a" "$CORE/libPhotoCullCore.a" ;;
       finalize-core)
         compile_check "$BUILD/FinalizeCoreChecks" -I "$CORE" \
           "$tests/Core/FinalizePlanningChecks.swift" "$tests/Core/FinalizeFailureChecks.swift" \
@@ -213,6 +217,7 @@ build_fixture_checks() {
   local fixture="$BUILD/fixture" test="$ROOT/Tests/App/FixtureStartupChecks.swift"
   local kind dest variant_core src
   local variant_app=()
+  local test_client="$ROOT/Tests/App/TestLibraryClient.swift"
   build_sqlite_module
   build_image_module
   # The generator has no application sources.
@@ -221,7 +226,7 @@ build_fixture_checks() {
   # Compile actual Core plus a test-local lstat forwarding seam (ownership spoofing).
   build_check_module "$fixture/core" PhotoCullCore -D FIXTURE_CORE_CHECKS "${CORE_SOURCES[@]}" "$test"
   compile_check "$fixture/startup" -I "$fixture/core" \
-    "${APP_SOURCES[@]}" "$test" "$fixture/core/libPhotoCullCore.a"
+    "${APP_SOURCES[@]}" "$test" "$test_client" "$fixture/core/libPhotoCullCore.a"
   # Each negative control also compiles AppState in the same module as the
   # shadows. Mutate only copies in the build cache, never the checkout sources.
   for kind in format identity guard preferences; do
@@ -256,6 +261,6 @@ build_fixture_checks() {
         done ;;
     esac
     compile_check "$dest/checks" -I "$variant_core" \
-      "${variant_app[@]}" "$test" "$variant_core/libPhotoCullCore.a"
+      "${variant_app[@]}" "$test" "$test_client" "$variant_core/libPhotoCullCore.a"
   done
 }

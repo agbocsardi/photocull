@@ -103,6 +103,25 @@ final class AppState: ObservableObject {
     @Published private(set) var cfg: PCConfig
     @Published var sessions: [SessionRow] = []
 
+    /// The library this window culls, behind `LibraryClient`
+    /// (docs/ARCHITECTURE.md §4.1): every session, decision and edit comes from
+    /// it, every write goes to it as one stamped batch, and another writer's
+    /// change arrives on its stream. Nothing here reads or writes a
+    /// `.photocull.json` sidecar any more; the store is the authority.
+    ///
+    /// Nil only when the client could not be built (a library root this mode may
+    /// not open): the app then shows the failure instead of guessing at files.
+    private(set) var client: LibraryClient?
+    /// Folder name -> the store's opaque session id. The sidebar keeps the folder
+    /// name as its key (it is what the owner sees), so this is the one
+    /// translation the UI needs.
+    private(set) var sessionIDs: [String: String] = [:]
+    /// Bumped per list refresh: a slower, older load never overwrites a newer one.
+    private var libraryEpoch = 0
+    /// Set by the app entry point: the Mac's one Immich uploader, kicked after a
+    /// finalize committed its queue rows. Nil in the headless checks.
+    var immichDidQueue: (() -> Void)?
+
     // MARK: Active session
 
     @Published var activeDate: String?
@@ -112,7 +131,19 @@ final class AppState: ObservableObject {
     @Published var revision: Int = 0
     @Published private(set) var sessionOpenEpoch = 0
     @Published var info = PhotoInfo()
+    /// The open session as the library last served it: decisions, crops, tilts
+    /// and rotations with their stamps. A value holder for drawing and for the
+    /// edit diff a write needs, never a file or a change stream of its own.
     private var session: Session?
+    /// The open session's store id, and the `rev` this view already holds, so our
+    /// own write's echo on the change stream does not trigger a refetch.
+    private(set) var openSessionID: String?
+    private var openRev: Int64 = 0
+    /// Guards the open session's loads: only the newest answer is adopted.
+    private var openToken = 0
+    /// The session a file operation must open again once the list is refetched
+    /// (a finalize that failed after some files moved, an ingest).
+    private var pendingReopen: String?
 
     // MARK: UI state
 
@@ -133,7 +164,7 @@ final class AppState: ObservableObject {
                 pendingFinalize = nil
                 finalizeStats = []
                 bulkOperation = nil
-                drainDeferredRemoteUpdates()
+                scheduleLibraryRefresh()
             }
         }
     }
@@ -182,10 +213,18 @@ final class AppState: ObservableObject {
     private struct PreparedFinalize {
         let token: UUID, cfg: PCConfig, dates: [String], modal: Modal
         var ready = false
+        /// The sessions the sheet was opened for, in the store's ids.
+        var ids: [String] = []
+        /// Folder name -> what the owner reviewed: the consent baseline the
+        /// finalize must still match, or it refuses with nothing moved.
         var snapshots: [String: FinalizeConsentSnapshot] = [:]
     }
     private var pendingFinalize: PreparedFinalize?
     /// Instance-local native barriers/callback capture. Never selected through config or environment.
+    ///
+    /// `finalize` is the Core seam the *client* runs Finalize with, not one this
+    /// window applies: whoever builds the client for a check passes it there
+    /// (see `makeClient`), because moving files is the library's work now.
     struct OperationHooks {
         var boundary: ((String, UUID) throws -> Void)?
         var finalize = FinalizeHooks()
@@ -193,6 +232,8 @@ final class AppState: ObservableObject {
         var ingestPublisher: ((UUID, @escaping @Sendable (IngestProgress) -> Void) -> Void)?
     }
     private let operationHooks: OperationHooks?
+    /// Set once in `init`: builds the client for a config (see `makeClient`).
+    private var makeClient: ((PCConfig) throws -> LibraryClient)?
     var permitsTermination: Bool { bulkOperation == nil }
     var finalizeRunning: Bool {
         if case .finalize = bulkOperation { return true }
@@ -209,16 +250,15 @@ final class AppState: ObservableObject {
     let canvas = CanvasState()
 
     private var toastTask: Task<Void, Never>?
-    /// Debounced sidecar write for navigation (trailing edge, ~500 ms).
-    private var persistTask: Task<Void, Never>?
-    /// ~1 s poll of the active session's sidecar for changes made by other
-    /// writers (the embedded API). Read-only: it never writes the sidecar.
-    private var reloadTask: Task<Void, Never>?
-    /// Debounced sidebar refresh after the embedded API changed a session the
-    /// Mac does not have open (see `RemoteSessionNotice`).
-    private var remoteRowTask: Task<Void, Never>?
-    private var remoteRowDates: Set<String> = []
-    private var remoteNotices: [NSObjectProtocol] = []
+    /// The library's change stream for the life of this state: a phone write and
+    /// a Mac write both arrive here instead of a 1 s sidecar poll.
+    private var streamTask: Task<Void, Never>?
+    /// Debounced list refresh after a change to a session this window does not
+    /// have open (a phone flushes bursts of edits).
+    private var refreshTask: Task<Void, Never>?
+    /// The last write sent to the library: writes are chained, so two quick
+    /// actions reach it in the order they happened.
+    private var writeTask: Task<Void, Never>?
     /// Phone previews warmed in the background after ingest, per date.
     private var previewWarmTasks: [String: Task<Void, Never>] = [:]
     /// Set by the app entry point: the embedded phone API has to follow a
@@ -242,71 +282,100 @@ final class AppState: ObservableObject {
         NSApplication.shared.appearance = appearance.nsAppearance
     }
 
-    init(cfg: PCConfig? = nil, initializeAppearance: Bool = true,
+    /// - Parameters:
+    ///   - makeClient: builds the library client for a config. Called again when
+    ///     Settings repoints the library, because a client never changes its
+    ///     library underneath the UI. The entry point supplies the mode-gated
+    ///     `LocalLibraryClient`; the headless checks supply a test-local client
+    ///     (they compile against Core only, which is where the protocol lives).
+    init(cfg: PCConfig? = nil,
+         makeClient: @escaping (PCConfig) throws -> LibraryClient,
+         initializeAppearance: Bool = true,
          openInitialSession: Bool = true, operationHooks: OperationHooks? = nil,
          fixtureMode: Bool = false) {
         precondition(!fixtureMode || cfg != nil, "Fixture AppState requires explicit validated config")
         self.fixtureMode = fixtureMode
         self.operationHooks = operationHooks
-        self.cfg = cfg ?? PCConfig.load()
+        self.makeClient = makeClient
+        let resolved = cfg ?? PCConfig.load()
+        self.cfg = resolved
         cropExportMode = self.cfg.finalize.cropExportMode
         if initializeAppearance && !fixtureMode {
             let saved = AppDefaults.store.string(forKey: Self.appearanceKey) ?? "system"
             appearance = AppAppearance(rawValue: saved) ?? .system
             applyAppearance()
         }
+        var clientFailure: String?
+        do {
+            self.client = try makeClient(resolved)
+        } catch {
+            self.client = nil
+            clientFailure = "Could not open the library: \(error.localizedDescription)"
+        }
 
         // No SD-card scan here: `detectSDCards` stats /Volumes/*/DCIM, and a
         // stale network mount can stall the first frame for seconds.
         // `beginIngest` detects (and defaults `ingestSource`) when needed.
-        reloadLibrary()
-        if openInitialSession, let first = sessions.first { open(date: first.date) }
-        observeRemoteChanges()
+        reloadLibrary(openFirst: openInitialSession)
+        startChangeStream()
+        if let clientFailure { fail(clientFailure) }
     }
 
-    /// Headless checks create and drop many AppStates: stop their timers and
-    /// observers so a released instance leaves nothing running behind it.
+    /// Headless checks create and drop many AppStates: stop their tasks so a
+    /// released instance leaves nothing running behind it.
     deinit {
-        for notice in remoteNotices { NotificationCenter.default.removeObserver(notice) }
         toastTask?.cancel()
-        persistTask?.cancel()
-        reloadTask?.cancel()
-        remoteRowTask?.cancel()
+        streamTask?.cancel()
+        refreshTask?.cancel()
+        writeTask?.cancel()
         for task in previewWarmTasks.values { task.cancel() }
     }
 
-    /// The embedded API posts one notice per applied change batch; refresh the
-    /// sidebar row it touched (debounced, because a phone flushes bursts).
-    private func observeRemoteChanges() {
-        let center = NotificationCenter.default
-        remoteNotices.append(center.addObserver(
-            forName: RemoteSessionNotice.applied, object: nil, queue: .main) { [weak self] note in
-            guard let date = note.userInfo?[RemoteSessionNotice.dateKey] as? String else { return }
-            Task { @MainActor in
-                guard let self else { return }
-                // A decision changed on any session (open or not) can change
-                // what a wipe would lose, so the last server report stops applying.
-                ServerSync.shared.invalidateStatuses()
-                self.scheduleRemoteRow(date)
+    // MARK: - Live changes
+
+    /// One subscription to the library's change stream, for the life of this
+    /// state. A phone write (the embedded server shares the same store, and in
+    /// App mode the same bus) and a Mac write both arrive here, which is what
+    /// replaces the 1 s sidecar poll.
+    private func startChangeStream() {
+        guard let client else { return }
+        streamTask?.cancel()
+        streamTask = Task { [weak self] in
+            for await change in client.changes() {
+                guard let self, !Task.isCancelled else { return }
+                self.accept(change)
             }
-        })
-        remoteNotices.append(center.addObserver(
-            forName: RemoteSessionNotice.aligned, object: nil, queue: .main) { [weak self] note in
-            guard let date = note.userInfo?[RemoteSessionNotice.dateKey] as? String else { return }
-            let aligned = note.userInfo?[RemoteSessionNotice.alignedStampsKey] as? [SessionStampAlignment] ?? []
-            Task { @MainActor in self?.adoptRemoteStamps(aligned, date: date) }
-        })
+        }
     }
 
-    /// A pass adopted a host's stamps for `date` (§7 clamp). The pass lowered
-    /// them on disk; the open session has to follow, or its next save writes the
-    /// pre-clamp stamp back and the next pass re-sends that field. Values do not
-    /// change here, and `Session.alignStamp` refuses a field the session no
-    /// longer holds at the stamp that was pushed, so a newer local edit keeps its
-    /// own stamp and is pushed by the next pass.
-    private func adoptRemoteStamps(_ aligned: [SessionStampAlignment], date: String) {
-        guard !aligned.isEmpty, bulkOperation == nil, date == activeDate, let session else { return }
-        for alignment in aligned { session.alignStamp(alignment) }
+    /// Handle one notification. This is never data: a change for the open
+    /// session refetches only when this view is behind its `rev` (so our own
+    /// write's echo costs nothing), and `.resync` says the stream dropped
+    /// changes, so everything is refetched.
+    private func accept(_ change: LibraryChange) {
+        switch change {
+        case let .sessionChanged(id, rev):
+            if id == openSessionID {
+                guard rev > openRev else { return }
+                refetchOpenSession()
+            } else {
+                // A known row changed elsewhere (a phone), or an id this window
+                // has never seen (an ingest, a phone upload): the list is what
+                // needs refetching, debounced because edits arrive in bursts.
+                scheduleLibraryRefresh()
+            }
+        case let .sessionFinalized(id):
+            sessionIDs = sessionIDs.filter { $0.value != id }
+            if id == openSessionID { clearActiveSession() }
+            reloadLibrary()
+        case .uploadProgress, .immichChanged:
+            // The upload/queue badges read those counts where they are shown;
+            // nothing in this window depends on them yet.
+            break
+        case .resync:
+            reloadLibrary()
+            refetchOpenSession()
+        }
     }
 
     /// One-time Getting Started guide on the very first launch. Called from
@@ -379,25 +448,75 @@ final class AppState: ObservableObject {
 
     // MARK: - Library
 
-    func reloadLibrary() {
+    /// Refetch the session list. The client reconciles the inbox against the
+    /// store first (disk is truth for which photos exist), so this is the one
+    /// place a folder the owner added or removed is noticed.
+    func reloadLibrary(openFirst: Bool = false) {
+        guard bulkOperation == nil, let client else { return }
+        libraryEpoch &+= 1
+        let epoch = libraryEpoch
+        Task { [weak self] in
+            do {
+                let list = try await client.sessions()
+                guard let self, self.libraryEpoch == epoch else { return }
+                self.applyLibrary(list, openFirst: openFirst)
+            } catch {
+                guard let self, self.libraryEpoch == epoch else { return }
+                self.fail("Could not read the library: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Adopt a freshly listed library: rows keyed by folder name (what the owner
+    /// sees), counts and the crop badge straight from the store's rollup.
+    private func applyLibrary(_ list: [LibrarySessionSummary], openFirst: Bool) {
+        // A bulk operation owns the window: it refetches when it releases, and a
+        // list read that started before it must not swap the frozen UI.
         guard bulkOperation == nil else { return }
-        sessions = Library.loadSessions(cfg: cfg)
+        sessionIDs = Dictionary(list.map { ($0.session.folderName, $0.session.id) },
+                                uniquingKeysWith: { first, _ in first })
+        sessions = list.map { summary in
+            SessionRow(date: summary.session.folderName,
+                       total: summary.counts.total,
+                       keep: summary.counts.keep,
+                       reject: summary.counts.reject,
+                       undecided: summary.counts.undecided,
+                       status: Self.folderStatus(summary.counts),
+                       cropped: summary.counts.cropped)
+        }
+        .sorted { $0.date > $1.date }
         if let active = activeDate, !sessions.contains(where: { $0.date == active }) {
             clearActiveSession()
         }
         if cursorDate == nil || !sessions.contains(where: { $0.date == cursorDate }) {
             cursorDate = activeDate ?? sessions.first?.date
         }
+        if let pending = pendingReopen {
+            pendingReopen = nil
+            if sessions.contains(where: { $0.date == pending }) { open(date: pending) }
+            else if let first = sessions.first { open(date: first.date) }
+        } else if openFirst, activeDate == nil, let first = sessions.first {
+            open(date: first.date)
+        } else if activeDate != nil, session == nil {
+            // The list caught up after an open asked for a session it did not
+            // know yet (a folder this run just made): open it now.
+            loadOpenSession(fresh: true)
+        }
+    }
+
+    private static func folderStatus(_ counts: SessionCullCounts) -> FolderStatus {
+        if counts.total == 0 { return .empty }
+        if counts.keep + counts.reject == 0 { return .unstarted }
+        return counts.undecided == 0 ? .complete : .inProgress
     }
 
     private func clearActiveSession() {
-        persistTask?.cancel()
-        persistTask = nil
-        reloadTask?.cancel()
-        reloadTask = nil
+        openToken += 1
         activeDate = nil
         pairs = []
         session = nil
+        openSessionID = nil
+        openRev = 0
         info = PhotoInfo()
         cropMode = false
         cropBase = nil
@@ -422,29 +541,41 @@ final class AppState: ObservableObject {
         guard !cropMode else { toastMessage("Commit or cancel the crop draft first"); return false }
         guard modal != .removeEmptySessions else { return false }
         if let problem = new.validate().first { fail(problem); return false }
-        guard flushPersist() else { return false }
-        do {
-            for path in [new.paths.inbox, new.paths.archive, new.paths.dump] {
-                try FileManager.default.createDirectory(atPath: PCConfig.expandHome(path),
-                                                        withIntermediateDirectories: true)
-            }
-            try new.save()
-        } catch {
-            fail("Could not apply settings: \(error.localizedDescription)")
-            return false
-        }
         var applied = new
         applied.paths.inbox = PCConfig.expandHome(applied.paths.inbox)
         applied.paths.archive = PCConfig.expandHome(applied.paths.archive)
         applied.paths.dump = PCConfig.expandHome(applied.paths.dump)
+        // A new library is a new client: a client never changes the library it
+        // serves underneath the UI. Built before the file is saved, so a refused
+        // root leaves both the running window and the config on disk alone.
+        var nextClient: LibraryClient?
+        if let makeClient {
+            do { nextClient = try makeClient(applied) }
+            catch {
+                fail("Could not open the new library: \(error.localizedDescription)")
+                return false
+            }
+        }
+        do {
+            for path in [applied.paths.inbox, applied.paths.archive, applied.paths.dump] {
+                try FileManager.default.createDirectory(atPath: PCConfig.expandHome(path),
+                                                        withIntermediateDirectories: true)
+            }
+            try applied.save()
+        } catch {
+            fail("Could not apply settings: \(error.localizedDescription)")
+            return false
+        }
+        if let nextClient { client = nextClient }
         clearActiveSession()
         imageLoader.invalidate()
         thumbs.clear()
         undoStack.removeAll(); redoStack.removeAll(); selectedDates.removeAll()
         cfg = applied
         cropExportMode = applied.finalize.cropExportMode
-        reloadLibrary()
-        if let first = sessions.first { open(date: first.date) }
+        streamTask?.cancel()
+        startChangeStream()
+        reloadLibrary(openFirst: true)
         configDidApply?(applied)
         toastMessage("Settings applied")
         return true
@@ -452,26 +583,156 @@ final class AppState: ObservableObject {
 
     // MARK: - Session loading
 
+    /// Open a session by folder name. The window switches immediately (the
+    /// sidebar selection must not wait on I/O) and the snapshot fills in when the
+    /// library answers.
     func open(date: String) {
-        guard bulkOperation == nil, flushPersist() else { return }
-        do {
-            let folder = Library.inboxFolder(cfg: cfg, date: date)
-            let loaded = try Session.load(folder: folder)
-            let loadedPairs = try Library.pairs(cfg: cfg, date: date)
-            session = loaded
-            pairs = loadedPairs
-            activeDate = date
-            cursorDate = date
-            index = min(max(0, loaded.lastIndex), max(0, loadedPairs.count - 1))
-            revision += 1
+        guard bulkOperation == nil else { return }
+        let switching = date != activeDate || openSessionID == nil
+        activeDate = date
+        cursorDate = date
+        if switching {
+            // Nothing of the previous session may be shown (or written) while the
+            // new one loads: the photo list, the decisions and the cursor all
+            // belong to the session the window just left.
+            openToken &+= 1
+            session = nil
+            pairs = []
+            openSessionID = nil
+            openRev = 0
+            index = 0
+            cropMode = false
+            cropBase = nil
+            info = PhotoInfo()
+            imageLoader.load(url: nil, maxPixel: 0)
+        }
+        loadOpenSession(fresh: switching)
+    }
+
+    /// Refetch the open session from the library. Refused (and the date kept)
+    /// when the list has not caught up with the store yet: the pending list
+    /// refresh opens it again.
+    private func loadOpenSession(fresh: Bool) {
+        guard bulkOperation == nil, let client, let date = activeDate else { return }
+        guard let id = sessionIDs[date] else { return }
+        openToken &+= 1
+        let token = openToken
+        Task { [weak self] in
+            do {
+                let snapshot = try await client.session(id: id)
+                guard let self, self.openToken == token, self.activeDate == date else { return }
+                self.adoptOpened(snapshot, fresh: fresh)
+            } catch {
+                guard let self, self.openToken == token, self.activeDate == date else { return }
+                self.fail("Could not open \(date): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// A refetch of the session the UI already has open (another writer changed
+    /// it, or the stream asked for a resync): the cursor and the crop draft stay
+    /// unless the photo set itself changed.
+    private func refetchOpenSession() {
+        guard openSessionID != nil else { return }
+        loadOpenSession(fresh: false)
+    }
+
+    /// Adopt a snapshot as the open session: the photo list, the decision rows
+    /// with their stamps, the cursor and the row's counts.
+    private func adoptOpened(_ snapshot: LibrarySessionSnapshot, fresh: Bool) {
+        let viewed = currentStem
+        let storedCursor = fresh ? self.storedCursor(for: snapshot.session.folderName) : 0
+        // Adopt into the object undo edits already hold when the session did not
+        // change: the store's values and stamps win, but the identity survives.
+        let view = Self.viewSession(snapshot)
+        if !fresh, let current = session { current.adopt(view) } else { session = view }
+        openSessionID = snapshot.session.id
+        openRev = snapshot.session.rev
+        let rebuilt = Self.displayPairs(snapshot)
+        if fresh || rebuilt.map(\.stem) != pairs.map(\.stem) {
+            pairs = rebuilt
+        }
+        if let viewed, let i = pairs.firstIndex(where: { $0.stem == viewed }) {
+            index = i
+        } else if fresh {
+            index = min(max(0, storedCursor), max(0, pairs.count - 1))
+        } else {
+            index = min(max(0, index), max(0, pairs.count - 1))
+        }
+        if fresh {
             sessionOpenEpoch += 1
             cropMode = false
+            cropBase = nil
             canvas.resetZoom()
-            watchSidecar()
-            loadCurrent()
-        } catch {
-            fail("Could not open \(date): \(error.localizedDescription)")
         }
+        revision += 1
+        loadCurrent()
+        updateOpenRow(snapshot)
+    }
+
+    /// The in-memory session view of a snapshot: decisions, crops, tilts and
+    /// rotations with the store's stamps, so an edit can be diffed against it.
+    private static func viewSession(_ snapshot: LibrarySessionSnapshot) -> Session {
+        let target = Session.fresh()
+        for row in snapshot.decisions {
+            target.set(row.stem, row.decision, at: row.decisionAt)
+            target.setQuarter(row.stem, row.rotation, at: row.rotationAt)
+            target.setCrop(row.stem, row.crop, at: row.cropAt)
+            target.setTilt(row.stem, abs(row.tilt) < 0.05 ? nil : row.tilt, at: row.tiltAt)
+        }
+        return target
+    }
+
+    /// The photo list the views draw: the display bytes the client resolved for
+    /// each stem, with the RAW beside it when the JPG is the display source (a
+    /// RAW-only stem has no second file to show).
+    private static func displayPairs(_ snapshot: LibrarySessionSnapshot) -> [FilePair] {
+        snapshot.photos.compactMap { photo in
+            guard let asset = snapshot.assets[photo.stem] else { return nil }
+            let folder = asset.url.deletingLastPathComponent()
+            var raw: URL?
+            if let jpgName = photo.jpgName, photo.jpgState == .complete,
+               asset.url.lastPathComponent == jpgName,
+               let rawName = photo.rawName, photo.rawState == .complete {
+                raw = folder.appendingPathComponent(rawName)
+            }
+            return FilePair(stem: photo.stem, jpg: asset.url, raw: raw)
+        }
+    }
+
+    /// Fold the store's decision rows into the open view, field by field: a value
+    /// the store stamped at least as recently as this view's wins, so a local
+    /// edit that is already on its way is not undone by an older answer.
+    private func fold(_ rows: [DecisionRecord]) {
+        guard let session else { return }
+        for row in rows {
+            if row.decisionAt >= session.stamp(row.stem, .decision) {
+                session.set(row.stem, row.decision, at: row.decisionAt)
+            }
+            if row.cropAt >= session.stamp(row.stem, .crop) {
+                session.setCrop(row.stem, row.crop, at: row.cropAt)
+            }
+            if row.tiltAt >= session.stamp(row.stem, .tilt) {
+                session.setTilt(row.stem, abs(row.tilt) < 0.05 ? nil : row.tilt, at: row.tiltAt)
+            }
+            if row.rotationAt >= session.stamp(row.stem, .rotation) {
+                session.setQuarter(row.stem, row.rotation, at: row.rotationAt)
+            }
+        }
+        revision += 1
+    }
+
+    /// Keep the open session's sidebar row in step with the store's rollup.
+    private func updateOpenRow(_ snapshot: LibrarySessionSnapshot) {
+        let date = snapshot.session.folderName
+        guard let i = sessions.firstIndex(where: { $0.date == date }) else { return }
+        sessions[i] = SessionRow(date: date,
+                                 total: snapshot.counts.total,
+                                 keep: snapshot.counts.keep,
+                                 reject: snapshot.counts.reject,
+                                 undecided: snapshot.counts.undecided,
+                                 status: Self.folderStatus(snapshot.counts),
+                                 cropped: snapshot.counts.cropped)
     }
 
     func loadCurrent() {
@@ -503,51 +764,74 @@ final class AppState: ObservableObject {
         return longest > 0 ? min(longest, 3072) : 3072
     }
 
-    /// Trailing-edge debounce for the per-keystroke navigation write: j/k no
-    /// longer hits disk once per key, the sidecar lands ~500 ms after the
-    /// last one (or immediately via `flushPersist`).
-    private func schedulePersist() {
-        guard bulkOperation == nil else { return }
-        persistTask?.cancel()
-        guard let target = session, let date = activeDate else { return }
-        persistTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard let self, !Task.isCancelled else { return }
-            self.persistTask = nil
-            self.persist(target, date)
+    /// The cursor is a UI preference, not culling state: the store has no column
+    /// for it (docs/SLICE-3-PLAN.md). It is keyed by the library root as well as
+    /// the folder, because two libraries can hold a folder of the same name. A
+    /// fixture run keeps it in memory only, so a disposable launch writes no
+    /// preference at all.
+    private var cursorPrefix: String {
+        "PhotoCull.cursor." + LibraryMode.uploaderRoot(forInbox: cfg.paths.inbox).path + "/"
+    }
+    private func storedCursor(for folder: String) -> Int {
+        guard !fixtureMode else { return 0 }
+        return Int(AppDefaults.store.string(forKey: cursorPrefix + folder) ?? "") ?? 0
+    }
+    private func storeCursor(_ value: Int) {
+        guard !fixtureMode, let date = activeDate else { return }
+        AppDefaults.store.set(String(value), forKey: cursorPrefix + date)
+    }
+
+    // MARK: - Writes (one stamped batch per action)
+
+    /// The last write sent to the library, chained so two quick actions reach it
+    /// in the order the owner made them. `then` runs on the main actor.
+    private func write(_ changes: [PhotoCullCore.SessionChange], sessionID: String,
+                       then: @escaping @MainActor (Result<LibrarySessionSnapshot, Error>) -> Void) {
+        let previous = writeTask
+        writeTask = Task { [weak self] in
+            _ = await previous?.value
+            guard let self, let client = self.client, !Task.isCancelled else { return }
+            let result: Result<LibrarySessionSnapshot, Error>
+            do {
+                result = .success(try await client.apply(changes: changes, sessionID: sessionID))
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled else { return }
+            then(result)
         }
     }
 
-    /// Save the active session at every session/destructive-operation boundary.
-    /// A failure leaves it active and prevents the caller from proceeding.
-    @discardableResult
-    private func flushPersist(ownedBy owner: BulkOperation? = nil) -> Bool {
-        guard bulkOperation == owner else { return false }
-        persistTask?.cancel()
-        persistTask = nil
-        guard let session, let date = activeDate else { return true }
-        do {
-            try writeMerge(session, date)
-            return true
-        } catch {
-            fail("Could not save session: \(error.localizedDescription)")
-            return false
+    /// The field-by-field diff of two views, every changed field stamped with
+    /// the moment of the action: the store's last-writer-wins is the only merge
+    /// rule, and an undo is a new last writer, never a replay of an old stamp.
+    private static func changes(from before: Session, to after: Session) -> [PhotoCullCore.SessionChange] {
+        let at = Session.nowStamp()
+        var stems = Set(before.decisions.keys)
+        stems.formUnion(after.decisions.keys)
+        stems.formUnion(before.crops.keys); stems.formUnion(after.crops.keys)
+        stems.formUnion(before.tilts.keys); stems.formUnion(after.tilts.keys)
+        stems.formUnion(before.rotations.keys); stems.formUnion(after.rotations.keys)
+        var changes: [PhotoCullCore.SessionChange] = []
+        for stem in stems.sorted() {
+            if before.get(stem) != after.get(stem) {
+                changes.append(.init(stem: stem, field: .decision,
+                                     value: .decision(after.get(stem)), at: at))
+            }
+            if before.crop(for: stem) != after.crop(for: stem) {
+                changes.append(.init(stem: stem, field: .crop,
+                                     value: .crop(after.crop(for: stem)), at: at))
+            }
+            if before.tilt(for: stem) != after.tilt(for: stem) {
+                changes.append(.init(stem: stem, field: .tilt,
+                                     value: .tilt(after.tilt(for: stem)), at: at))
+            }
+            if before.quarterTurns(for: stem) != after.quarterTurns(for: stem) {
+                changes.append(.init(stem: stem, field: .rotation,
+                                     value: .rotation(after.quarterTurns(for: stem)), at: at))
+            }
         }
-    }
-
-    // MARK: - Sidecar writes (merge under the session lock)
-
-    /// Read → merge → write through `SessionStore`, so a concurrent writer's
-    /// newer fields survive instead of being overwritten. The merged result is
-    /// adopted into `target` in place, keeping the object identity that undo
-    /// edits capture.
-    private func writeMerge(_ target: Session, _ date: String) throws {
-        let folder = Library.inboxFolder(cfg: cfg, date: date)
-        // Main thread: wait only long enough for a phone write's ~1 ms merge.
-        let merged = try SessionStore.merge(target, folder: folder, retryFor: 0.03)
-        let changed = !target.hasSameContent(as: merged)
-        target.adopt(merged)
-        if changed, target === session { revision += 1 }
+        return changes
     }
 
     // MARK: - Undo / redo
@@ -565,57 +849,85 @@ final class AppState: ObservableObject {
     private var undoStack: [Edit] = []
     private var redoStack: [Edit] = []
 
-    /// Apply a change, record it for undo, drop any redo history.
+    /// Apply a change, record it for undo, drop any redo history, and send the
+    /// diff to the library as one stamped batch.
     private func run(_ what: String, change: @escaping (Session) -> Void,
                      revert: @escaping (Session) -> Void) {
-        guard bulkOperation == nil, let target = session, let date = activeDate else { return }
+        guard bulkOperation == nil, let target = session, let date = activeDate,
+              let id = openSessionID else { return }
+        let before = Self.snapshot(target)
         change(target)
+        let changes = Self.changes(from: before, to: target)
+        guard !changes.isEmpty else { return }
         undoStack.append(Edit(what: what, date: date, target: target,
                               change: change, revert: revert))
         redoStack.removeAll()
-        if target === session { revision += 1 }
-        persist(target, date)
-        // A decision or edit can change what a wipe would lose (an un-rejected
-        // RAW becomes required again), so the last server report stops applying.
-        ServerSync.shared.invalidateStatuses()
+        revision += 1
+        write(changes, sessionID: id) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                self.fold(snapshot.decisions)
+                self.updateOpenRow(snapshot)
+            case .failure(let error):
+                // The store refused it: put the exact pre-attempt values back, so
+                // the window never shows a decision the library does not hold.
+                if self.openSessionID == id, self.session === target {
+                    target.adopt(before)
+                    self.revision += 1
+                }
+                self.fail("Could not save: \(error.localizedDescription)")
+            }
+        }
     }
 
     func undo() {
         guard bulkOperation == nil else { return }
         guard let edit = undoStack.popLast() else { toastMessage("Nothing to undo"); return }
-        let before = Self.snapshot(edit.target)
-        edit.revert(edit.target)
-        guard persist(edit.target, edit.date) else {
-            // Persistence failed: restore the exact pre-attempt values and
-            // stamps, and keep the entry on the undo stack.
-            edit.target.adopt(before)
-            undoStack.append(edit)
-            return
-        }
-        redoStack.append(edit)
-        if edit.target === session { revision += 1 }
-        ServerSync.shared.invalidateStatuses()
-        if edit.target !== session, edit.date == activeDate { _ = reloadSidecar() }
-        refreshRows()
-        toastMessage("Undid \(edit.what)")
+        replay(edit, { target in edit.revert(target) }, undo: true)
     }
 
     func redo() {
         guard bulkOperation == nil else { return }
         guard let edit = redoStack.popLast() else { toastMessage("Nothing to redo"); return }
+        replay(edit, { target in edit.change(target) }, undo: false)
+    }
+
+    /// Undo and redo are ordinary writes: the values move in memory, the diff
+    /// goes to the store with a new stamp, and only a landed write moves the
+    /// edit between the stacks.
+    private func replay(_ edit: Edit, _ apply: (Session) -> Void, undo: Bool) {
         let before = Self.snapshot(edit.target)
-        edit.change(edit.target)
-        guard persist(edit.target, edit.date) else {
-            edit.target.adopt(before)
-            redoStack.append(edit)
+        apply(edit.target)
+        if edit.target === session { revision += 1 }
+        let changes = Self.changes(from: before, to: edit.target)
+        guard !changes.isEmpty, let id = sessionIDs[edit.date] ?? (edit.target === session ? openSessionID : nil) else {
+            restore(edit, before: before, undo: undo)
             return
         }
-        undoStack.append(edit)
+        write(changes, sessionID: id) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snapshot):
+                if edit.target === self.session {
+                    self.fold(snapshot.decisions)
+                }
+                if undo { self.redoStack.append(edit) } else { self.undoStack.append(edit) }
+                self.updateOpenRow(snapshot)
+                self.toastMessage(undo ? "Undid \(edit.what)" : "Redid \(edit.what)")
+            case .failure(let error):
+                self.restore(edit, before: before, undo: undo)
+                self.fail("Could not save: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Put an edit's values and its stack entry back after a write that did not
+    /// land.
+    private func restore(_ edit: Edit, before: Session, undo: Bool) {
+        edit.target.adopt(before)
         if edit.target === session { revision += 1 }
-        ServerSync.shared.invalidateStatuses()
-        if edit.target !== session, edit.date == activeDate { _ = reloadSidecar() }
-        refreshRows()
-        toastMessage("Redid \(edit.what)")
+        if undo { undoStack.append(edit) } else { redoStack.append(edit) }
     }
 
     /// Detached copy of every field (values and stamps) for exact rollback.
@@ -625,94 +937,12 @@ final class AppState: ObservableObject {
         return copy
     }
 
-    @discardableResult
-    private func persist(_ target: Session, _ date: String) -> Bool {
-        guard bulkOperation == nil else { return false }
-        // The store loads strictly, so permissive browsing cannot turn
-        // corrupt/future metadata into a fresh saved sidecar.
-        do {
-            try writeMerge(target, date)
-            return true
-        } catch {
-            fail("Could not save session: \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    // MARK: - External sidecar changes
-
-    /// Cheap file identity for a sidecar: any change here means another writer
-    /// (the embedded API) touched it.
-    private struct SidecarSignature: Equatable {
-        var modified: Date
-        var size: Int
-    }
-
-    private static func sidecarSignature(_ url: URL) -> SidecarSignature? {
-        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-              let modified = values.contentModificationDate else { return nil }
-        return SidecarSignature(modified: modified, size: values.fileSize ?? 0)
-    }
-
-    /// Poll the active session's sidecar once a second while a session is open.
-    /// A mtime+size poll is the simplest thing that still works when the folder
-    /// is replaced (atomic writes rename a new file over the old one).
-    private func watchSidecar() {
-        reloadTask?.cancel()
-        guard let date = activeDate else { reloadTask = nil; return }
-        let url = Library.inboxFolder(cfg: cfg, date: date).appendingPathComponent(Session.fileName)
-        reloadTask = Task { [weak self] in
-            var seen = Self.sidecarSignature(url)
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled, let self else { return }
-                let now = Self.sidecarSignature(url)
-                guard now != seen else { continue }
-                // Only advance `seen` once the reload actually runs (not deferred
-                // by an active bulk operation like the Finalize sheet).
-                if self.reloadSidecar() {
-                    seen = now
-                }
-            }
-        }
-    }
-
-    /// Merge on-disk changes into the active session without writing anything.
-    /// Local edits that are not saved yet keep their own newer stamps; an
-    /// unreadable sidecar never replaces what is in memory. Returns `true` when
-    /// the check ran (false when deferred by an active bulk operation).
-    @discardableResult
-    private func reloadSidecar() -> Bool {
-        guard bulkOperation == nil else { return false }
-        guard let session, let date = activeDate else { return true }
-        let folder = Library.inboxFolder(cfg: cfg, date: date)
-        guard let disk = try? Session.load(folder: folder, strict: true) else { return true }
-        let merged = disk.merged(with: session)
-        guard !session.hasSameContent(as: merged) else { return true }
-        session.adopt(merged)
-        revision += 1
-        // Another writer (the embedded phone API) changed this session: its
-        // decisions may differ from the ones the last server report assumed.
-        ServerSync.shared.invalidateStatuses()
-        refreshRows()
-        if cropMode, let base = cropBase, session.quarterTurns(for: base.stem) != base.turns {
-            cancelCrop()
-            toastMessage("Photo rotated elsewhere; crop draft closed")
-            return true
-        }
-        guard !cropMode, let pair = currentPair else { return true }
-        canvas.cropRect = session.crop(for: pair.stem) ?? .full
-        canvas.cropTilt = session.tilt(for: pair.stem)
-        return true
-    }
-
     // MARK: - Navigation
 
     func setIndex(_ newIndex: Int) {
         guard bulkOperation == nil, !pairs.isEmpty else { return }
         index = min(max(0, newIndex), pairs.count - 1)
-        session?.lastIndex = index
-        schedulePersist()
+        storeCursor(index)
         cropMode = false
         canvas.resetZoom()
         loadCurrent()
@@ -743,11 +973,9 @@ final class AppState: ObservableObject {
         if current == wanted {
             run("clearing \(stem)", change: { $0.set(stem, .undecided) },
                 revert: { $0.set(stem, current) })
-            refreshRows()
         } else {
             run("deciding \(stem)", change: { $0.set(stem, wanted) },
                 revert: { $0.set(stem, current) })
-            refreshRows()
             if index < pairs.count - 1 { setIndex(index + 1) }
         }
     }
@@ -758,66 +986,22 @@ final class AppState: ObservableObject {
         let current = decision(for: stem)
         run("clearing \(stem)", change: { $0.set(stem, .undecided) },
             revert: { $0.set(stem, current) })
-        refreshRows()
     }
 
-    // MARK: - Remote writers
+    // MARK: - External writers
 
-    /// A phone (embedded API) applied changes to `date`. The open session is
-    /// merged by the ~1 s sidecar poll; any other session needs its sidebar
-    /// row re-derived. Debounced: one tap flushes a burst of changes.
-    private func scheduleRemoteRow(_ date: String) {
-        remoteRowDates.insert(date)
-        remoteRowTask?.cancel()
-        remoteRowTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            guard let self, !Task.isCancelled else { return }
-            // Keep dates queued while a bulk operation owns the UI; they are
-            // drained as soon as bulk ownership ends.
-            guard self.bulkOperation == nil else { return }
-            let dates = self.remoteRowDates
-            self.remoteRowDates.removeAll()
-            for date in dates { self.refreshRow(date) }
-        }
-    }
-
-    private func drainDeferredRemoteUpdates() {
+    /// A change for a session this window does not have open (a phone edit, an
+    /// upload, a session it has never seen): refetch the list. Debounced, because
+    /// one tap on the phone flushes a burst of changes, and dropped while a bulk
+    /// operation owns the UI — `finishFileOperation` reloads when it releases.
+    private func scheduleLibraryRefresh() {
         guard bulkOperation == nil else { return }
-        _ = reloadSidecar()
-        let dates = remoteRowDates
-        remoteRowDates.removeAll()
-        for date in dates { refreshRow(date) }
-    }
-
-    /// Re-derive one sidebar row. The open session is already in memory (and
-    /// merged by the poll), so only closed sessions are read back from disk.
-    private func refreshRow(_ date: String) {
-        guard bulkOperation == nil, sessions.contains(where: { $0.date == date }) else { return }
-        if date == activeDate, session != nil {
-            refreshRows()
-            return
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled, self.bulkOperation == nil else { return }
+            self.reloadLibrary()
         }
-        guard let row = Library.row(cfg: cfg, date: date) else { return }
-        if let i = sessions.firstIndex(where: { $0.date == date }) { sessions[i] = row }
-    }
-
-    private func refreshRows() {
-        guard bulkOperation == nil else { return }
-        // In-memory row update instead of a full inbox rescan: the open
-        // session + pairs already hold everything `Library.loadSessions`
-        // would re-derive from disk (and a rescan ran on every keystroke).
-        // Full rescans stay in `reloadLibrary` (⌘R, post-ingest, post-finalize).
-        guard let date = activeDate, let session,
-              let i = sessions.firstIndex(where: { $0.date == date }) else { return }
-        let stems = pairs.map(\.stem)
-        let counts = session.statusCounts(stems: stems)
-        sessions[i] = SessionRow(date: date,
-                                 total: pairs.count,
-                                 keep: counts.keep,
-                                 reject: counts.reject,
-                                 undecided: counts.undecided,
-                                 status: session.folderStatus(stems: stems),
-                                 cropped: session.crops.count)
     }
 
     // MARK: - Crop
@@ -874,7 +1058,6 @@ final class AppState: ObservableObject {
                     if tiltChanged { s.setTilt(stem, priorTilt) }
                 })
         }
-        refreshRows()
         cropMode = false
         toastMessage(newCrop == nil ? (newTilt == 0 ? "Crop cleared" : "Tilt saved")
                                      : "Crop saved")
@@ -889,7 +1072,6 @@ final class AppState: ObservableObject {
             revert: { s in s.setCrop(stem, priorCrop); s.setTilt(stem, priorTilt) })
         canvas.cropRect = .full
         canvas.cropTilt = 0
-        refreshRows()
         toastMessage("Crop cleared")
     }
 
@@ -1052,6 +1234,30 @@ final class AppState: ObservableObject {
         beginFinalize(date: date)
     }
 
+    /// A check's boundary seam marks native work (a summary read, a finalize, an
+    /// ingest). Those run off the main actor now that the library does them, so
+    /// the seam runs there too: the same place it ran when the work was inline.
+    private final class BoundaryHook: @unchecked Sendable {
+        let hook: (String, UUID) throws -> Void
+        init(_ hook: @escaping (String, UUID) throws -> Void) { self.hook = hook }
+    }
+
+    private nonisolated static func boundary(_ hook: ((String, UUID) throws -> Void)?,
+                                            _ event: String, _ token: UUID) async throws {
+        guard let hook else { return }
+        let box = BoundaryHook(hook)
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try box.hook(event, token)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     /// Synchronous native bulk APIs run on GCD, never on a blocked cooperative task.
     private nonisolated static func onNativeQueue<T>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
@@ -1081,31 +1287,42 @@ final class AppState: ObservableObject {
     }
 
     private func prepareFinalize(dates: [String], modal expectedModal: Modal) {
-        // Cancel the timer BEFORE validation: permissive browsing may have opened corrupt metadata.
-        // Validate all targets before any outgoing save; never "repair" corrupt JSON by flushing it.
-        persistTask?.cancel(); persistTask = nil
-        let token = UUID(), capturedConfig = cfg, outgoing = activeDate, hooks = operationHooks
+        let token = UUID(), capturedConfig = cfg, hooks = operationHooks
         pendingFinalize = PreparedFinalize(token: token, cfg: capturedConfig, dates: dates, modal: expectedModal)
         bulkOperation = .preparing(token)
         finalizeStats = []
         modal = expectedModal
         Task {
             do {
-                _ = try await Self.onNativeQueue {
-                    try hooks?.boundary?("summaryBefore", token)
-                    let validationDates = Set(dates + (outgoing.map { [$0] } ?? []))
-                    for date in validationDates { _ = try Finalize.summary(cfg: capturedConfig, date: date) }
+                guard let client else {
+                    throw NSError(domain: "PhotoCull", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                        "No library is open"])
                 }
-                guard preparationMatches(token) else { return }
-                guard flushPersist(ownedBy: .preparing(token)) else { cancelPreparation(token); return }
-                let pairs = try await Self.onNativeQueue {
-                    let pairs = try dates.map { try Finalize.summarySnapshot(cfg: capturedConfig, date: $0) }
-                    try hooks?.boundary?("summaryAfter", token)
-                    return pairs
+                let ids = try dates.map { date -> String in
+                    guard let id = self.sessionIDs[date] else {
+                        throw NSError(domain: "PhotoCull", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                            "Session \(date) is not in the library"])
+                    }
+                    return id
                 }
+                try await Self.boundary(hooks?.boundary, "summaryBefore", token)
+                // Edits are written asynchronously, one batch per action: the
+                // sheet must read the store after the last one landed, or its
+                // consent baseline misses an edit the owner already made and the
+                // finalize refuses as "changed since Finalize was opened".
+                await writeTask?.value
                 guard preparationMatches(token) else { return }
-                finalizeStats = pairs.map(\.stats)
-                pendingFinalize?.snapshots = Dictionary(uniqueKeysWithValues: pairs.map { ($0.snapshot.date, $0.snapshot) })
+                // The sheet's numbers and its consent baseline both come from the
+                // library, never from a sidecar: what the owner reviews is what
+                // the store holds now.
+                let summaries = try await client.finalizeSummary(sessionIDs: ids)
+                guard preparationMatches(token) else { return }
+                try await Self.boundary(hooks?.boundary, "summaryAfter", token)
+                guard preparationMatches(token) else { return }
+                finalizeStats = summaries.map(\.stats)
+                pendingFinalize?.ids = ids
+                pendingFinalize?.snapshots = Dictionary(
+                    uniqueKeysWithValues: summaries.map { ($0.session.folderName, $0.consent) })
                 pendingFinalize?.ready = true
                 // Ownership remains held for the entire confirmation sheet lifetime.
             } catch {
@@ -1123,78 +1340,64 @@ final class AppState: ObservableObject {
     private func cancelPreparation(_ token: UUID) {
         guard bulkOperation == .preparing(token) else { return }
         pendingFinalize = nil; finalizeStats = []; bulkOperation = nil; modal = nil
-        drainDeferredRemoteUpdates()
+        scheduleLibraryRefresh()
     }
 
     func confirmFinalize() {
         guard let prepared = pendingFinalize, prepared.ready, preparationMatches(prepared.token), !cropMode else { return }
         let token = prepared.token, dates = prepared.dates, cfg = prepared.cfg
-        let snapshots = prepared.snapshots
+        let ids = prepared.ids, expectations = prepared.snapshots
         let exportMode = cropExportMode, hooks = operationHooks
-        bulkOperation = .finalize(token) // Transition first: modal dismissal cannot cancel native work.
+        let exportJPGs = cfg.finalize.exportJPGs
+        bulkOperation = .finalize(token) // Transition first: modal dismissal cannot cancel the run.
         pendingFinalize = nil; modal = nil
         toastMessage("Finalizing…")
         Task {
-            // Render the Immich copies of edited keepers first, while the inbox
-            // sidecar still exists; Finalize removes it. A no-op unless the
-            // owner configured an Immich target that this mode and Server sync
-            // allow, and it never throws into Finalize. Progress and render
-            // failures go to the same toast as the rest of Finalize, so this
-            // wait is never silent.
-            let edits = await ImmichUploads.shared.prepareEdits(dates: dates, cfg: cfg) { text in
-                self.toastMessage(text)
-            }
             do {
-                let (result, failure) = try await Self.onNativeQueue {
-                    try hooks?.boundary?("finalizeBefore", token)
-                    var runHooks = hooks?.finalize ?? FinalizeHooks()
-                    let existingPrepare = runHooks.prepare
-                    runHooks.prepare = { preparation in
-                        if let expected = snapshots[preparation.date], !expected.matches(preparation) {
-                            throw FinalizeSafetyError(
-                                "Session \(preparation.date) changed since Finalize was opened; please review and confirm again.")
-                        }
-                        try existingPrepare?(preparation)
-                    }
-                    // A later date failing must not orphan the dates already
-                    // finalized: they still get their Immich rekey and enqueue.
-                    let (result, failure) = try Finalize.runMultiPartial(
-                        cfg: cfg, dates: dates, dump: cfg.finalize.exportJPGs, cropMode: exportMode, hooks: runHooks)
-                    if failure == nil { try hooks?.boundary?("finalizeAfter", token) }
-                    return (result, failure)
+                try await Self.boundary(hooks?.boundary, "finalizeBefore", token)
+                guard let client else {
+                    throw NSError(domain: "PhotoCull", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                        "No library is open"])
                 }
+                // The Mac's Finalize, on the store: the client claims each
+                // session, checks what is still arriving, writes the sidecar it
+                // reads from the store, moves the files with the Mac's own hooks
+                // and commits the queue rows. It runs on its own thread.
+                let outcome = try await client.finalize(LibraryFinalizeRequest(
+                    sessionIDs: ids, exportJPGs: exportJPGs, cropMode: exportMode,
+                    expectations: expectations))
                 guard bulkOperation == .finalize(token) else { return }
-                // Finalize may have suffixed a colliding archive name; key the
-                // renders on the names it used before the upload reads them.
-                // Renders of dates that did not finish have no archive names and
-                // are discarded with their staging folders.
-                let completed = result.completedDates
-                await ImmichUploads.shared.attachEdits(edits, archivedNames: result.archivedNames, cfg: cfg)
-                if let failure {
+                try await Self.boundary(hooks?.boundary, "finalizeAfter", token)
+                guard bulkOperation == .finalize(token) else { return }
+                if let failure = outcome.failure {
+                    // Some sessions may already be finalized: report what did
+                    // land, drop the derived data of the run, and say why the
+                    // rest did not.
+                    let completed = outcome.result.completedDates
                     finishFileOperation(affected: Set(dates))
                     discardPreviews(Set(completed), cfg: cfg)
                     finalizeStats = []
-                    if !completed.isEmpty { ImmichUploads.shared.enqueue(dates: completed, cfg: cfg) }
                     let done = completed.isEmpty ? "" : " after finalizing \(completed.joined(separator: ", "))"
-                    fail("Finalize failed\(done): \(failure.localizedDescription)")
+                    fail("Finalize failed\(done): \(failure)")
                     return
                 }
                 finishFileOperation(affected: Set(dates))
                 discardPreviews(Set(dates), cfg: cfg)
                 finalizeStats = []
-                let retained = result.retainedFolders.isEmpty ? "" : " — retained: \(result.retainedFolders.joined(separator: ", "))"
-                toastMessage("Finalized \(result.sessions) session(s) — \(result.archived) archived, \(result.trashed) trashed\(retained)\(Self.archiveEditNote(result))\(Self.editNote(edits))")
-                // The archive now holds this run's keepers; Immich reads them in
-                // the background when the owner configured a target. Nothing
-                // is deleted or moved, and fixture/server-owned setups refuse.
-                ImmichUploads.shared.enqueue(dates: dates, cfg: cfg)
+                let retained = outcome.result.retainedFolders.isEmpty ? ""
+                    : " — retained: \(outcome.result.retainedFolders.joined(separator: ", "))"
+                toastMessage("Finalized \(outcome.result.sessions) session(s) — "
+                    + "\(outcome.result.archived) archived, \(outcome.result.trashed) trashed"
+                    + "\(retained)\(Self.archiveEditNote(outcome.result))")
+                // The run staged its keeper rows and committed them `pending` in
+                // the transaction that finalized the session: the Mac's one
+                // uploader drains them (docs/ARCHITECTURE.md §5).
+                immichDidQueue?()
             } catch {
                 guard bulkOperation == .finalize(token) else { return }
                 finishFileOperation(affected: Set(dates))
                 finalizeStats = []
                 fail("Finalize failed: \(error.localizedDescription)")
-                // Nothing was archived under a confirmed name: drop the staged renders.
-                await ImmichUploads.shared.attachEdits(edits, archivedNames: [:], cfg: cfg)
             }
         }
     }
@@ -1210,23 +1413,17 @@ final class AppState: ObservableObject {
         return parts.isEmpty ? "" : " · " + parts.joined(separator: ", ")
     }
 
-    /// The Immich half of the Finalize toast: what the render pass made or could
-    /// not make, so an edited keeper whose render failed is never silent.
-    private static func editNote(_ edits: ImmichUploads.EditRenderSummary) -> String {
-        var parts: [String] = []
-        if edits.rendered > 0 { parts.append("\(edits.rendered) edit(s) rendered for Immich") }
-        if edits.failed > 0 { parts.append("\(edits.failed) Immich edit(s) could not be rendered") }
-        return parts.isEmpty ? "" : " · " + parts.joined(separator: ", ")
-    }
-
     private var knownSessionDates: Set<String> {
         Set(sessions.map(\.date) + undoStack.map(\.date) + redoStack.map(\.date) + (activeDate.map { [$0] } ?? []))
     }
 
-    /// Dispose stale references/timers while still owned; only then release and reload actual partial state.
+    /// Dispose stale references while still owned, then release the bulk gate and
+    /// refetch what the operation changed on disk.
     private func finishFileOperation(affected: Set<String>) {
+        // The session the owner was in comes back when it still exists: a failed
+        // finalize can leave it `recovering` for a repair, and that is the one to
+        // show rather than an empty window.
         let reopen = activeDate
-        persistTask?.cancel(); persistTask = nil
         undoStack.removeAll { affected.contains($0.date) }
         redoStack.removeAll { affected.contains($0.date) }
         if let date = activeDate, affected.contains(date) { clearActiveSession() }
@@ -1236,14 +1433,8 @@ final class AppState: ObservableObject {
         thumbs.clear()
         selectedDates.subtract(affected)
         bulkOperation = nil
-        // Ingest, pair repair, finalize and empty-cleanup all change what the
-        // session folders hold, so the last server report no longer describes
-        // them; the pass that runs next reports again.
-        ServerSync.shared.invalidateStatuses()
-        reloadLibrary()
-        if let reopen, sessions.contains(where: { $0.date == reopen }) { open(date: reopen) }
-        else if activeDate == nil, let first = sessions.first { open(date: first.date) }
-        drainDeferredRemoteUpdates()
+        pendingReopen = reopen
+        reloadLibrary(openFirst: reopen == nil)
     }
 
     // MARK: - Phone previews
@@ -1298,13 +1489,18 @@ final class AppState: ObservableObject {
         guard permitsOrdinaryIO(), canStartBulk(), modal == .removeEmptySessions,
               !emptySessionCandidates.isEmpty else { return }
         let candidates = emptySessionCandidates, dates = emptySessionDates
-        if persistTask != nil, let activeDate, !dates.contains(activeDate), !flushPersist() { return }
         let token = UUID()
         bulkOperation = .emptyCleanup(token)
         modal = nil
         toastMessage("Removing empty sessions…")
         Task {
             let removed = (try? await Self.onNativeQueue { Finalize.removeEmptySessions(candidates) }) ?? []
+            // The folders are gone, so their rows are history: forget them too,
+            // or the sidebar keeps a session with no folder on disk.
+            if let client = self.client {
+                let ids = dates.compactMap { self.sessionIDs[$0] }
+                try? await client.discardSessions(ids: ids)
+            }
             guard bulkOperation == .emptyCleanup(token) else { return }
             finishFileOperation(affected: Set(dates))
             toastMessage(removed.count == dates.count
@@ -1322,7 +1518,7 @@ final class AppState: ObservableObject {
     }
 
     func beginIngest() {
-        guard permitsOrdinaryIO(), canStartBulk(), modal == nil, flushPersist() else { return }
+        guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         ingestProgress = IngestProgress()
         modal = .ingest
         Task {
@@ -1334,7 +1530,7 @@ final class AppState: ObservableObject {
     }
 
     func startIngest() {
-        guard permitsOrdinaryIO(), canStartBulk(), modal == nil || modal == .ingest, flushPersist() else { return }
+        guard permitsOrdinaryIO(), canStartBulk(), modal == nil || modal == .ingest else { return }
         let token = UUID(), cfg = cfg, hooks = operationHooks
         let source = ingestSource.trimmingCharacters(in: .whitespacesAndNewlines)
         bulkOperation = .ingest(token)
@@ -1350,13 +1546,19 @@ final class AppState: ObservableObject {
             // Capture authoritative callback totals even if MainActor publications are throttled/queued.
             let outcome: Result<IngestResult, Error>
             do {
-                outcome = .success(try await Self.onNativeQueue {
-                    hooks?.ingestPublisher?(token, publish)
-                    try hooks?.boundary?("ingestBefore", token)
-                    let result = try Ingest.run(cfg: cfg, source: source.isEmpty ? nil : URL(fileURLWithPath: source), onProgress: publish)
-                    try hooks?.boundary?("ingestAfter", token)
-                    return result
-                })
+                hooks?.ingestPublisher?(token, publish)
+                try await Self.boundary(hooks?.boundary, "ingestBefore", token)
+                guard let client else {
+                    throw NSError(domain: "PhotoCull", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                        "No library is open"])
+                }
+                // The client copies on its own thread and registers the sessions
+                // it made, so they are in the list before this returns.
+                let result = try await client.ingest(
+                    source: source.isEmpty ? nil : URL(fileURLWithPath: source),
+                    progress: publish)
+                try await Self.boundary(hooks?.boundary, "ingestAfter", token)
+                outcome = .success(result)
             } catch { outcome = .failure(error) }
             guard bulkOperation == .ingest(token) else { return }
             var terminal = throttle.snapshot()
@@ -1394,7 +1596,7 @@ final class AppState: ObservableObject {
     func repairPairingInteractive() { planPairRepair(interactive: true) }
 
     private func planPairRepair(interactive: Bool) {
-        guard permitsOrdinaryIO(), canStartBulk(), modal == nil, flushPersist() else { return }
+        guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let token = UUID(), cfg = cfg, hooks = operationHooks
         bulkOperation = .repair(token)
         Task {
@@ -1429,7 +1631,7 @@ final class AppState: ObservableObject {
     }
 
     func applyPairRepair() {
-        guard permitsOrdinaryIO(), canStartBulk(), modal == nil, flushPersist() else { return }
+        guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let token = UUID()
         bulkOperation = .repair(token)
         executePairRepair(token: token, cfg: cfg)
@@ -1487,11 +1689,13 @@ final class AppState: ObservableObject {
 
     func prepareForTermination() -> Bool {
         guard permitsTermination else { toastMessage("Wait for the file operation to finish"); return false }
-        return flushPersist()
+        // Nothing is buffered to write: every decision already went to the
+        // library as its own stamped batch.
+        return true
     }
 
     func saveAndClose() {
-        guard bulkOperation == nil, flushPersist() else { return }
+        guard bulkOperation == nil else { return }
         NSApp.keyWindow?.performClose(nil)
     }
 

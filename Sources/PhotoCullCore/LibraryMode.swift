@@ -82,6 +82,14 @@ public enum LibraryMode: Equatable, Sendable {
     /// parent, so an inbox that is its own parent (`/`) has no library root at
     /// all. `requireLibraryRoots` uses it, and `PCConfig.validate` reports the
     /// same root the client opens.
+    /// The uploader's data root for a config: `<parent of inbox>`, the same
+    /// derivation the root gate uses, as a URL for a host that builds one client
+    /// per library (docs/ARCHITECTURE.md §5). Read-only: the mode gate is still
+    /// `requireLibraryRoots`.
+    public static func uploaderRoot(forInbox inbox: String) -> URL {
+        URL(fileURLWithPath: libraryRoot(forInbox: PCConfig.expandHome(inbox)))
+    }
+
     public static func libraryRoot(forInbox inbox: String) -> String {
         var path = PCConfig.expandHome(inbox)
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
