@@ -157,7 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // silently dropped. The phone API's loopback listener is released in the
         // same breath.
         Task { @MainActor in
-            await Self.operationState?.flushPendingWrites()
+            // Saves still outstanding after the wait are the owner's call:
+            // quitting now loses them, so ask instead of dropping them silently.
+            if await Self.operationState?.flushPendingWrites() == false,
+               !Self.confirmQuitWithPendingSaves() {
+                NSApp.reply(toApplicationShouldTerminate: false)
+                return
+            }
             if RemoteCullWiring.installed { await RemoteCullWiring.shutdown() }
             NSApp.reply(toApplicationShouldTerminate: true)
         }
@@ -175,6 +181,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Asked when decisions are still being saved after the quit waited 5 s.
+    /// "Keep Waiting" returns to the app (the saves carry on); "Quit Anyway"
+    /// quits and loses them.
+    @MainActor
+    private static func confirmQuitWithPendingSaves() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Some decisions haven't been saved yet"
+        alert.informativeText = "PhotoCull is still saving your latest edits to the library. "
+            + "If you quit now, they will be lost."
+        alert.addButton(withTitle: "Keep Waiting")
+        alert.addButton(withTitle: "Quit Anyway")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
 
     /// Cull from phone holds an idle-sleep assertion; drop it before the process goes away.
     func applicationWillTerminate(_ notification: Notification) {
