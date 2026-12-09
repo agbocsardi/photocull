@@ -30,9 +30,11 @@ struct ImmichFinalizer: SessionFinalizer {
     let base: CoreFinalizer
     let handoff: ImmichHandoff
 
-    func finalize(date: String) async throws -> SessionSummary {
-        let summary = try await base.finalize(date: date)
-        handoff.enqueue(date)
+    func finalize(sessionID: String) async throws -> SessionSummary {
+        let summary = try await base.finalize(sessionID: sessionID)
+        // The hand-off still reads `archive/<date>/`, and the finalize summary
+        // spells the folder name, which is what that layout keys on.
+        handoff.enqueue(summary.date)
         return summary
     }
 

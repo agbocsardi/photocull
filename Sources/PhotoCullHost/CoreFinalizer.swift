@@ -2,12 +2,20 @@ import Foundation
 import PhotoCullCore
 import PhotoCullServer
 
-// CoreFinalizer.swift — the `/api/sessions/{date}/finalize` side of a host that
+// CoreFinalizer.swift — the `/api/sessions/{id}/finalize` side of a host that
 // owns the photos (docs/REMOTE-CULL.md §8). Only photocull-serve installs it;
 // the Mac app's embedded API has no finalize route, so it answers 404.
 //
-// Blocking file I/O throughout, like CoreCullBackend: the server awaits it from
-// its own tasks.
+// Slice 2a boundary: the route is addressed by session id and the id is resolved
+// through `LibraryStore`, but the file movement itself still runs on the legacy
+// sidecar/date layout — Finalize reads `.photocull.json`, moves `inbox/<folder>`
+// and keys `archive/<date>` and `trash/<date>` on the folder name. The store is
+// not transitioned to `finalized` here either, so a finalized session keeps its
+// rows (with its folder gone, reconciliation reports it absent). Completing
+// that hand-over is part of the finalize slice.
+//
+// Blocking file and database I/O throughout: the server awaits it from its own
+// tasks.
 
 public struct CoreFinalizer: SessionFinalizer {
     public let cfg: PCConfig
@@ -26,9 +34,17 @@ public struct CoreFinalizer: SessionFinalizer {
         self.log = log
     }
 
-    public func finalize(date: String) async throws -> SessionSummary {
+    /// `<parent of inbox>`: the library root that holds `.photocull/state.db`.
+    private var libraryRoot: URL {
+        URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox)).deletingLastPathComponent()
+    }
+
+    public func finalize(sessionID: String) async throws -> SessionSummary {
         // Same set of sessions every other route serves; anything else is a 404.
-        _ = try knownSessionFolder(cfg: cfg, date: date)
+        let record = try sessionRecord(sessionID)
+        // The sidecar/Finalize layout still keys on the folder name, so that is
+        // the "date" every step below spells (archive/<folder>, trash/<folder>).
+        let date = record.folderName
         // §8: the server's sidecar is authoritative at Finalize time (phone
         // crops and tilts arrive through §3/§7). Rendering runs inside
         // `ServerFinalize.run`'s `beforeMoves` hook — under the session lock,
@@ -74,8 +90,40 @@ public struct CoreFinalizer: SessionFinalizer {
             finishEdits(rendered, date: date, archivedNames: result.archivedNames)
         }
         dropDerivedData(date: date)
-        return SessionSummary(date: date, total: result.total, keep: result.keep,
-                              reject: result.reject, undecided: 0, status: .complete)
+        return SessionSummary(id: record.id, date: date,
+                              status: LibrarySessionStatus.finalized.rawValue, rev: record.rev,
+                              total: result.total, keep: result.keep,
+                              reject: result.reject, undecided: 0)
+    }
+
+    /// The store's record for `sessionID`, or 404. Also refuses a session whose
+    /// inbox folder is gone, the same way the date lookup used to.
+    private func sessionRecord(_ sessionID: String) throws -> SessionRecord {
+        let store: LibraryStore
+        do {
+            store = try LibraryStore(root: libraryRoot)
+        } catch {
+            throw CullBackendError.scrubbedFailure("cannot open the library store: \(error.localizedDescription)",
+                                                   cfg: cfg)
+        }
+        defer { store.close() }
+        let record: SessionRecord?
+        do {
+            record = try store.session(id: sessionID)
+        } catch {
+            throw CullBackendError.scrubbedFailure("cannot read the library store: \(error.localizedDescription)",
+                                                   cfg: cfg)
+        }
+        guard let record else {
+            throw CullBackendError.notFound("unknown session \(sessionID)")
+        }
+        let folder = InboxReconcile.inboxFolder(store: store, folderName: record.folderName)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
+        }
+        return record
     }
 
     // MARK: - Edited keepers (§8/§9)

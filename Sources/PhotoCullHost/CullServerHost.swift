@@ -105,7 +105,7 @@ public actor CullServerHost {
                                    port: expected.port,
                                    token: expected.token,
                                    staticRoot: expected.staticRoot ?? PWAStaticRoot.resolve(),
-                                   backend: CoreCullBackend(cfg: expected.cfg, hostName: hostName))
+                                   backend: LibraryCullBackend(cfg: expected.cfg, hostName: hostName))
         } catch {
             // Nothing is serving: a later `reconfigure` must not resurrect a
             // listener the owner was told failed to start.

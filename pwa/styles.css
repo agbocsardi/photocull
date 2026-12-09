@@ -261,6 +261,8 @@ button {
 
 /* status colours */
 .st-in-progress { color: var(--amber); }
+/* A locked session (docs/ARCHITECTURE.md §2.3): its writes are refused until it settles. */
+.st-recovering { color: var(--amber); }
 .st-complete { color: var(--keep); }
 .st-empty, .st-unstarted { color: var(--text-3); }
 

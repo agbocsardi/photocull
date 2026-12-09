@@ -149,48 +149,63 @@ extension CullServer {
             return try jsonResponse(SessionsResponse(sessions: sessions))
         }
 
-        router.get("api/sessions/:date") { _, context in
-            let date = try requiredParameter("date", context)
-            let detail = try await backend.sessionDetail(date: date)
+        router.get("api/sessions/:id") { _, context in
+            let id = try requiredParameter("id", context)
+            let detail = try await backend.sessionDetail(id: id)
             return try jsonResponse(detail)
         }
 
-        router.get("api/sessions/:date/photos/:stem/preview") { request, context in
-            let date = try requiredParameter("date", context)
+        router.get("api/sessions/:id/photos/:stem/preview") { request, context in
+            let id = try requiredParameter("id", context)
             let stem = try requiredParameter("stem", context)
-            let asset = try await backend.preview(date: date, stem: stem)
-
-            var headers = HTTPFields()
-            headers[.eTag] = quotedETag(asset.etag)
-            headers[.cacheControl] = "private, max-age=31536000, immutable"
-            if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, asset.etag) {
-                return Response(status: .notModified, headers: headers)
-            }
-            headers[.contentType] = "image/jpeg"
-            return Response(status: .ok, headers: headers,
-                            body: .init(byteBuffer: ByteBuffer(bytes: try bodyBytes(of: asset))))
+            return try await imageResponse(request, asset: backend.preview(id: id, stem: stem))
         }
 
-        router.post("api/sessions/:date/changes") { request, context in
-            let date = try requiredParameter("date", context)
+        // §3.1: the verified full-res JPG, for a client's 1:1 zoom. Same ETag,
+        // `304` and `immutable` semantics as the preview: ingest is write-once.
+        router.get("api/sessions/:id/photos/:stem/original") { request, context in
+            let id = try requiredParameter("id", context)
+            let stem = try requiredParameter("stem", context)
+            return try await imageResponse(request, asset: backend.original(id: id, stem: stem))
+        }
+
+        router.post("api/sessions/:id/changes") { request, context in
+            let id = try requiredParameter("id", context)
             let payload: ChangesBody = try decodeJSON(try await collectBody(request, maxBytes: maxBodyBytes))
             guard payload.changes.count <= maxChanges else {
                 throw HTTPError(.badRequest, message: "too many changes (max \(maxChanges) per request)")
             }
             let changes = try payload.changes.map(validated)
-            let detail = try await backend.applyChanges(date: date, changes: changes)
+            let detail = try await backend.applyChanges(id: id, changes: changes)
             return try jsonResponse(detail)
         }
 
         // §8: only a host that owns the photos registers this, so the Mac's
-        // embedded API keeps answering 404 here.
+        // embedded API keeps answering 404 here. The host resolves the id to
+        // its session record.
         if let finalize {
-            router.post("api/sessions/:date/finalize") { request, context in
-                let date = try requiredParameter("date", context)
+            router.post("api/sessions/:id/finalize") { request, context in
+                let id = try requiredParameter("id", context)
                 try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
-                return try jsonResponse(try await finalize.finalize(date: date))
+                return try jsonResponse(try await finalize.finalize(sessionID: id))
             }
         }
+    }
+
+    /// One JPEG response with the shared cache contract: a quoted `ETag`,
+    /// `If-None-Match` → `304`, and `immutable` (a preview is content-addressed
+    /// by its etag, an original never changes after ingest).
+    private static func imageResponse(_ request: Request,
+                                      asset: PreviewAsset) async throws -> Response {
+        var headers = HTTPFields()
+        headers[.eTag] = quotedETag(asset.etag)
+        headers[.cacheControl] = "private, max-age=31536000, immutable"
+        if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, asset.etag) {
+            return Response(status: .notModified, headers: headers)
+        }
+        headers[.contentType] = "image/jpeg"
+        return Response(status: .ok, headers: headers,
+                        body: .init(byteBuffer: ByteBuffer(bytes: try bodyBytes(of: asset))))
     }
 }
 
@@ -340,7 +355,7 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
     }
 }
 
-/// `POST /api/sessions/{date}/finalize` carries no data: the body is absent, or
+/// `POST /api/sessions/{id}/finalize` carries no data: the body is absent, or
 /// it says exactly `{"confirm": true}` (§8). Strict on purpose: an unknown field
 /// would be a client that expects something this route does not do.
 private func confirmFinalize(_ data: Data) throws {
@@ -547,6 +562,7 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             case let .conflict(message): return Described(status: .conflict, message: message)
             case let .finalized(message):
                 return Described(status: .conflict, message: message, finalized: true)
+            case let .gone(message): return Described(status: .gone, message: message)
             case let .failure(message): return Described(status: .internalServerError, message: message)
             }
         case let error as SyncReceiverError:

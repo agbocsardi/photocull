@@ -131,7 +131,7 @@ let package = Package(
                           dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullServer",
                                          "PhotoCullImmich"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
-        .executableTarget(name: "PhotoCullTests", dependencies: ["PhotoCullCore", "PhotoCullImage"],
+        .executableTarget(name: "PhotoCullTests", dependencies: ["PhotoCullCore", "PhotoCullImage", "PhotoCullHost", "PhotoCullServer"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
     ] + appTargets
 )

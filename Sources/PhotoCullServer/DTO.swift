@@ -77,29 +77,37 @@ public struct SyncStatusResponse: Codable, Sendable, Equatable {
     }
 }
 
-/// Session rollup shown by `GET /api/sessions`.
-public enum SessionStatus: String, Codable, Sendable, CaseIterable {
-    case empty
-    case unstarted
-    case inProgress = "in progress"
-    case complete
-}
-
+/// One session as `GET /api/sessions` lists it.
+///
+/// Sessions are addressed by the opaque `id` (docs/ARCHITECTURE.md §2.3), never
+/// by `date`: two shoots on the same calendar day have different ids, and a
+/// finalized session's id is never reused.
 public struct SessionSummary: Codable, Sendable, Equatable {
+    /// Opaque session id, the key of every session route.
+    public var id: String
+    /// `YYYY-MM-DD` or `undated`: display only, never an address.
     public var date: String
+    /// The store's status: `open`, `recovering` in a list, `finalized` in a
+    /// finalize summary.
+    public var status: String
+    /// The store's monotonic revision: changes whenever the session's photos or
+    /// decisions do.
+    public var rev: Int64
     public var total: Int
     public var keep: Int
     public var reject: Int
     public var undecided: Int
-    public var status: SessionStatus
 
-    public init(date: String, total: Int, keep: Int, reject: Int, undecided: Int, status: SessionStatus) {
+    public init(id: String, date: String, status: String, rev: Int64,
+                total: Int, keep: Int, reject: Int, undecided: Int) {
+        self.id = id
         self.date = date
+        self.status = status
+        self.rev = rev
         self.total = total
         self.keep = keep
         self.reject = reject
         self.undecided = undecided
-        self.status = status
     }
 }
 
@@ -159,24 +167,28 @@ public struct SessionStamps: Codable, Sendable, Equatable {
     }
 }
 
-/// One photo inside `GET /api/sessions/{date}`.
+/// One photo inside `GET /api/sessions/{id}`.
 ///
 /// `crop` is encoded as an explicit `null` when unset, as the contract requires.
 public struct SessionPhoto: Codable, Sendable, Equatable {
     public var stem: String
     public var hasRaw: Bool
-    /// Always present; `undecided` when the sidecar has no decision.
+    /// Always present; `undecided` when the store has no decision row.
     public var decision: DecisionValue
     public var rotation: Int
     public var tilt: Double
     public var crop: CropRect?
     /// Preview URL including the `?v=<etag>` cache buster.
     public var preview: String
+    /// Full-res JPG URL (`…/original`) when the session holds a complete JPG for
+    /// this stem; absent while the JPG is missing, partial, or never declared.
+    public var original: String?
     /// Per-field stamps for `decision`, `rotation`, `crop` and `tilt`; absent when none has one.
     public var stamps: SessionStamps?
 
     public init(stem: String, hasRaw: Bool, decision: DecisionValue, rotation: Int,
-                tilt: Double, crop: CropRect?, preview: String, stamps: SessionStamps? = nil) {
+                tilt: Double, crop: CropRect?, preview: String, original: String? = nil,
+                stamps: SessionStamps? = nil) {
         self.stem = stem
         self.hasRaw = hasRaw
         self.decision = decision
@@ -184,11 +196,12 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         self.tilt = tilt
         self.crop = crop
         self.preview = preview
+        self.original = original
         self.stamps = stamps
     }
 
     private enum CodingKeys: String, CodingKey {
-        case stem, hasRaw, decision, rotation, tilt, crop, preview, stamps
+        case stem, hasRaw, decision, rotation, tilt, crop, preview, original, stamps
     }
 
     public init(from decoder: any Decoder) throws {
@@ -200,6 +213,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         self.tilt = try container.decodeIfPresent(Double.self, forKey: .tilt) ?? 0
         self.crop = try container.decodeIfPresent(CropRect.self, forKey: .crop)
         self.preview = try container.decode(String.self, forKey: .preview)
+        self.original = try container.decodeIfPresent(String.self, forKey: .original)
         self.stamps = try container.decodeIfPresent(SessionStamps.self, forKey: .stamps)
     }
 
@@ -216,28 +230,38 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
             try container.encodeNil(forKey: .crop)
         }
         try container.encode(self.preview, forKey: .preview)
+        try container.encodeIfPresent(self.original, forKey: .original)
         try container.encodeIfPresent(self.stamps, forKey: .stamps)
     }
 }
 
-/// Body of `GET /api/sessions/{date}` and `POST /api/sessions/{date}/changes`.
+/// Body of `GET /api/sessions/{id}` and `POST /api/sessions/{id}/changes`.
 public struct SessionDetail: Codable, Sendable, Equatable {
+    /// Opaque session id, the key of every session route.
+    public var id: String
+    /// `YYYY-MM-DD` or `undated`: display only.
     public var date: String
-    /// Opaque revision that changes whenever the sidecar, manifest, or preview availability changes.
-    public var rev: String
+    /// The store's status (`open`, `finalizing`, `recovering`).
+    public var status: String
+    /// The store's monotonic revision (docs/ARCHITECTURE.md §2.4).
+    public var rev: Int64
+    /// The legacy sidecar cursor has no equivalent in `state.db`; always 0.
     public var lastIndex: Int
     /// Ascending stem, the order the Mac app shows.
     public var photos: [SessionPhoto]
 
-    public init(date: String, rev: String, lastIndex: Int, photos: [SessionPhoto]) {
+    public init(id: String, date: String, status: String, rev: Int64,
+                lastIndex: Int, photos: [SessionPhoto]) {
+        self.id = id
         self.date = date
+        self.status = status
         self.rev = rev
         self.lastIndex = lastIndex
         self.photos = photos
     }
 
     private enum CodingKeys: String, CodingKey {
-        case date, rev, photos
+        case id, date, status, rev, photos
         case lastIndex = "last_index"
     }
 }

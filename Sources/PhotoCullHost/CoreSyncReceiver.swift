@@ -6,7 +6,7 @@ import PhotoCullServer
 // library (docs/REMOTE-CULL.md §7). Only photocull-serve installs it; the Mac
 // app's embedded API has no receiver, so its upload routes do not exist.
 //
-// Blocking file I/O throughout, like CoreCullBackend: the server awaits it
+// Blocking file I/O throughout, like the other host backends: the server awaits it
 // from its own tasks.
 
 public struct CoreSyncReceiver: SyncReceiver {
