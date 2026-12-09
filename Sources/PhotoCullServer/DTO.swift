@@ -77,8 +77,8 @@ public struct ImmichRetryResponse: Codable, Sendable, Equatable {
 public struct HealthResponse: Codable, Sendable, Equatable {
     public var ok: Bool
     /// The API generation this host serves (docs/ARCHITECTURE.md §3.1): `2`
-    /// since the session-id routes, while the legacy `/api/sync` routes the
-    /// Mac's `SyncClient` still uses stay registered until Slice 5.
+    /// since the session-id routes, while the legacy `/api/sync` routes stay
+    /// registered for `photocull-serve` until Slice 5.
     public var api: Int
     public var name: String
     /// The host's library mode: `dev`, `real` or `fixture` (§7: an uploader

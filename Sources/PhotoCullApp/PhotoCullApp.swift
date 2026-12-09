@@ -226,24 +226,11 @@ enum RemoteCullWiring {
         guard !installed, !app.fixtureMode, Snapshot.requestedPath == nil else { return }
         installed = true
         config = app.cfg
-        ServerSync.shared.install(cfg: app.cfg) { cfg, server, token, mode, progress in
-            try await SyncClient(server: server, token: token, mode: mode).run(cfg: cfg, progress: progress)
-        }
-        // After ServerSync, so a configured home server is known before any
-        // queued Immich retry can run at launch. The entry point owns the
-        // client, like the phone server itself, so the app shell stays free of
-        // the Immich module.
+        // The entry point owns the client, like the phone server itself, so the
+        // app shell stays free of the Immich module.
         ImmichUploads.shared.install(cfg: app.cfg) { origin, key in
             let client = ImmichClient(baseURL: origin, apiKey: key)
-            return ImmichSender(
-                ping: { try await client.ping() },
-                upload: { item in
-                    try await client.upload(fileAt: item.file,
-                                            deviceAssetId: item.deviceAssetId,
-                                            fileCreatedAt: item.createdAt,
-                                            fileModifiedAt: item.modifiedAt,
-                                            filename: item.filename)
-                })
+            return ImmichSender(ping: { try await client.ping() })
         }
         // §5: the Mac's one Immich uploader for this library root. Finalize
         // stages the keeper rows and commits them `pending`; this drains them,
@@ -268,7 +255,6 @@ enum RemoteCullWiring {
         // from the folders the app has left behind.
         app.configDidApply = { [weak app] applied in
             config = applied
-            ServerSync.shared.updateConfig(applied)
             ImmichUploads.shared.updateConfig(applied)
             MacImmich.update(libraryRoot: LibraryMode.uploaderRoot(forInbox: applied.paths.inbox),
                              target: ImmichUploads.shared.target,
@@ -286,8 +272,6 @@ enum RemoteCullWiring {
     }
 
     static func shutdown() async {
-        ImmichUploads.shared.stop()
-        ServerSync.shared.stop()
         await server.stop()
         await MacImmich.shutdown()
     }
