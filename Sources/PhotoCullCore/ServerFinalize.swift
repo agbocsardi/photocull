@@ -91,8 +91,26 @@ public enum ServerFinalize {
     /// so a symlinked or replaced folder is refused with nothing written.
     public static func writeSidecar(_ session: Session, cfg: PCConfig, date: String) throws {
         try FinalizeDirectory.basename(date)
-        let directory = try FinalizeDirectory(try Finalize.inboxFolder(cfg: cfg, date: date))
-        try session.save(folder: directory.url)
+        // Through the session-folder lock the Mac's saves and Finalize take, as a
+        // per-field merge with what is on disk *now* (larger stamp wins): a Mac
+        // save that landed after `session` was built is kept, not overwritten.
+        let folder = try Finalize.inboxFolder(cfg: cfg, date: date)
+        try SessionStore.merge(session, folder: folder, retryFor: 2)
+    }
+
+    /// True when another writer (a running Finalize, or a sidecar save) holds the
+    /// session folder's lock right now. A missing folder is not locked.
+    public static func isLocked(cfg: PCConfig, date: String) -> Bool {
+        guard let folder = try? Finalize.inboxFolder(cfg: cfg, date: date) else { return false }
+        do {
+            let directory = try FinalizeDirectory(folder, lock: true)
+            directory.releaseLock()
+            return false
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// The record Finalize leaves in the session folder when it stops between

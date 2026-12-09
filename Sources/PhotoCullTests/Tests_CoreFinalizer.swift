@@ -590,4 +590,84 @@ func suiteCoreFinalizer() throws {
         checkEqual(try status(root, id), .recovering,
                    "a failure after the moves may have started is held recovering")
     }
+
+    // MARK: - a finalize running elsewhere is not settled at startup
+
+    asyncBlock("startup-live") {
+        let (root, cfg) = try tempLibrary("startup-live")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFile(sessionFile(root, "2026-02-05", "DSCF0160.JPG"), Data(repeating: 0x55, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: id)
+        store.close()
+        // Another process's Finalize holds the session folder lock for its run.
+        // flock is per open file description, so a second open in this process
+        // contends like another process would.
+        let folder = sessionFolder(root, "2026-02-05")
+        let held = open(folder.path, O_RDONLY | O_DIRECTORY)
+        check(held >= 0, "the folder opens")
+        check(flock(held, LOCK_EX | LOCK_NB) == 0, "the stand-in finalize takes the lock")
+        let outcome = LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg)
+        check(outcome.recovering.isEmpty && outcome.reopened.isEmpty,
+              "a session whose folder is locked by a live finalize is left alone")
+        checkEqual(try status(root, id), .finalizing, "it stays finalizing")
+        _ = flock(held, LOCK_UN)
+        close(held)
+        let later = LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg)
+        checkEqual(later.reopened, [id], "once the lock is free it is settled")
+    }
+
+    // MARK: - an unstamped legacy sidecar value survives the merge
+
+    asyncBlock("legacy-crop") {
+        let (root, cfg) = try tempLibrary("legacy-crop")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFile(sessionFile(root, "2026-02-06", "DSCF0170.JPG"), Data(repeating: 0x56, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0170", value: .decision(.keep), at: at),
+        ])
+        // An older Mac build writes a crop with no stamp after the import.
+        let sidecarURL = sessionFile(root, "2026-02-06", Session.fileName)
+        let legacy = try Session.load(folder: sessionFolder(root, "2026-02-06"))
+        legacy.setCrop("DSCF0170", CropRect(x: 0.1, y: 0.1, w: 0.5, h: 0.5), at: 0)
+        try legacy.save(folder: sessionFolder(root, "2026-02-06"))
+        check(exists(sidecarURL), "the legacy sidecar is on disk")
+
+        // A collision makes Finalize refuse after the sidecar is written, so the
+        // written sidecar can be inspected.
+        try writeFile(trashed(root, "2026-02-06", "DSCF0170.JPG"), Data([1]))
+        try writeFile(archived(root, "2026-02-06", "DSCF0170.JPG"), Data([1]))
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+        } catch {}
+        let written = try Session.load(folder: sessionFolder(root, "2026-02-06"))
+        checkEqual(written.crop(for: "DSCF0170"), CropRect(x: 0.1, y: 0.1, w: 0.5, h: 0.5),
+                   "the unstamped crop the store never saw is kept")
+        checkEqual(written.get("DSCF0170"), .keep, "the store's stamped decision is written")
+    }
+
+    // MARK: - a Mac save after the merge read is not overwritten
+
+    do {
+        let (root, cfg) = try tempLibrary("sidecar-race")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = sessionFolder(root, "2026-02-07")
+        try writeFile(sessionFile(root, "2026-02-07", "DSCF0180.JPG"), Data(repeating: 0x57, count: 8))
+        // What a finalize built from an older read: the store's keep at 100.
+        let built = Session(version: 1, decisions: [:], lastIndex: 0, crops: [:])
+        built.set("DSCF0180", .keep, at: 100)
+        // Meanwhile the Mac saved a newer reject at 200.
+        let mac = Session(version: 1, decisions: [:], lastIndex: 3, crops: [:])
+        mac.set("DSCF0180", .reject, at: 200)
+        try mac.save(folder: folder)
+        try ServerFinalize.writeSidecar(built, cfg: cfg, date: "2026-02-07")
+        let onDisk = try Session.load(folder: folder)
+        checkEqual(onDisk.get("DSCF0180"), .reject, "the Mac's newer reject is kept")
+        checkEqual(onDisk.stamp("DSCF0180", .decision), 200, "with its stamp")
+    }
 }

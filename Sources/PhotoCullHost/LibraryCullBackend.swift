@@ -67,6 +67,12 @@ public struct LibraryCullBackend: CullBackend {
         var recovering: [String] = []
         var reopened: [String] = []
         for record in pending {
+            // A finalize running in another process holds the session folder's
+            // lock for its whole run: leave its session alone.
+            guard !ServerFinalize.isLocked(cfg: cfg, date: record.folderName) else {
+                log("session \(record.id) (\(record.folderName)): another process is finalizing it; left as is")
+                continue
+            }
             let interrupted = ServerFinalize.interrupted(cfg: cfg, date: record.folderName)
             do {
                 if interrupted {

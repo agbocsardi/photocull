@@ -372,15 +372,17 @@ public struct CoreFinalizer: SessionFinalizer {
         // fields to keep: only a real I/O error should refuse the finalize.
         let session = (try? Session.load(folder: folder)) ?? Session(version: 1, decisions: [:],
                                                                      lastIndex: 0, crops: [:])
-        // Store every stem the store knows, including one whose decision row does
-        // not exist yet: the store means `undecided`/0/no crop for it, and a
-        // leftover sidecar value from an older writer must not survive.
+        // Every stem the store knows, field by field. Only fields the store has
+        // stamped are written; an unstamped sidecar value is left as it is.
         var rows: [String: DecisionRecord] = [:]
         for row in detail.decisions { rows[row.stem] = row }
         for photo in detail.photos {
             let row = rows[photo.stem]
             for field in SessionField.allCases {
                 let storeAt = Self.storeStamp(row, field)
+                // The store never stamped this field: it has no value to assert,
+                // and an unstamped (legacy) sidecar value it never saw must stand.
+                guard storeAt > 0 else { continue }
                 // A field the sidecar stamped later is not ours to write: it was
                 // pushed into the store above and the sidecar already holds it.
                 guard storeAt >= session.stamp(photo.stem, field) else { continue }
