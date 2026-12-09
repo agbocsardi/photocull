@@ -78,12 +78,11 @@ public struct CoreFinalizer: SessionFinalizer {
                               reject: result.reject, undecided: 0, status: .complete)
     }
 
-    // MARK: - Edited keepers (§7/§8/§9)
+    // MARK: - Edited keepers (§8/§9)
 
     private struct EditRenderPlan {
         /// Renders present on disk to key on `archivedNames`: everything this
-        /// finalize rendered plus any pre-existing Mac upload preserved when
-        /// the server's own render failed.
+        /// finalize rendered.
         var rekeyJobs: [ImmichEdits.Job]
         /// Filenames expected for edited keepers in `.photocull-edits/<date>/`.
         /// Any other file (cleared edit, rejected photo) is pruned once the
@@ -94,9 +93,8 @@ public struct CoreFinalizer: SessionFinalizer {
     /// Renders every edited keeper this date finalizes, straight into the folder
     /// the §9 hand-off uploads from, so nothing has to be copied there later.
     /// Runs under the session lock from the locked sidecar snapshot. A failed
-    /// render is reported and skipped: if the Mac already uploaded a valid
-    /// render for that stem it stays untouched; otherwise the original uploads
-    /// without an edit.
+    /// render is reported and skipped: that keeper's original uploads without
+    /// an edit.
     private func renderEdits(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String) -> EditRenderPlan? {
         guard SyncStore.validDate(date) else {
             log("immich edits: \(date): not a dated session folder; no edited keepers rendered")
@@ -118,19 +116,15 @@ public struct CoreFinalizer: SessionFinalizer {
                     log("immich edits: \(date): skipping \(job.stem): render name exceeds 255 bytes")
                     continue
                 }
-                keepingNames.insert(fileName)
                 do {
                     try ImmichEdits.render(job)
+                    // Only a fresh render is kept: a failed one must not leave
+                    // an older `-edit.jpg` for the Immich queue to upload.
+                    keepingNames.insert(fileName)
                     rekeyJobs.append(job)
                 } catch {
-                    if SyncStore.hasEditFile(cfg: cfg, date: date, name: fileName) {
-                        log("immich edits: \(date): could not render \(job.stem): "
-                            + "\(error.localizedDescription) — keeping existing uploaded edit")
-                        rekeyJobs.append(job)
-                    } else {
-                        log("immich edits: \(date): could not render \(job.stem): "
-                            + "\(error.localizedDescription) — its original uploads without an edit")
-                    }
+                    log("immich edits: \(date): could not render \(job.stem): "
+                        + "\(error.localizedDescription) — its original uploads without an edit")
                 }
             }
             return EditRenderPlan(rekeyJobs: rekeyJobs, keepingNames: keepingNames)

@@ -18,7 +18,6 @@ public struct CoreSyncReceiver: SyncReceiver {
 
     public var maxFileBytes: Int64 { SyncStore.maxFileBytes }
     public var maxPreviewBytes: Int { SyncStore.maxPreviewBytes }
-    public var maxEditBytes: Int { SyncStore.maxEditBytes }
     public var maxManifestBytes: Int { SyncStore.maxManifestBytes }
 
     public func saveManifest(date: String, body: Data) async throws -> SyncStatusResponse {
@@ -37,16 +36,6 @@ public struct CoreSyncReceiver: SyncReceiver {
 
     public func storePreview(date: String, stem: String, jpeg: Data) async throws {
         try mapped { try SyncStore.storePreview(jpeg, cfg: cfg, date: date, stem: stem) }
-    }
-
-    public func storeEdit(date: String, stem: String, jpeg: Data, renderedRotation: Int?) async throws {
-        try mapped {
-            try SyncStore.storeEdit(jpeg, cfg: cfg, date: date, stem: stem, renderedRotation: renderedRotation)
-        }
-    }
-
-    public func withdrawEdit(date: String, stem: String) async throws {
-        try mapped { try SyncStore.withdrawEdit(cfg: cfg, date: date, stem: stem) }
     }
 
     public func beginUpload(date: String, name: String, offset: Int64) async throws -> any SyncUploadSink {
@@ -73,7 +62,7 @@ public struct CoreSyncReceiver: SyncReceiver {
     }
 
     static func response(_ state: SyncSessionState) -> SyncStatusResponse {
-        SyncStatusResponse(date: state.date, previews: state.previews, edits: state.edits,
+        SyncStatusResponse(date: state.date, previews: state.previews,
                            files: state.files.map(status))
     }
 }

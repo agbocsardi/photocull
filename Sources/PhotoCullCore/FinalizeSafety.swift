@@ -421,10 +421,10 @@ package struct FinalizePreparation {
     /// RAWs, and (with `rejectOrphanRAWs`) rejected orphan RAWs. Inert for the
     /// Mac; a host checks them against its trash folder before anything moves.
     package let rejectedNames: [String]
-    /// Every keeper with a RAW — the JPGs a sidecar or stored edit could replace
-    /// in the archive — so a host can supply the renders it holds and check those
-    /// trash destinations too. Crop and tilt never reach a host, so these are
-    /// candidates: only the host's stored renders say which were really edited.
+    /// Every keeper with a RAW — the JPGs the server's Finalize may replace in
+    /// the archive with its own render — so a host can check those trash
+    /// destinations too. These are candidates; the sidecar's edits decide
+    /// which are really replaced.
     package let editedKeepers: [FinalizeEditedKeeper]
 }
 
@@ -453,20 +453,8 @@ package struct FinalizeHooks {
     /// like any other reject. Off by default — the Mac archives orphan RAWs
     /// whatever the decision (`docs/CORE-SPEC.md` §7).
     package var rejectOrphanRAWs: Bool
-    /// Opt-in: where a host keeps the Mac-rendered edited keeper of a stem
-    /// (`<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, docs/REMOTE-CULL.md
-    /// §7). It is asked for every RAW-backed keeper, and Finalize archives the
-    /// render it returns under the original JPG's name and trashes the original
-    /// even when the session shows no edit — the Mac may have cleared one after
-    /// the last sync pass (§8). nil from this closure keeps the original
-    /// (missing, unreadable or stale renders never fail Finalize). Unset — the
-    /// default — means Finalize renders the edit itself with
-    /// `ImagePipeline.export`, which needs ImageIO; a headless host has none and
-    /// passes this instead.
-    package var archiveEdit: ((String) -> URL?)?
     /// Opt-in: where a decision that is not an error goes — a render that could
-    /// not be used so the original JPG was archived, or a keeper archived as its
-    /// render while the session shows no edit. Never a failure path.
+    /// not be used so the original JPG was archived. Never a failure path.
     package var log: ((String) -> Void)?
     package init(boundary: ((String, URL) throws -> Void)? = nil,
                  trash: ((URL) throws -> URL?)? = nil,
@@ -475,12 +463,11 @@ package struct FinalizeHooks {
                  strictDestinations: Bool = false,
                  allMoved: (() throws -> Void)? = nil,
                  rejectOrphanRAWs: Bool = false,
-                 archiveEdit: ((String) -> URL?)? = nil,
                  log: ((String) -> Void)? = nil) {
         self.boundary = boundary; self.trash = trash
         self.prepare = prepare; self.beforeMoves = beforeMoves
         self.strictDestinations = strictDestinations
         self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
-        self.archiveEdit = archiveEdit; self.log = log
+        self.log = log
     }
 }

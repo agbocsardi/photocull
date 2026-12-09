@@ -92,7 +92,7 @@ public enum ImmichEdits {
     /// `destinationFolder` defaults to this cache's date folder (the Mac's
     /// pre-Finalize renders, §10). The server's own Finalize passes its
     /// `.photocull-edits/<date>/` so the render lands where the hand-off reads
-    /// and uploads from (§7/§8/§9).
+    /// and uploads from (§8/§9).
     public static func plan(cfg: PCConfig, date: String,
                             destinationFolder: URL? = nil) throws -> [Job] {
         let folder = Library.inboxFolder(cfg: cfg, date: date)

@@ -126,9 +126,9 @@ public enum ServerFinalize {
         let result: FinalizeResult
         do {
             // No dump: the server Finalize writes no dump folder. RAW-backed
-            // edited keepers are rendered natively via image-core (`archiveEdit`
-            // is nil) from the authoritative sidecar, and JPG-only keepers keep
-            // their original bytes.
+            // edited keepers are rendered natively via image-core from the
+            // authoritative sidecar, and JPG-only keepers keep their original
+            // bytes.
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
                                       dumpOverride: nil, hooks: hooks)
         } catch let error as FinalizeSafetyError where error.lockContention {

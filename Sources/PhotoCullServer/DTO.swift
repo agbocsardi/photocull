@@ -68,30 +68,12 @@ public struct SyncStatusResponse: Codable, Sendable, Equatable {
     public var date: String
     /// Stems whose stored preview matches the manifest's preview source.
     public var previews: [String]
-    /// Stems whose rendered edited keeper this host holds (§7). Additive: a
-    /// client that does not use it loses nothing, and an absent key reads as
-    /// an empty list.
-    public var edits: [String]
     public var files: [SyncFileStatus]
 
-    public init(date: String, previews: [String], edits: [String] = [], files: [SyncFileStatus]) {
+    public init(date: String, previews: [String], files: [SyncFileStatus]) {
         self.date = date
         self.previews = previews
-        self.edits = edits
         self.files = files
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case date, previews, edits, files
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.date = try container.decode(String.self, forKey: .date)
-        self.previews = try container.decode([String].self, forKey: .previews)
-        self.files = try container.decode([SyncFileStatus].self, forKey: .files)
-        // §7 additive field: a host that does not hold edits sends no key.
-        self.edits = try container.decodeIfPresent([String].self, forKey: .edits) ?? []
     }
 }
 

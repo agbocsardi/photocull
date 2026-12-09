@@ -64,7 +64,7 @@ public struct ImageCoreError: Error, Equatable, CustomStringConvertible, Localiz
 
 public enum ImageCore {
     /// Bumped whenever preview or render bytes can change; fold it into cache
-    /// versions and edit fingerprints so stale artefacts regenerate.
+    /// versions so stale artefacts regenerate.
     public static var renderVersion: UInt32 { pc_render_version() }
 
     /// Probe a JPEG or a RAW's embedded JPEG.
