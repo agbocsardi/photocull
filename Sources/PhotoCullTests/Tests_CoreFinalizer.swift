@@ -255,6 +255,38 @@ func suiteCoreFinalizer() throws {
         checkEqual(try status(root, id), .finalized, "the store row is finalized")
     }
 
+    // MARK: - a rejected photo's RAW is not waited for
+
+    asyncBlock("v2-rejected-raw") {
+        let (root, cfg) = try tempLibrary("v2-rejected-raw")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let jpgBytes = Data(repeating: 0x62, count: 32)
+        let rawBytes = Data(repeating: 0x63, count: 64)
+        let declared = UploadManifest(id: "shoot-rejected", date: "2026-03-02", photos: [
+            UploadPhoto(stem: "DSCF0210",
+                        jpg: UploadFile(name: "DSCF0210.JPG", size: Int64(jpgBytes.count),
+                                        sha256: SyncHash.hex(jpgBytes), mtimeNS: 1_770_000_000_000_000_000),
+                        raw: UploadFile(name: "DSCF0210.RAF", size: Int64(rawBytes.count),
+                                        sha256: SyncHash.hex(rawBytes), mtimeNS: 1_770_000_000_000_000_000)),
+        ])
+        do {
+            let store = try LibraryStore(root: root)
+            _ = try LibraryUploads.declare(declared, in: store, config: cfg)
+            let writer = try LibraryUploads.beginWrite(sessionID: declared.id, name: "DSCF0210.JPG",
+                                                       offset: 0, in: store)
+            try writer.write(jpgBytes)
+            _ = try writer.finish()
+            store.close()
+        }
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        _ = try await backend.applyChanges(id: declared.id, changes: [
+            SessionChange(stem: "DSCF0210", value: .decision(.reject), at: LibraryStore.nowMilliseconds()),
+        ])
+        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: declared.id)
+        checkEqual(summary.status, "finalized", "a reject whose RAW was never sent still finalizes")
+        check(exists(trashed(root, declared.id, "DSCF0210.JPG")), "the rejected JPG is trashed")
+    }
+
     // MARK: - the sidecar is the store's state, and a refusal reopens
 
     asyncBlock("sidecar-from-store") {

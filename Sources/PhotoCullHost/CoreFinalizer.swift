@@ -289,16 +289,22 @@ public struct CoreFinalizer: SessionFinalizer {
     /// upload in flight, and moving the session now would strand it.
     private func refuseStillArriving(_ store: LibraryStore, sessionID: String) throws {
         let rows: [PhotoRecord]
+        let rejected: Set<String>
         do {
             rows = try store.photos(sessionID: sessionID)
+            rejected = Set(try store.decisions(sessionID: sessionID)
+                .filter { $0.decision == .reject }.map(\.stem))
         } catch {
             reopen(store, sessionID: sessionID)
             throw CullBackendError.scrubbedFailure("cannot read session \(sessionID)'s files: "
                 + "\(error.localizedDescription)", cfg: cfg)
         }
+        // A rejected photo's RAW is never sent (the client skips it, §4.2), so
+        // it is not waited for; the legacy readiness check excuses it the same way.
         let arriving = rows.reduce(0) { count, row in
             count + (row.jpgName != nil && row.jpgState != .complete ? 1 : 0)
-                + (row.rawName != nil && row.rawState != .complete ? 1 : 0)
+                + (row.rawName != nil && row.rawState != .complete
+                   && !rejected.contains(row.stem) ? 1 : 0)
         }
         guard arriving == 0 else {
             reopen(store, sessionID: sessionID)
