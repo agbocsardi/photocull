@@ -1,0 +1,56 @@
+# Unified Client-Server Architecture — Migration TODO
+
+Design spec: `docs/ARCHITECTURE.md`.
+Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull`; verify with `find ~/Pictures/PhotoCull ~/.config/photocull -newer <marker>` after startup/storage changes; build with `--build-system native`).
+
+## Slice 0 — Remove obsolete Mac→Server edit-render uploads
+- [ ] Delete `PUT/DELETE /api/sync/sessions/{date}/edits/{stem}`, `X-Photocull-Edit-Rotation`, and edit-upload handling in `CullServer`, `CoreSyncReceiver`, and `SyncStore`
+- [ ] Delete `SyncClient.syncEdits`, `EditFingerprint`, and `.edits.json` cache logic
+- [ ] Simplify `CoreFinalizer` to always render edited keepers on the server via `image-core` (no Mac-upload fallback)
+- [ ] Verify macOS (`scripts/test.sh`, `PhotoCull` build) and pinned `swift:6.2-noble` Linux `photocull-serve` build
+
+## Slice 1 — `CSQLite` + `LibraryStore` in `PhotoCullCore`
+- [ ] Add `Sources/CSQLite` target with vendored SQLite amalgamation (`sqlite3.c` / `sqlite3.h`, WAL + FTS off / minimal flags) so macOS and static Linux Docker builds share the exact same SQLite with zero system deps
+- [ ] Add thin, typed Swift SQLite wrapper (prepared statements, transactions, `busy_timeout`, WAL pragma, foreign keys)
+- [ ] Implement `LibraryStore` schema (`sessions`, `photos`, `decisions`, `immich_queue`, schema versioning/migrations) under `<root>/.photocull/state.db`
+- [ ] Implement disk reconciliation (`inbox/` ↔ `photos` table) preserving decisions when files change/disappear and invalidating previews/EXIF on `(size, mtime)` change
+- [ ] Implement one-time `.photocull.json` auto-import (including pre-stamp decisions) when opening an inbox folder not yet tracked in `state.db`
+- [ ] Implement atomic session state transitions (`open` → `finalizing` → `finalized` + `immich_queue` insert; `recovering` on crash journal detection)
+- [ ] Add `PhotoCullTests` coverage for `LibraryStore` (WAL concurrency, LWW merge, disk reconcile, one-time sidecar import, crash/recovering guard) and verify macOS + Linux builds
+
+## Slice 2 — `photocull-serve` + HTTP API v2
+- [ ] Add EXIF summary extraction to `image-core` / `PhotoCullCore` (using `kamadak-exif`) so Linux servers populate `photos.exif_json`
+- [ ] Migrate `CoreCullBackend`, `CoreSyncReceiver`, and `CoreFinalizer` to `LibraryStore` (session IDs instead of bare date keys; monotonic `rev`; `recovering` 409 guard)
+- [ ] Add API v2 routes to `CullServer`:
+  - `GET /api/sessions/{id}/photos/{stem}/original` (verified full-res JPG, ETag/304/immutable)
+  - `POST /api/uploads/sessions` + `GET /api/uploads/sessions/{id}` + `PUT .../previews/{stem}` + `PUT .../files/{name}?offset=N`
+  - `GET /api/events` (SSE stream for live session/upload/Immich updates)
+  - `GET /api/immich/status` and `POST /api/immich/retry`
+- [ ] Replace file-based `ImmichQueue` / `ImmichHandoff` with unified SQLite-backed `ImmichUploader` (per-file status, `immich_asset_id` capture, on-demand `image-core` render for JPG-only edited keepers, DEV loopback safety gate)
+- [ ] End-to-end DEV validation of `photocull-serve` in `swift:6.2-noble` Docker container + `HOME-SERVER.md` update
+
+## Slice 3 — Local Mac on `LibraryStore` + `LibraryClient` protocol
+- [ ] Define `LibraryClient` protocol in `PhotoCullApp` (sessions list, session detail, preview/original image access, decision/edit writes, ingest, finalize, live change stream)
+- [ ] Implement `LocalLibraryClient` backed by `LibraryStore` + unified `ImmichUploader`
+- [ ] Refactor `AppState` to drive all UI state through `LibraryClient`
+- [ ] Remove `.photocull.json` writes, `SessionStore` flock retry loops, and `AppState`'s 1-second sidecar polling timer (embedded `CullServer` notifies `LocalLibraryClient` directly in-process)
+- [ ] Verify `scripts/check-all.sh --with-fixture-startup` and real-data isolation
+
+## Slice 4 — `RemoteLibraryClient` (Home Server mode on Mac)
+- [ ] Implement `RemoteClientStore` (`~/Library/Caches/PhotoCull/remote/<mode>/client.db`: `spool_sessions`, `spool_files`, `outbox`, `cache_index`)
+- [ ] Implement offline-capable SD-card ingest into local spool (recording ingest-time `sha256` + `(size, mtime)`)
+- [ ] Implement background uploader (`previews → JPGs → non-rejected RAWs`, never uploading a RAW before its paired JPG is verified, pausing on spool tamper/missing file)
+- [ ] Implement tiered eviction:
+  - Immediate RAW deletion upon server SHA-256 verification
+  - Bounded LRU cache (default 2 GB, configurable) for verified full-res JPGs, with `(size, mtime, sha256)` validation and on-demand `GET .../original` re-fetch
+  - Open-session 2048 px preview cache, purged immediately on server Finalize
+- [ ] Implement change outbox (optimistic UI, flush via `POST /changes`, delete on `200 OK`) + SSE listener (`GET /api/events`) with `rev`-poll fallback
+- [ ] Wire Mac Finalize sheet to `POST /api/sessions/{id}/finalize` in Home Server mode
+- [ ] End-to-end DEV validation: offline ingest + cull on Mac → reconnect → upload + RAW eviction → concurrent Phone PWA cull → Finalize from Mac → Immich hand-off
+
+## Slice 5 — Settings UX, PWA v2, and legacy cleanup
+- [ ] Simplify `SettingsView` into mutually exclusive **Local Library** vs. **Home Server** modes (hide conflicting tabs/controls per mode; add LRU cache size control and Immich retry UI)
+- [ ] Update `pwa/` for API v2 (`session_id`, EXIF display, SSE live updates, `recovering` state handling)
+- [ ] Delete legacy code: `SyncStore.swift`, `SyncLedger.swift`, `SyncClient.swift`, `DecisionSync.swift`, `ServerSync.swift`, `ImmichArchive.swift`, `ImmichUpload.swift`, `SessionStore.swift`, and obsolete `2026-11-20_remote-cull_TODO.md`
+- [ ] Update `README.md`, `docs/CORE-SPEC.md`, `docs/HOME-SERVER.md`, and `docs/REMOTE-CULL.md`
+- [ ] Run full verification: `scripts/check-all.sh --with-fixture-startup`, pinned Linux Docker build, and real-data isolation check
