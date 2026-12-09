@@ -107,7 +107,11 @@ public enum InboxReconcile {
             var deletes: [String] = []
             for stem in Set(disk.keys).union(rows.keys).sorted() {
                 let existing = rows[stem]
-                if uncertain.contains(stem) {
+                // The scan ran before the lock. A recorded file the scan missed
+                // but which is there now landed after the scan: this pass knows
+                // nothing true about the stem, so it leaves it for the next one.
+                if uncertain.contains(stem)
+                    || landedAfterScan(existing, scanned: disk[stem], folder: folder) {
                     if existing != nil { summary.unchanged.append(stem) }
                     continue
                 }
@@ -223,6 +227,27 @@ public enum InboxReconcile {
 
     // MARK: - Merge
 
+    /// True when the row names a file the scan did not see but which exists
+    /// now, i.e. it appeared between the scan and the write lock.
+    private static func landedAfterScan(_ row: PhotoRecord?, scanned: DiskStem?,
+                                        folder: URL) -> Bool {
+        guard let row else { return false }
+        let recent: [(String?, String?)] = [(row.jpgName, scanned?.jpg?.name),
+                                            (row.rawName, scanned?.raw?.name)]
+        return recent.contains { name, seen in
+            guard let name, name != seen else { return false }
+            var st = stat()
+            return lstat(folder.appendingPathComponent(name).path, &st) == 0
+        }
+    }
+
+    /// A slot an upload owns: declared (named) but not complete. Its bytes are
+    /// still in staging, so a same-named file in the inbox is an older copy,
+    /// not the upload, and the slot is left exactly as the uploader wrote it.
+    private static func uploadOwns(name: String?, state: PhotoFileState) -> Bool {
+        name != nil && state != .complete
+    }
+
     /// The row the folder describes, built from `existing` so every field the
     /// disk does not own (queue progress of uploaded bytes, untouched caches,
     /// `received` of the file that did not change) survives.
@@ -231,7 +256,9 @@ public enum InboxReconcile {
         var record = existing ?? PhotoRecord(sessionID: sessionID, stem: stem)
         var previewSourceChanged = false
 
-        if let jpg = files.jpg {
+        if uploadOwns(name: record.jpgName, state: record.jpgState) {
+            // Leave the upload's slot alone.
+        } else if let jpg = files.jpg {
             let changed = record.jpgName != jpg.name
                 || record.jpgSize != jpg.stamp.size
                 || record.jpgMTimeNS != jpg.stamp.mtimeNS
@@ -254,7 +281,9 @@ public enum InboxReconcile {
             previewSourceChanged = true
         }
 
-        if let raw = files.raw {
+        if uploadOwns(name: record.rawName, state: record.rawState) {
+            // Leave the upload's slot alone.
+        } else if let raw = files.raw {
             let changed = record.rawName != raw.name
                 || record.rawSize != raw.stamp.size
                 || record.rawMTimeNS != raw.stamp.mtimeNS

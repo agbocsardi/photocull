@@ -573,6 +573,12 @@ public final class LibraryStore {
             var rows: [String: PhotoRecord] = [:]
             for row in try photos(sessionID: sessionID) { rows[row.stem] = row }
             let (upserts, deletes) = try change(rows)
+            let upsertStems = upserts.map { $0.stem.uppercased() }
+            let deleteStems = Set(deletes.map { $0.uppercased() })
+            guard Set(upsertStems).count == upsertStems.count,
+                  deleteStems.isDisjoint(with: upsertStems) else {
+                throw LibraryStoreError.invalidValue("a stem is upserted or deleted more than once")
+            }
             var wrote = false
             for var photo in upserts {
                 photo.stem = photo.stem.uppercased()

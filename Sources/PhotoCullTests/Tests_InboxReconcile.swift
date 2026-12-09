@@ -474,4 +474,35 @@ func suiteInboxReconcile() throws {
               "an uncertain stem is neither changed nor removed")
         checkEqual(try fixture.photo("DSCF0070"), before, "its row is untouched")
     }
+
+    // MARK: an older file in the inbox does not complete an upload in flight
+
+    do {
+        let fixture = try ReconcileFixture("stale-file")
+        defer { fixture.close() }
+        _ = try fixture.file("DSCF0080.JPG", bytes: 16)
+        try fixture.store.upsertPhoto(PhotoRecord(
+            sessionID: "s1", stem: "DSCF0080",
+            jpgName: "DSCF0080.JPG", jpgSize: 900, jpgState: .partial, jpgReceived: 100))
+        _ = try fixture.run()
+        let row = try fixture.photo("DSCF0080")
+        checkEqual(row?.jpgState, .partial, "the upload's slot stays partial")
+        checkEqual(row?.jpgSize, 900, "the upload's declared size is kept")
+        checkEqual(row?.jpgReceived, 100, "the upload's progress is kept")
+    }
+
+    // MARK: updatePhotos rejects a stem written twice
+
+    do {
+        let fixture = try ReconcileFixture("duplicate")
+        defer { fixture.close() }
+        let row = PhotoRecord(sessionID: "s1", stem: "DSCF0090", jpgName: "DSCF0090.JPG",
+                              jpgSize: 1, jpgState: .complete, jpgReceived: 1)
+        var threw = false
+        do {
+            try fixture.store.updatePhotos(sessionID: "s1") { _ in ([row, row], []) }
+        } catch { threw = true }
+        check(threw, "a duplicate upsert is refused")
+        checkEqual(try fixture.photo("DSCF0090"), nil, "nothing was written")
+    }
 }
