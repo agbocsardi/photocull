@@ -20,12 +20,13 @@ import Glibc
 //   • clears `preview_etag`, `exif_json` and the affected `*_sha256` when a file
 //     changed, because the cached preview/EXIF/hash described the old bytes.
 //
-// A stem whose files are byte-for-byte where they were causes no write at all,
-// so it costs no `rev` bump and cannot clobber a concurrent uploader's row. All
-// writes go through `LibraryStore.upsertPhoto`/`deletePhoto`, each of which is
-// its own `BEGIN IMMEDIATE` transaction that re-reads the row, re-checks the
-// session is still `open` and skips an identical row; two connections
-// reconciling the same folder at once therefore converge instead of racing.
+// The disk is scanned first; the merge then runs in one `BEGIN IMMEDIATE`
+// transaction (`LibraryStore.updatePhotos`) against rows read under the lock, so
+// a pass is all-or-nothing, bumps `rev` at most once, and cannot overwrite an
+// upload that changed a row after the scan. Only disk-derived (`complete`)
+// file slots are ever cleared: a slot an upload is still filling is left alone.
+// A file that cannot be inspected makes its stem "uncertain", and an uncertain
+// stem is never changed or deleted — an unclear scan is never destructive.
 
 /// What one reconciliation pass did. Stems are UPPERCASED and sorted.
 public struct InboxReconcileSummary: Sendable, Equatable {
@@ -95,37 +96,48 @@ public enum InboxReconcile {
             return InboxReconcileSummary(session: current, folderMissing: true)
         }
 
-        let disk = try scanDisk(folder: folder, jpgExtensions: jpgExtensions,
-                                rawExtensions: rawExtensions)
-        var rows: [String: PhotoRecord] = [:]
-        for row in try store.photos(sessionID: sessionID) { rows[row.stem] = row }
+        // A folder that vanishes mid-listing throws here, before any write.
+        let (disk, uncertain) = try scanDisk(folder: folder, jpgExtensions: jpgExtensions,
+                                             rawExtensions: rawExtensions)
 
         var summary = InboxReconcileSummary(session: current)
-        for stem in disk.keys.sorted() {
-            guard let files = disk[stem] else { continue }
-            let existing = rows[stem]
-            let merged = mergedRecord(sessionID: sessionID, stem: stem, files: files,
-                                      existing: existing)
-            if let existing, existing == merged {
-                summary.unchanged.append(stem)
-                continue
+        let session = try store.updatePhotos(sessionID: sessionID) { rows in
+            summary = InboxReconcileSummary(session: current)
+            var upserts: [PhotoRecord] = []
+            var deletes: [String] = []
+            for stem in Set(disk.keys).union(rows.keys).sorted() {
+                let existing = rows[stem]
+                if uncertain.contains(stem) {
+                    if existing != nil { summary.unchanged.append(stem) }
+                    continue
+                }
+                let files = disk[stem] ?? DiskStem(stem: stem, jpg: nil, raw: nil)
+                let merged = mergedRecord(sessionID: sessionID, stem: stem, files: files,
+                                          existing: existing)
+                if merged.jpgState == .missing, merged.rawState == .missing {
+                    // Nothing on disk and no upload in flight. Only a row a pass
+                    // once saw on disk is dropped; a declared upload that has not
+                    // sent a byte yet is someone else's to manage.
+                    if let existing, existing.jpgState == .complete || existing.rawState == .complete {
+                        deletes.append(stem)
+                        summary.removed.append(stem)
+                    } else if existing != nil {
+                        summary.unchanged.append(stem)
+                    }
+                } else if let existing, existing == merged {
+                    summary.unchanged.append(stem)
+                } else {
+                    upserts.append(merged)
+                    if existing == nil {
+                        summary.inserted.append(stem)
+                    } else {
+                        summary.changed.append(stem)
+                    }
+                }
             }
-            _ = try store.upsertPhoto(merged)
-            if existing == nil {
-                summary.inserted.append(stem)
-            } else {
-                summary.changed.append(stem)
-            }
+            return (upserts, deletes)
         }
-
-        for stem in rows.keys.sorted() where disk[stem] == nil {
-            guard let row = rows[stem], wasOnDisk(row) else { continue }
-            _ = try store.deletePhoto(sessionID: sessionID, stem: stem)
-            summary.removed.append(stem)
-        }
-
-        // Re-read: a concurrent writer may have bumped rev further.
-        summary.session = try store.session(id: sessionID) ?? summary.session
+        summary.session = session
         return summary
     }
 
@@ -150,26 +162,37 @@ public enum InboxReconcile {
     /// The files of one folder, paired exactly the way the app pairs them
     /// (`FilePairs.scan`): same stem, uppercased, JPG subset of the configured
     /// extensions, orphan RAWs kept as RAW-only stems.
+    /// Also returns the "uncertain" stems: a chosen file that could not be
+    /// inspected (vanished mid-scan, I/O error) or is not a regular file (a
+    /// symlink may shadow a real same-stem file in `FilePairs`' pick).
     private static func scanDisk(folder: URL, jpgExtensions: Set<String>,
-                                 rawExtensions: Set<String>) throws -> [String: DiskStem] {
+                                 rawExtensions: Set<String>) throws
+        -> (stems: [String: DiskStem], uncertain: Set<String>) {
         let scanned = try FilePairs.scan(folder: folder, jpgExts: jpgExtensions,
                                          rawExts: rawExtensions)
         var byStem: [String: DiskStem] = [:]
+        var uncertain = Set<String>()
+        func inspect(_ url: URL?, _ stem: String) -> DiskFile? {
+            guard let url else { return nil }
+            guard let file = diskFile(at: url) else {
+                uncertain.insert(stem)
+                return nil
+            }
+            return file
+        }
         for pair in scanned.pairs {
-            let entry = DiskStem(stem: pair.stem, jpg: diskFile(at: pair.jpg),
-                                 raw: pair.raw.flatMap { diskFile(at: $0) })
-            if entry.jpg != nil || entry.raw != nil { byStem[pair.stem] = entry }
+            byStem[pair.stem] = DiskStem(stem: pair.stem, jpg: inspect(pair.jpg, pair.stem),
+                                         raw: inspect(pair.raw, pair.stem))
         }
         for raw in scanned.orphanRAWs {
             let stem = raw.deletingPathExtension().lastPathComponent.uppercased()
-            guard byStem[stem] == nil, let file = diskFile(at: raw) else { continue }
-            byStem[stem] = DiskStem(stem: stem, jpg: nil, raw: file)
+            byStem[stem] = DiskStem(stem: stem, jpg: nil, raw: inspect(raw, stem))
         }
-        return byStem
+        return (byStem, uncertain)
     }
 
-    /// `(size, mtime_ns)` of a regular file, or nil when `url` is not one (a
-    /// symlink or a folder named `X.JPG` is not a photo file).
+    /// `(size, mtime_ns)` of a regular file, or nil when it cannot be read or
+    /// is not one (a symlink or a folder named `X.JPG` is not a photo file).
     private static func diskFile(at url: URL) -> DiskFile? {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return nil }
@@ -219,16 +242,16 @@ public enum InboxReconcile {
             record.jpgState = .complete
             record.jpgReceived = jpg.stamp.size
             previewSourceChanged = previewSourceChanged || changed
-        } else {
-            let changed = record.jpgName != nil || record.jpgState != .missing
-                || record.jpgReceived != 0
+        } else if record.jpgState == .complete {
+            // Was on disk, now gone. A `partial`/`missing` slot belongs to an
+            // upload still in flight and is left as it is.
             record.jpgName = nil
             record.jpgSize = nil
             record.jpgMTimeNS = nil
             record.jpgSHA256 = nil
             record.jpgState = .missing
             record.jpgReceived = 0
-            previewSourceChanged = previewSourceChanged || changed
+            previewSourceChanged = true
         }
 
         if let raw = files.raw {
@@ -242,16 +265,16 @@ public enum InboxReconcile {
             record.rawState = .complete
             record.rawReceived = raw.stamp.size
             previewSourceChanged = previewSourceChanged || changed
-        } else {
-            let changed = record.rawName != nil || record.rawState != .missing
-                || record.rawReceived != 0
+        } else if record.rawState == .complete {
+            // Was on disk, now gone. A `partial`/`missing` slot belongs to an
+            // upload still in flight and is left as it is.
             record.rawName = nil
             record.rawSize = nil
             record.rawMTimeNS = nil
             record.rawSHA256 = nil
             record.rawState = .missing
             record.rawReceived = 0
-            previewSourceChanged = previewSourceChanged || changed
+            previewSourceChanged = true
         }
 
         // The preview and the EXIF summary describe the bytes of the stem's
@@ -265,11 +288,4 @@ public enum InboxReconcile {
         return record
     }
 
-    /// A row is disk-derived once a pass has seen one of its files complete.
-    /// A row that is only declared (both members `missing`/`partial`, i.e. an
-    /// upload still in staging) is left alone: deleting it would lose the
-    /// manifest of an upload that has not reached `inbox/` yet.
-    private static func wasOnDisk(_ record: PhotoRecord) -> Bool {
-        record.jpgState == .complete || record.rawState == .complete
-    }
 }

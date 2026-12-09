@@ -69,7 +69,7 @@ func suiteInboxReconcile() throws {
         check(summary.changed.isEmpty && summary.removed.isEmpty,
               "nothing changed and nothing was removed on the first pass")
         check(summary.unchanged.isEmpty, "every stem was new")
-        checkEqual(summary.session.rev, 4, "rev started at 1 and bumped once per insert")
+        checkEqual(summary.session.rev, 2, "rev started at 1 and the pass bumped it once")
         check(summary.didWrite, "the pass reports that it wrote")
         check(!summary.folderMissing, "the folder was there")
 
@@ -431,10 +431,47 @@ func suiteInboxReconcile() throws {
         checkEqual(try first.store.photos(sessionID: "s1").count, 4,
                    "the other connection sees the same four rows")
 
-        // Each row is written once: the second pass sees an identical row and
-        // skips it, so rev is 1 (create) + 4 (inserts) however the passes
-        // interleaved.
-        checkEqual(try second.store.session(id: "s1")?.rev, 5,
+        // Each pass is one transaction: the second sees identical rows and
+        // writes nothing, so rev is 1 (create) + 1 (the one writing pass).
+        checkEqual(try second.store.session(id: "s1")?.rev, 2,
                    "no row was written twice by the two connections")
+    }
+
+    // MARK: a completed JPG next to a RAW still uploading keeps the upload
+
+    do {
+        let fixture = try ReconcileFixture("mixed-upload")
+        defer { fixture.close() }
+        _ = try fixture.file("DSCF0060.JPG", bytes: 16)
+        try fixture.store.upsertPhoto(PhotoRecord(
+            sessionID: "s1", stem: "DSCF0060",
+            rawName: "DSCF0060.RAF", rawSize: 500, rawState: .partial, rawReceived: 200))
+
+        let summary = try fixture.run()
+        checkEqual(summary.changed, ["DSCF0060"], "the landed JPG updates the row")
+        let row = try fixture.photo("DSCF0060")
+        checkEqual(row?.jpgState, .complete, "the JPG on disk is recorded")
+        checkEqual(row?.rawState, .partial, "the RAW upload in flight keeps its state")
+        checkEqual(row?.rawReceived, 200, "the RAW upload keeps its progress")
+        checkEqual(row?.rawName, "DSCF0060.RAF", "the RAW upload keeps its manifest name")
+    }
+
+    // MARK: a stem whose file can't be inspected is left alone
+
+    do {
+        let fixture = try ReconcileFixture("uncertain")
+        defer { fixture.close() }
+        let target = try fixture.file("DSCF0070.JPG", bytes: 16)
+        _ = try fixture.run()
+        let before = try fixture.photo("DSCF0070")
+        // A dangling symlink that FilePairs picks over the real file
+        // (alphabetically last) makes the stem uncertain, not deleted.
+        try FileManager.default.createSymbolicLink(
+            at: fixture.folder.appendingPathComponent("DSCF0070.jpeg"),
+            withDestinationURL: target.appendingPathExtension("missing"))
+        let summary = try fixture.run()
+        check(summary.removed.isEmpty && summary.changed.isEmpty,
+              "an uncertain stem is neither changed nor removed")
+        checkEqual(try fixture.photo("DSCF0070"), before, "its row is untouched")
     }
 }
