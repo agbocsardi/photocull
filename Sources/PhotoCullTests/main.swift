@@ -34,6 +34,9 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("SQLite", suiteSQLite))
     // The unified host storage on top of it: temp dirs only, no real library.
     runners.append(("LibraryStore", suiteLibraryStore))
+    // The Home Server client's private database (Slice 4a): spool, outbox and
+    // the preview/original cache index under a throwaway temp root.
+    runners.append(("RemoteClientStore", suiteRemoteClientStore))
     // Disk reconciliation of an inbox folder against the photos table.
     runners.append(("InboxReconcile", suiteInboxReconcile))
     // The one-time `.photocull.json` import into that store (Slice 1d).
