@@ -175,8 +175,11 @@ public struct LibraryCullBackend: CullBackend {
         do {
             // RAW-only stems too: image-core renders the JPEG the RAW embeds (a
             // container it cannot open stays `generationUnavailable` → 404).
+            // `declared` is what lets a preview uploaded ahead of its original
+            // be served while the original is still arriving (§3.2).
             let data = try PreviewStore.previewData(cfg: cfg, date: record.folderName,
-                                                    stem: photo.stem, source: source)
+                                                    stem: photo.stem, source: source.url,
+                                                    declared: source.declaration)
             return PreviewAsset(data: data.data, etag: data.etag)
         } catch let error as PreviewError {
             switch error {
@@ -389,17 +392,12 @@ public struct LibraryCullBackend: CullBackend {
         "/api/sessions/\(Self.pathComponent(id))/photos/\(Self.pathComponent(stem))/\(kind)?v=\(version)"
     }
 
-    /// The file a preview should be rendered from: the complete JPG, or the
-    /// RAW's embedded JPEG when the stem has no JPG.
-    private func previewSource(record: SessionRecord, photo: PhotoRecord) -> URL? {
-        let folder = inboxFolder(record.folderName)
-        if photo.jpgState == .complete, let name = photo.jpgName {
-            return folder.appendingPathComponent(name)
-        }
-        if photo.rawState == .complete, let name = photo.rawName {
-            return folder.appendingPathComponent(name)
-        }
-        return nil
+    /// Where a preview for this stem comes from: the complete JPG, or the RAW's
+    /// embedded JPEG when the stem has no JPG — and, for a stem an upload has
+    /// declared but not finished sending, the declaration that stamps a preview
+    /// uploaded ahead of it (§3.2).
+    private func previewSource(record: SessionRecord, photo: PhotoRecord) -> UploadPreview? {
+        UploadPreview.source(record: record, photo: photo, inbox: inboxURL)
     }
 
     /// The complete JPG's URL, or nil when the store has none for this stem.
@@ -438,7 +436,8 @@ public struct LibraryCullBackend: CullBackend {
         }
         do {
             return try PreviewStore.previewStatus(cfg: cfg, date: record.folderName,
-                                                  stem: photo.stem, source: source).etag
+                                                  stem: photo.stem, source: source.url,
+                                                  declared: source.declaration).etag
         } catch let error as PreviewError {
             switch error {
             case .unsafePath:

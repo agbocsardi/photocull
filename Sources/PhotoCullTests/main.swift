@@ -49,6 +49,8 @@ let allRunners: [(String, () throws -> Void)] = {
     // The finalize route on that store: claim, store-authoritative sidecar,
     // finalized commit, and the reopen/recovering responses to a refusal.
     runners.append(("CoreFinalizer", suiteCoreFinalizer))
+    // The v2 upload routes end to end: real CullServer on loopback, temp library.
+    runners.append(("UploadRoutes", suiteUploadRoutes))
     return runners
 }()
 

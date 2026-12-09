@@ -86,12 +86,23 @@ public struct CoreFinalizer: SessionFinalizer {
         // upload) out while the files move.
         if !resumed { try claim(store, sessionID: sessionID) }
 
+        // §2.4/§3.2: every file a v2 upload declared must have landed before
+        // the session can be archived. A preview lets a photo be decided while
+        // its original is still missing or partial, and the readiness check
+        // inside `run` reads the legacy sidecar rather than the store's v2
+        // declarations — so finalizing here would archive a subset and leave
+        // the upload answered 410 forever: the original would never reach the
+        // archive. Runs after the claim and for a resumed session too, before
+        // anything moves.
+        try refuseStillArriving(store, sessionID: sessionID)
+
         // §2.4: the store's own undecided count — now the merged one — decides
         // whether there is anything to move. Read after the claim, so no edit
         // can slip in between. The readiness check inside `run` re-checks the
         // sidecar that is written just below, which Finalize reads under its
-        // lock, and is the only check a resumed session gets (its store refused
-        // the merge, so the sidecar is the merged state).
+        // lock, and is the only readiness check a resumed session gets from the
+        // sidecar (its store refused the merge, so the sidecar is the merged
+        // state); the declared-file check above ran for it as well.
         if merged {
             do {
                 if let counts = try store.cullCounts()[sessionID], counts.undecided > 0 {
@@ -269,6 +280,36 @@ public struct CoreFinalizer: SessionFinalizer {
             try store.abandonFinalize(sessionID: sessionID)
         } catch {
             log("finalize: could not reopen \(sessionID) after a refusal: \(error.localizedDescription)")
+        }
+    }
+
+    /// Refuses a session whose declared files are not all `complete`, the
+    /// store's equivalent of the legacy manifest's still-arriving check (§3.2):
+    /// a declared slot (`*_name` set) that is `missing` or `partial` is an
+    /// upload in flight, and moving the session now would strand it.
+    private func refuseStillArriving(_ store: LibraryStore, sessionID: String) throws {
+        let rows: [PhotoRecord]
+        let rejected: Set<String>
+        do {
+            rows = try store.photos(sessionID: sessionID)
+            rejected = Set(try store.decisions(sessionID: sessionID)
+                .filter { $0.decision == .reject }.map(\.stem))
+        } catch {
+            reopen(store, sessionID: sessionID)
+            throw CullBackendError.scrubbedFailure("cannot read session \(sessionID)'s files: "
+                + "\(error.localizedDescription)", cfg: cfg)
+        }
+        // A rejected photo's RAW is never sent (the client skips it, §4.2), so
+        // it is not waited for; the legacy readiness check excuses it the same way.
+        let arriving = rows.reduce(0) { count, row in
+            count + (row.jpgName != nil && row.jpgState != .complete ? 1 : 0)
+                + (row.rawName != nil && row.rawState != .complete
+                   && !rejected.contains(row.stem) ? 1 : 0)
+        }
+        guard arriving == 0 else {
+            reopen(store, sessionID: sessionID)
+            throw CullBackendError.conflict("session \(sessionID) has \(arriving) file(s) "
+                + "still arriving; finish the upload before finalizing")
         }
     }
 

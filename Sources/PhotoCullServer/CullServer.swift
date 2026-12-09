@@ -57,6 +57,7 @@ public actor CullServer {
                       staticRoot: URL? = nil,
                       backend: some CullBackend,
                       sync: (any SyncReceiver)? = nil,
+                      upload: (any UploadReceiver)? = nil,
                       finalize: (any SessionFinalizer)? = nil) async throws {
         guard self.running == nil, !self.starting else { throw CullServerError.alreadyRunning }
         guard !token.isEmpty else { throw CullServerError.emptyToken }
@@ -68,7 +69,7 @@ public actor CullServer {
         let backend: any CullBackend = backend
         let application = Self.makeApplication(host: host, port: port, token: token,
                                                staticRoot: staticRoot, backend: backend,
-                                               sync: sync, finalize: finalize,
+                                               sync: sync, upload: upload, finalize: finalize,
                                                signal: signal, logger: logger)
         let group = ServiceGroup(services: [application], logger: logger)
         let task = Task {
@@ -108,6 +109,7 @@ extension CullServer {
                                         staticRoot: URL?,
                                         backend: any CullBackend,
                                         sync: (any SyncReceiver)?,
+                                        upload: (any UploadReceiver)?,
                                         finalize: (any SessionFinalizer)?,
                                         signal: StartupSignal,
                                         logger: Logger) -> Application<RouterResponder<BasicRequestContext>> {
@@ -117,10 +119,15 @@ extension CullServer {
             router.add(middleware: StaticFilesMiddleware(root: staticRoot.path, logger: logger))
         }
         router.add(middleware: BearerTokenMiddleware(token: token))
-        addRoutes(to: router, backend: backend, upload: sync != nil,
+        // `upload` is true when this host accepts a client's library at all:
+        // the legacy `/api/sync` routes or the v2 `/api/uploads` ones.
+        addRoutes(to: router, backend: backend, upload: sync != nil || upload != nil,
                   finalize: finalize)
         if let sync {
             addSyncRoutes(to: router, sync: sync)
+        }
+        if let upload {
+            addUploadRoutes(to: router, upload: upload)
         }
 
         return Application(
@@ -257,10 +264,7 @@ extension CullServer {
         router.put("api/sync/sessions/:date/files/:name") { request, context in
             let date = try requiredParameter("date", context)
             let name = try requiredParameter("name", context)
-            let rawOffset = request.uri.queryParameters["offset"].map(String.init) ?? "0"
-            guard let offset = Int64(rawOffset), offset >= 0 else {
-                throw HTTPError(.badRequest, message: "offset must be a non-negative integer")
-            }
+            let offset = try uploadOffset(request)
             if offset > sync.maxFileBytes ||
                 request.headers[.contentLength].flatMap({ Int64($0) }).map({ $0 > sync.maxFileBytes - offset }) == true {
                 throw SyncReceiverError.tooLarge("file body too large (max \(sync.maxFileBytes) bytes)")
@@ -273,6 +277,67 @@ extension CullServer {
             let status = try await Task.detached(priority: .utility) { try sink.finish() }.value
             return try jsonResponse(status)
         }
+    }
+}
+
+// MARK: - v2 upload sessions (docs/ARCHITECTURE.md §3.2)
+
+extension CullServer {
+    /// Registered only on hosts that accept a client's library (`photocull-serve`).
+    /// The legacy `/api/sync` routes above stay registered next to these until
+    /// the Mac's `SyncClient` moves to this flow (docs/ARCHITECTURE.md Slice 4).
+    private static func addUploadRoutes(to router: Router<BasicRequestContext>,
+                                        upload: any UploadReceiver) {
+        // Declare or resume a session. Idempotent, so a retried request is safe.
+        router.post("api/uploads/sessions") { request, context in
+            let body = try await collectBody(request, maxBytes: upload.maxManifestBytes,
+                                             overflow: .contentTooLarge)
+            let manifest: UploadManifestBody = try decodeJSON(body)
+            return try jsonResponse(try await upload.declare(manifest))
+        }
+
+        router.get("api/uploads/sessions/:id") { _, context in
+            let id = try requiredParameter("id", context)
+            return try jsonResponse(try await upload.uploadStatus(sessionID: id))
+        }
+
+        // A preview can arrive before its original, so the phone can start
+        // culling while a slow travel Wi-Fi is still sending RAW bytes.
+        router.put("api/uploads/sessions/:id/previews/:stem") { request, context in
+            let id = try requiredParameter("id", context)
+            let stem = try requiredParameter("stem", context)
+            let body = try await collectBody(request, maxBytes: upload.maxPreviewBytes,
+                                             overflow: .contentTooLarge)
+            try await upload.storePreview(sessionID: id, stem: stem, jpeg: body)
+            return Response(status: .noContent)
+        }
+
+        // Streams straight to the staging file: a RAW never sits in memory.
+        router.put("api/uploads/sessions/:id/files/:name") { request, context in
+            let id = try requiredParameter("id", context)
+            let name = try requiredParameter("name", context)
+            let offset = try uploadOffset(request)
+            if offset > upload.maxFileBytes ||
+                request.headers[.contentLength].flatMap({ Int64($0) }).map({ $0 > upload.maxFileBytes - offset }) == true {
+                throw SyncReceiverError.tooLarge("file body too large (max \(upload.maxFileBytes) bytes)")
+            }
+            let sink = try await upload.beginUpload(sessionID: id, name: name, offset: offset)
+            for try await part in request.body {
+                try part.withUnsafeReadableBytes { try sink.write($0) }
+            }
+            // Hashing a large file blocks: keep it off the server's own threads.
+            let status = try await Task.detached(priority: .utility) { try sink.finish() }.value
+            return try jsonResponse(status)
+        }
+    }
+
+    /// `?offset=N`, defaulting to 0: the number of bytes the client believes are staged.
+    private static func uploadOffset(_ request: Request) throws -> Int64 {
+        let raw = request.uri.queryParameters["offset"].map(String.init) ?? "0"
+        guard let offset = Int64(raw), offset >= 0 else {
+            throw HTTPError(.badRequest, message: "offset must be a non-negative integer")
+        }
+        return offset
     }
 }
 
