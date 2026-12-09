@@ -1057,6 +1057,24 @@ func suiteRemoteLibraryClient() throws {
             checkEqual(listed.sessions.count, 0, "the host never heard of the session")
             check(FileManager.default.fileExists(atPath: spoolFile(store, id, "DSCF1003.JPG").path),
                   "every spool file is still there")
+
+            // A resume re-checks by hash: still different → refused, still paused.
+            do {
+                try client.resumeSpoolSession(id: id)
+                check(false, "a resume over a changed file is refused")
+            } catch {
+                check(true, "a resume over a changed file is refused")
+            }
+            check((try? client.spoolStatus())?.first?.pausedError != nil, "the pause stays")
+            // The original bytes are back (a new mtime): the resume accepts them
+            // and the uploader finishes the session.
+            try tinyJPEG.write(to: spoolFile(store, id, "DSCF1001.JPG"))
+            try client.resumeSpoolSession(id: id)
+            check((try? client.spoolStatus())?.first?.pausedError == nil, "the pause is cleared")
+            let resumed = await waitUntil("the resumed session uploads") {
+                (try? client.spoolStatus())?.first?.registered == true
+            }
+            check(resumed, "the resumed session is declared to the host")
         }
     }
 

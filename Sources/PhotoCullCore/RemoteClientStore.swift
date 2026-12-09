@@ -798,6 +798,25 @@ public final class RemoteClientStore: @unchecked Sendable {
         }
     }
 
+    /// Records a spool file's new mtime after its bytes were re-verified by
+    /// hash (a resumed tamper pause). The size and hash never change here.
+    public func updateSpoolFileStamp(sessionID: String, stem: String,
+                                     kind: RemoteSpoolFileKind, mtimeNS: Int64) throws {
+        try locked {
+            let statement = try db.prepare("""
+                UPDATE spool_files SET mtime_ns = :mtime
+                WHERE session_id = :session AND stem = :stem AND kind = :kind
+                """)
+            try statement.bindInt64(mtimeNS, named: ":mtime")
+            try statement.bindText(sessionID, named: ":session")
+            try statement.bindText(stem.uppercased(), named: ":stem")
+            try statement.bindText(kind.rawValue, named: ":kind")
+            guard try statement.step() == .done else {
+                throw RemoteClientStoreError.invalidValue("spool file update returned a row")
+            }
+        }
+    }
+
     private func markFileState(sessionID: String, stem: String, kind: RemoteSpoolFileKind,
                                state: RemoteSpoolFileState) throws -> RemoteSpoolFile {
         try locked {

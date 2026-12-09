@@ -500,6 +500,30 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         }
     }
 
+    /// Clears a session's tamper pause after re-checking every file it still has
+    /// to send against its recorded sha256 (not only size and mtime). Throws,
+    /// leaving the pause in place, while any such file is missing or differs:
+    /// then the card has to be ingested again. Queued decisions are untouched.
+    public func resumeSpoolSession(id: String) throws {
+        let files = try store.spoolFiles(sessionID: id)
+        for file in files where file.state == .pending {
+            guard let url = spoolFileURL(relPath: file.relPath),
+                  (try? SyncHash.hex(fileAt: url.path)) == file.sha256 else {
+                throw RemoteLibraryError.invalidComponent(
+                    "\(file.name) is missing or changed on the Mac; ingest the card again")
+            }
+            // Same bytes: adopt the file's current stamp so the size/mtime
+            // check stops flagging a file whose timestamp alone changed.
+            if let stamp = try? SyncHash.stamp(fileAt: url.path),
+               stamp.size != file.size || stamp.mtimeNs != file.mtimeNS {
+                try store.updateSpoolFileStamp(sessionID: id, stem: file.stem, kind: file.kind,
+                                               mtimeNS: stamp.mtimeNs)
+            }
+        }
+        _ = try store.setSpoolError(sessionID: id, error: nil)
+        kickUploader()
+    }
+
     /// Tells a previous run's unfinished staging folder apart from a session:
     /// `.incoming-*` is never a session id, so it is reported, not used.
     private func sweepLeftoverIngest() {
@@ -1001,6 +1025,18 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                   let destination = cacheFileURL(relPath: relPath) else { return false }
             // A move interrupted after its rename left the file in the cache: the
             // verified bytes are there, only the row is behind.
+            // The host verified the bytes that were sent; the spool copy must
+            // still be those bytes before it becomes the cached original. A
+            // copy that differs is dropped instead: the cache re-fetches the
+            // host's verified original on demand.
+            if FileManager.default.fileExists(atPath: source.path),
+               (try? SyncHash.hex(fileAt: source.path)) != file.sha256 {
+                log("upload: \(session.id)/\(file.name): the spool copy no longer matches the "
+                    + "verified hash; dropping it, the original will be re-fetched")
+                try? FileManager.default.removeItem(at: source)
+                _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
+                return true
+            }
             if FileManager.default.fileExists(atPath: source.path)
                 || !FileManager.default.fileExists(atPath: destination.path) {
                 do {
