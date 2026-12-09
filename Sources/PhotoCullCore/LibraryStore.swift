@@ -308,8 +308,15 @@ public final class LibraryStore {
         guard found <= schemaVersion else {
             throw LibraryStoreError.schemaTooNew(found: found, supported: schemaVersion)
         }
-        for migration in migrations where migration.version > found {
-            try database.transaction {
+        guard found < schemaVersion else { return }
+        // Re-read under the write lock: another connection may have migrated
+        // between the check above and BEGIN IMMEDIATE.
+        try database.transaction {
+            let locked = try database.userVersion()
+            guard locked <= schemaVersion else {
+                throw LibraryStoreError.schemaTooNew(found: locked, supported: schemaVersion)
+            }
+            for migration in migrations where migration.version > locked {
                 try database.execute(migration.sql)
                 try database.setUserVersion(migration.version)
             }
@@ -473,7 +480,7 @@ public final class LibraryStore {
                     """)
                 try insert.bindText(sessionID, named: ":session")
                 try insert.bindText(current.date, named: ":date")
-                try insert.bindText(entry.stem, named: ":stem")
+                try insert.bindText(entry.stem.uppercased(), named: ":stem")
                 try insert.bindText(entry.kind.rawValue, named: ":kind")
                 try insert.bindText(entry.archivePath, named: ":path")
                 try insert.bindInt64(entry.captureMTime, named: ":mtime")
@@ -534,7 +541,9 @@ public final class LibraryStore {
     /// both write through here; foreign keys keep the session real.
     @discardableResult
     public func upsertPhoto(_ photo: PhotoRecord) throws -> SessionRecord {
-        try db.transaction {
+        var photo = photo
+        photo.stem = photo.stem.uppercased()
+        return try db.transaction {
             let current = try lockedSession(photo.sessionID)
             if !current.status.acceptsWrites {
                 throw notWritableError(current)
@@ -543,6 +552,7 @@ public final class LibraryStore {
                 throw LibraryStoreError.invalidValue("photo stem must not be empty")
             }
             let existing = try photoRow(photo.sessionID, photo.stem)
+            if existing == photo { return current }   // no change, no write, no new rev
             let statement = try db.prepare("""
                 INSERT INTO photos
                     (session_id, stem, jpg_name, jpg_size, jpg_sha256, jpg_mtime_ns,
@@ -580,7 +590,6 @@ public final class LibraryStore {
             guard try statement.step() == .done else {
                 throw LibraryStoreError.invalidValue("photo upsert returned a row")
             }
-            if existing == photo { return current }   // no change, no new rev
             return try bumpRev(current)
         }
     }
@@ -596,7 +605,7 @@ public final class LibraryStore {
             let statement = try db.prepare(
                 "DELETE FROM photos WHERE session_id = :session AND stem = :stem")
             try statement.bindText(sessionID, named: ":session")
-            try statement.bindText(stem, named: ":stem")
+            try statement.bindText(stem.uppercased(), named: ":stem")
             guard try statement.step() == .done else {
                 throw LibraryStoreError.invalidValue("photo delete returned a row")
             }
@@ -643,7 +652,7 @@ public final class LibraryStore {
             let ceiling = now + 60_000
             // Existing rows, read once: several changes may target one stem.
             var rows: [String: DecisionRecord] = [:]
-            var applied = false
+            var changed = Set<String>()
 
             for change in changes {
                 let stem = change.stem.uppercased()
@@ -668,7 +677,7 @@ public final class LibraryStore {
                                  stored: Self.decisionRank(row.decision)) {
                         row.decision = value
                         row.decisionAt = at
-                        applied = true
+                        changed.insert(stem)
                     }
                 case .rotation(let value):
                     guard change.field == .rotation else {
@@ -681,7 +690,7 @@ public final class LibraryStore {
                                  incoming: Int64(value), stored: Int64(row.rotation)) {
                         row.rotation = value
                         row.rotationAt = at
-                        applied = true
+                        changed.insert(stem)
                     }
                 case .tilt(let value):
                     guard change.field == .tilt else {
@@ -694,7 +703,7 @@ public final class LibraryStore {
                                  incoming: value, stored: row.tilt) {
                         row.tilt = value
                         row.tiltAt = at
-                        applied = true
+                        changed.insert(stem)
                     }
                 case .crop(let value):
                     guard change.field == .crop else {
@@ -708,14 +717,15 @@ public final class LibraryStore {
                                  stored: Self.cropOrderKey(row.crop)) {
                         row.crop = value
                         row.cropAt = at
-                        applied = true
+                        changed.insert(stem)
                     }
                 }
                 rows[stem] = row
             }
 
-            guard applied else { return current }
-            for row in rows.values {
+            guard !changed.isEmpty else { return current }
+            for stem in changed {
+                guard let row = rows[stem] else { continue }
                 let statement = try db.prepare("""
                     INSERT INTO decisions
                         (session_id, stem, decision, decision_at, rotation, rotation_at,
@@ -997,11 +1007,12 @@ public final class LibraryStore {
 
     private static func encode(crop: CropRect?) -> String? {
         guard let crop else { return nil }
-        // Fixed key order and no whitespace: the column is compared and cached
-        // by clients, so its spelling must be stable.
-        let text = String(format: "{\"x\":%.6f,\"y\":%.6f,\"w\":%.6f,\"h\":%.6f}",
-                          crop.x, crop.y, crop.w, crop.h)
-        return text
+        // Sorted keys and shortest round-trip doubles: the spelling is stable
+        // and the value reads back exactly, so the LWW compare against the
+        // stored crop sees the same number that won.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(crop)).map { String(decoding: $0, as: UTF8.self) }
     }
 
     private static func decode(crop text: String?) -> CropRect? {
