@@ -57,6 +57,18 @@ export class Api {
     return this.request(`/api/sessions/${encodeURIComponent(id)}`);
   }
 
+  /**
+   * Opens the SSE stream (`GET /api/events`). Raw `fetch` on purpose: the
+   * bearer header has to be sent, which native `EventSource` cannot do, so the
+   * caller reads the body itself and owns the status handling (401, a host
+   * without the route).
+   */
+  events(init = {}) {
+    const headers = new Headers(init.headers || {});
+    if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
+    return fetch('/api/events', { ...init, headers, cache: 'no-store' });
+  }
+
   /** Returns the full session body (see ARCHITECTURE.md §3.1). */
   changes(id, changes) {
     return this.request(`/api/sessions/${encodeURIComponent(id)}/changes`, {

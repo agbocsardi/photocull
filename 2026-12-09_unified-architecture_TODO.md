@@ -57,13 +57,19 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 
 ## Slice 5 — Settings UX, PWA v2, and legacy cleanup
 - [ ] Simplify `SettingsView` into mutually exclusive **Local Library** vs. **Home Server** modes (hide conflicting tabs/controls per mode; add LRU cache size control and Immich retry UI)
-- [ ] Update `pwa/` for API v2 (`session_id`, EXIF display, SSE live updates, `recovering` state handling)
+- [x] Update `pwa/` for API v2 (`session_id`, EXIF display, SSE live updates, `recovering` state handling)
 - [ ] Delete legacy code: `SyncStore.swift`, `SyncLedger.swift`, `SyncClient.swift`, `DecisionSync.swift`, `ServerSync.swift`, `ImmichArchive.swift`, `ImmichUpload.swift`, `SessionStore.swift`, and obsolete `2026-11-20_remote-cull_TODO.md`
 - [ ] Update `README.md`, `docs/CORE-SPEC.md`, `docs/HOME-SERVER.md`, and `docs/REMOTE-CULL.md`
 - [ ] Consolidate the derived/legacy dot-folders under `.photocull/` once `/api/sync` is gone: `.photocull-previews/` → `.photocull/previews/`, and remove `.photocull-incoming/` + `.photocull-finalized/` with the routes that write them (docs/ARCHITECTURE.md §2.1 describes today's layout until then)
 - [ ] Run full verification: `scripts/check-all.sh --with-fixture-startup`, pinned Linux Docker build, and real-data isolation check
 
 ## Log
+
+### 2026-12-09 (Slice 5b — PWA v2: SSE, EXIF, upload badge)
+- Live updates: new `pwa/events.js` opens `GET /api/events` with `fetch` (native `EventSource` cannot send the bearer header) and reads the SSE `event:`/`data:` frames itself; `session_updated` / `upload_progress` are coalesced into one refetch per 150 ms of whichever view is on screen, a `session_finalized` for the open session closes it at once, and a reconnect refreshes once because the bus has no replay. The stream backs off 2 s → 30 s while disconnected (the 5 s `rev` poll stays the fallback), closes while the tab is hidden and reconnects on `visibilitychange`; a 401 along the stream unpairs like any other.
+- EXIF: photo detail's optional `exif` reaches the cull view as one dim line at the foot of the stage (`FUJIFILM X-T5 · 23mm · f/1.4 · 1/250s · ISO 640`, missing fields omitted, hidden in the crop editor). Session rows show `↑ verified/required` while declared files are still arriving (§3.1).
+- `recovering`: verified end to end — the notice, the disabled controls and `readOnly()` already refused writes; the poll now also adopts a `status`-only change (a `recovering` transition need not bump `rev`).
+- `SHELL_CACHE` → `photocull-shell-v12` (plus `events.js` in the precache list) so an installed PWA picks the new shell up. `node --check pwa/*.js` clean.
 
 ### 2026-12-09 (Slice 2 follow-ups)
 - `/api/health` reports `api: 2` (`HealthResponse`'s default) while the legacy `/api/sync` routes stay registered for the Mac's `SyncClient`, whose guard now accepts any `api >= 1` and still keys on `upload` for whether those routes exist. The PWA never gated on `api`; `HOME-SERVER.md` §7/§9 and `REMOTE-CULL.md` §health say `2`.

@@ -227,6 +227,14 @@ button {
   letter-spacing: 0.06em;
   color: var(--text-3);
 }
+.s-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+}
+/* §3.1 upload progress: declared files that are still arriving on the host. */
+.s-upload { font-size: 11px; color: var(--accent); }
 
 .bar {
   display: flex;
@@ -500,6 +508,28 @@ button {
 }
 .hint.left { left: 14px; color: var(--reject); }
 .hint.right { right: 14px; color: var(--keep); }
+
+/* The current photo's EXIF summary (§3.1): a dim one-line footnote over the
+   bottom of the stage, outside the layout and needing no tap. */
+.exif {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 8px;
+  margin: 0;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(16, 20, 18, 0.6);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.exif[hidden] { display: none; }
 
 /* controls */
 
