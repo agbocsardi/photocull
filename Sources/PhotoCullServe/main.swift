@@ -63,6 +63,9 @@ func run(_ options: ServeOptions) async throws {
 
     log("mode \(library.mode == .real ? "REAL" : "DEV")")
     log("data root \(library.root)")
+    // The preview cache moved under the library's own state folder; the old
+    // dot-folder is derived data with no migration, so it is only announced.
+    log("previews live in .photocull/previews/ now; a leftover .photocull-previews/ can be deleted")
     var isDirectory: ObjCBool = false
     if FileManager.default.fileExists(atPath: library.cfg.paths.inbox, isDirectory: &isDirectory),
        isDirectory.boolValue {
@@ -128,11 +131,10 @@ func run(_ options: ServeOptions) async throws {
                                backend: LibraryCullBackend(cfg: library.cfg,
                                                            hostName: ProcessInfo.processInfo.hostName,
                                                            events: events),
-                               // This host receives a Mac's library (§7) and
-                               // finalizes sessions where they live (§8); the
-                               // app's API does neither.
-                               sync: CoreSyncReceiver(cfg: library.cfg),
-                               // §3.2: the v2 upload routes exist only here.
+                               // §3.2: the v2 upload routes exist only here —
+                               // this host receives a Mac's library and (§8)
+                               // finalizes sessions where they live; the app's
+                               // API does neither.
                                upload: CoreUploadReceiver(cfg: library.cfg, events: events),
                                finalize: finalizer,
                                events: events,

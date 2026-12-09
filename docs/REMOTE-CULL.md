@@ -64,16 +64,14 @@ may already serve another app there).
 Errors: `{"error": "<message>"}` with 400 (bad input), 401 (bad or missing
 token), 404 (unknown session or stem), 409 (session locked, e.g. Finalize is
 running: retry later; or the request conflicts with the session's state, §8),
-500. One 409 — §7's "this date was finalized on the server" — adds
-`"finalized": true` to that body. The field is optional and absent everywhere
-else, so a client that does not know it keeps seeing an ordinary 409.
+500, and 410 for a finalized session.
 
 `date` must exactly equal a session folder name returned by `GET /api/sessions`.
 `stem` must exactly equal a stem in that session (uppercased). Anything else
 is a 404; never build file paths from unvalidated input.
 
 ### GET /api/health
-`{"ok": true, "api": 2, "name": "<host display name>", "mode": "dev", "upload": false}`. Used to check a token. `mode` is `dev`, `real` or `fixture`; `upload` advertises §7. The host serves API v2 (docs/ARCHITECTURE.md §3.1); the legacy date-addressed routes of this document are still registered, so a client that predates v2 keeps working.
+`{"ok": true, "api": 2, "name": "<host display name>", "mode": "dev", "upload": false}`. Used to check a token. `mode` is `dev`, `real` or `fixture`; `upload` says whether this host accepts a library (`upload: true`). The host serves API v2 only (docs/ARCHITECTURE.md §3.1, §3.2): the date-addressed upload routes of §7 are retired and answer `404`.
 
 A host with the Immich hand-off configured (§9) adds
 `"immich": {"pending": N, "failed": M}` — dates still queued and dates dropped
@@ -110,7 +108,7 @@ turns 0–3, `tilt` degrees (−45…45, 0 when none) and `crop` is
 `{"x","y","w","h"}` in the turned-and-tilted frame or null. `stamps` is
 additive: `{"decision": <unix ms>, "rotation": <unix ms>, "crop": <unix ms>,
 "tilt": <unix ms>}` carries the sidecar's own per-field stamps (§2), so another
-writer can tell which side last changed a field of the shared session (§7). A
+writer can tell which side last changed a field of the shared session. A
 field without a stamp is omitted, and the key is absent when none of them has
 one; a client that does not use it ignores it.
 
@@ -154,7 +152,7 @@ immutable` (the URL carries `?v=<etag>`).
 
 Generated with the portable image core (`image-core` via `ImageCore.preview`)
 from the JPG, or — for a RAW-only stem — from the JPEG the RAW embeds, and
-cached at `<parent of inbox>/.photocull-previews/<date>/<STEM>.jpg`. Every host
+cached at `<root>/.photocull/previews/<date>/<STEM>.jpg`, beside `state.db`. Every host
 renders the same bytes for the same source: the Mac app and the Linux server
 share one pipeline, so where a preview came from stops mattering. Cached:
 long edge ≤ 2048 px, EXIF orientation applied, sRGB. Regenerated when the
@@ -166,9 +164,10 @@ Previews are disposable.
 
 A RAW that embeds no usable JPEG (CR3, ORF) has no preview: its listing carries
 `-pending` and the preview route answers 404, with no error logged. That is a
-property of the source, not of the host. The Mac still uploads previews ahead of
-originals as described in §7; that is an optimisation for the first minutes of a
-sync, not the only way a server-side preview can exist.
+property of the source, not of the host. A client can upload previews ahead of
+originals with `PUT /api/uploads/sessions/{id}/previews/{stem}`
+(`ARCHITECTURE.md` §3.2); that is an optimisation for the first minutes of an
+upload, not the only way a server-side preview can exist.
 
 ## 5. Mac "Cull from phone"
 
@@ -255,287 +254,24 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
   unacceptable token or key file, an invalid `--immich-url`, or a non-loopback
   Immich in DEV.
 
-## 7. Mac → server upload
+## 7. Mac → server upload (retired)
 
-Opt in under Settings → Server sync with the HTTPS origin (no path) and the
-server token. The token is stored in the Mac Keychain separately for DEV and
-REAL; DEV also permits HTTP on loopback. The app checks `/api/health` before
-sending library data: `upload` must be `true` and `mode` must match (`dev` or
-`real`). Fixtures never upload. Automatic sync runs after ingest and retries
-while the app is open; “Sync now” requests an immediate pass.
+The date-addressed `/api/sync/sessions/{date}` protocol this section used to
+describe — a `PUT S/manifest`, `PUT S/previews/{stem}`, resumable
+`PUT S/files/{name}`, per-file verification state, the “safe to wipe” badge, and
+the `.photocull-incoming/` staging and `.photocull-finalized/` tombstone folders
+behind it — was deleted in Slice 5c, together with the Mac `SyncClient` that
+called it. Nothing writes or reads those folders any more; a request to
+`/api/sync/sessions` is a `404`.
 
-Only `photocull-serve` registers these routes. They use the same bearer token
-as the culling API. Below, `S` is `/api/sync/sessions/{date}`. A date is
-`YYYY-MM-DD` (folder-name shape) or `undated`. Stems and filenames are validated
-on UTF-8 bytes as plain single path components (no `/`, `\`, NUL, ASCII control
-bytes, or leading `.`), and file extensions must match the host's JPG/RAW
-settings. The server is designed for one source library per data root.
-
-- **PUT S/manifest** — `application/json`, at most 8 MiB / 20,000 photos:
-  ```json
-  {"photos":[{"stem":"IMG1","jpg":{"name":"IMG1.JPG","size":4200,
-    "sha256":"<64 lowercase hex digits>","mtime_ns":1763650000000000000}}]}
-  ```
-  Each photo declares `jpg`, `raw`, or both (`raw` has the same fields as
-  `jpg`; RAW-only photos omit `jpg`). Files are immutable: resubmitting a
-  manifest is safe, and additional stems or a previously undeclared `jpg`/`raw`
-  may be added. Changing a declared file is a 409. Omitting a previously
-  declared photo never deletes anything on the server. If a server-side
-  Finalize (§8) already moved this date, the manifest, preview and file PUTs are
-  all a 409 with `"finalized": true`: the session is gone on purpose and must
-  not be recreated. A manifest PUT is written under the session-folder lock as
-  well, so a stem cannot be added between a server-side Finalize's in-lock check
-  and its first move (§8).
-- **GET S** — status of the stored manifest. Both routes return 200 with
-  `{"date":"…","previews":["IMG1"],"files":[{"name":"IMG1.JPG","state":"partial","received":42}]}`.
-  File states: `missing` (offset 0), `partial` (resume at `received`),
-  `complete` (the declared SHA-256 was verified and no colliding same-stem file
-  exists), and `present` (a same-name file exists, but has not been verified
-  against this manifest or is shadowed by a same-stem collision; offset 0).
-- **PUT S/previews/{stem}** — a Mac-rendered `image/jpeg` (at most 16 MiB),
-  structurally checked for SOI, EOI, a SOF marker with width and height in
-  1…2048 px, and a framed SOS segment with scan data before EOI, as in §4.
-  Returns 204. A declared stem is listed before its originals exist. Once its
-  preview arrives it is served with a content-hashed ETag bound to the declared
-  preview source's stamp (`jpg`, or `raw` for RAW-only stems) until the original
-  arrives (and re-uploading new preview bytes changes the ETag and `rev`), and
-  `GET /api/sessions/{date}` updates `rev` and drops `-pending` from the
-  preview URL so open phone sessions pick it up automatically.
-  Decisions already work via the usual sidecar API. Listing and detail show the
-  union of the manifest and the files on disk (including RAW-only stems);
-  `hasRaw` also reflects a declared but unreceived RAW.
-- **PUT S/files/{name}?offset=N** — raw `application/octet-stream` bytes from
-  byte offset `N` (default 0); a request may send just a prefix of the remaining
-  bytes. A file is limited to 1 GiB and cannot exceed its declared size. The
-  response is one file status (200). When all bytes are staged, the server
-  verifies SHA-256, applies the original mtime and atomically moves the file
-  into the inbox without replacing another file. For `present`, send an empty
-  body to verify the existing file; matching content is already done.
-  **Same-stem collision policy:** within a session, at most one JPG and at most
-  one RAW may share a stem (case-insensitive). Uploading or committing a file
-  when a different file with the same stem and kind (JPG or RAW) already exists
-  in the session fails with 409, and status never reports a file `complete`
-  while another same-stem file of the same kind is present.
-
-Errors use the §3 JSON format: 400 invalid input, 401 bad token, 404 unknown
-session/photo/file (or unsupported route), 409 stale offset, concurrent upload,
-or same-stem/same-name collision (re-read status before retrying), 413 size
-limit, 422 SHA-256 mismatch (partial is discarded; retry from zero), and 500
-storage or symlink-safety failure. After interruption, GET status (or repeat
-the manifest PUT) and continue from the reported offset.
-
-A date the server answers with `"finalized": true` is skipped for the rest of
-that pass and is not a sync error: every other date still syncs and the pass
-still succeeds. §8 already moved the photos it knew about, and the skip also
-covers photos ingested into that date on the Mac afterwards — they are not
-uploaded either, so re-import them under a new date.
-
-`GET /api/sessions/{date}` for a finalized date is a plain 404 (§8), not one of
-these 409s, so a Finalize that lands in the middle of a pass can fail that one
-pass; the next pass skips the date.
-
-For each date the Mac sends all previews, then all JPGs, then RAWs (including
-unpaired RAW-only stems). For RAW-only photos, the Mac renders and uploads a
-preview from the RAW's embedded JPEG (via the same image core the server uses);
-if that RAW has no usable embedded JPEG, no preview is uploaded and the RAW
-original is still synced (its preview route answers 404). Sending them first
-means a phone can cull the date while the originals are still uploading; the
-server can also render a preview itself once a source file has arrived, from
-the same core, byte for byte the same. Before RAWs it re-reads the reject set
-and skips RAWs rejected on either device (including rejected RAW-only stems),
-and checks again on subsequent passes. It also reconciles decisions and
-rotations with the server on every pass (next subsection). Unrejecting a photo
-makes its RAW eligible again; rejecting one never deletes an already-uploaded
-RAW. A RAW skipped this
-way stays declared and never arrives, so the server's Finalize does not wait for
-the RAW of a photo its own sidecar has decided `reject` (§8). Sessions with
-same-stem same-kind duplicates fail the pass rather than reporting "Up to
-date"; entries that are not syncable photos never fail it, they block that
-session's wipe claim (below) and are counted in the status line.
-
-### Decisions travel both ways
-
-`decision`, `rotation`, `crop` and `tilt` are shared state, not upload
-bookkeeping: the phone culls and edits against the server's sidecar, the Mac
-against its own, and each pass reconciles the two. There is no queue on either
-side. Per date, after the manifest `PUT` (so the server session exists) and
-**before** any RAW is sent:
-
-1. **Pull** — `GET /api/sessions/{date}` names a stamp for every field (§3).
-   Every field whose server stamp is newer than the Mac's is written into the
-   Mac sidecar through the same locked read→merge→write the embedded API uses
-   (the `SessionStore` merge), so an open session reloads through its sidecar
-   watch and a closed one through the sidebar. A crop arrives as the rect the
-   phone stored (already clamped by the server, §3) and a tilt as the stored
-   degrees, so both sides hold byte-identical values.
-2. **Push** — every field whose Mac stamp is newer goes out as
-   `POST /api/sessions/{date}/changes` with `at` set to that stamp, at most
-   1,000 changes per request (fields and stems counted together).
-
-Because the whole state is compared every pass and both stores merge by stamp,
-the "offline queue" needs nothing special: edits made while the server was
-unreachable are simply newer local stamps, and the first reachable pass pushes
-them. Repeating a pass is free — nothing is written on either side when the two
-agree, so no Mac sidecar rewrite and no server `rev` change.
-
-The host clamps `at` to its own now + 60 s (§3), so a Mac clock running ahead
-would otherwise keep a higher stamp than the server and re-send the same field
-forever — and every replay re-stamps it near a minute into the future, where a
-phone's own writes cannot win until real time catches up. After a push the Mac
-therefore adopts the host's stamp for each field the host reports back with the
-value it sent (the `stamps` in the response body). The adoption applies to the
-sidecar **and** to the session the app has open: if only the file were lowered,
-the open session's next save would write its pre-clamp stamp back and the field
-would be pushed again. A field the owner edited between the push and the
-adoption keeps its newer local stamp — adoption only replaces the stamp that
-was actually pushed, never a later one — and the next pass sends it. A field
-that comes back with a *different* value was overruled by a newer write on the
-other side; that stamp wins and is pulled like any other. Interleaved edits
-therefore converge on both hosts by the §2 rule alone.
-
-This assumes the two clocks agree within that 60 s window, in the direction the
-clamp covers: a Mac up to a minute ahead of the host still gets its stamps to
-stick. If the Mac's clock is **behind** by more than the window, a host stamp
-can sit further in the future than any later local edit can reach, so that edit
-would lose the next merge and look undone. A host stamp more than 65 s ahead of
-the Mac's clock is therefore never pulled: the date fails that pass with a
-clock-skew message naming it, nothing is written, and fixing the clock and
-syncing again applies the same pull.
-
-The pull happens before the RAW pass and before the wipe claim is computed, so
-a reject made on the phone is already in the Mac sidecar when this same pass
-decides which RAWs it still has to upload and whether the session is safe to
-wipe. It also means a phone-side crop or tilt is in the Mac sidecar before the
-server's Finalize can render it (§8). Stems the Mac does not have locally are
-ignored, never created, and `last_index` is never sent or applied in this
-direction. Fields stamped 0 on both sides — values written before this contract had stamps, for example by the
-Go app — are never "newer", so they do not converge on their own; decide the
-photo once on either side to stamp it. The same holds for an identical stamp
-carrying different values: the §2 merge keeps the value already on disk and
-neither side is newer, so that field does not converge either — re-decide the
-photo on either side to stamp it again. A date the host refuses (a server-side
-Finalize moved it, §8, for example) is skipped for that pass and is not a sync
-error: every other date still syncs and the pass still succeeds, and every
-later pass skips it the same way until the Mac's own copy of the date is
-finalized or removed. Whichever write reaches the refusal first — the manifest
-`PUT` before this reconcile or the `POST …/changes` inside it — ends that
-date's pass the same way. Against an older server that accepts only `decision`
-and `rotation` (400 on `crop`/`tilt`), the Mac falls back for that pass to
-pushing `decision` and `rotation` alone so those fields still converge until
-the server is upgraded.
-
-### Per-file state and “safe to wipe”
-
-A pass is the only source of truth about the server, and only for the moment
-the server answered. For each date the Mac uses a fresh server answer from that
-same pass: the manifest `PUT` response, or — when anything was uploaded — a
-`GET S` after the uploads, since the Mac's own bookkeeping proves nothing about
-the server's disk. Nothing about that answer is persisted; the neighbouring
-`<date>.json` holds only the source stamps and SHA-256 values used to resume
-uploads and to skip re-hashing.
-
-A session is **safe to wipe** — the card may be reused — when every file the
-sync would upload for it is server-verified, i.e. two copies exist: the Mac
-original (immutable after ingest) and the server's verified copy, **and** the
-session folder holds nothing the sync cannot upload. In detail:
-
-- Required: every JPG, plus every RAW except the RAW of a photo decided reject.
-  The reject set is read fresh in the same pass from both sides — the Mac
-  sidecar and `GET /api/sessions/{date}` — so un-rejecting on either device
-  makes the RAW required again immediately, even if this pass already decided
-  to skip it. Undecided photos count in full; a file the Mac has not declared
-  yet is unverified; a session with nothing to upload never claims it.
-- Blocking: anything `missing`, `partial`, `present` or absent from the
-  server's answer, and any entry the uploader would not send at all — a
-  non-dot file that is not one of the session's JPG/RAW photos (e.g. a copied-in
-  `CLIP.MOV` or `.XMP`), or a non-dot subfolder. Dot-prefixed entries (the
-  sidecar, `.DS_Store`) never count. The Settings list names the reason
-  (“1 file sync can’t upload”). The uploader's own scope is unchanged: it still
-  sends only the configured JPG/RAW extensions.
-
-The badge is shown only while that answer is **fresh** (2 minutes): a pass
-older than that is treated as unknown, never as safe. The uploader passes
-every 30 s, so a running uploader is always well inside the bound; the bound is
-the backstop for a pass that stalled, a machine that slept, or a change nobody
-could observe yet. Statuses are withheld — the shield disappears — whenever the
-premise of the last pass changes:
-
-- any decision or edit write in the Mac app (mark, clear, crop, tilt, rotation,
-  undo, redo);
-- a phone-side write the app merges into the open session;
-- ingest, RAW pair repair, Finalize and empty-session cleanup (they change what
-  the session folders hold);
-- a failed or cancelled pass, a new or removed connection, and Disconnect.
-
-A file copied into a session folder outside Ingest is not seen until a pass
-runs — and a pass reads the folder again as it finishes, so a copy that lands
-while it runs is counted and blocks instead of being invisible to the claim.
-A decision changed on the server (a phone talking to a home-server host) is
-pulled into the Mac sidecar at the start of the pass (see above), and the pass
-re-reads the reject set on both sides at its end even when no RAW is pending.
-What lands after the badge is shown waits for the next pass,
-and the freshness bound limits how long that answer can stand.
-
-The session list marks safe-to-wipe sessions with a shield, and Settings →
-Server sync lists each session's verified / required file count plus when it
-was checked (“checked 12 s ago”). Both come from the most recent successful
-pass and clear when a pass fails, because the server's state is then unknown.
-
-**No eviction.** Nothing on the Mac deletes or moves an original. Freeing space
-by removing server-verified originals is deferred to server-side Finalize
-(Wave 4), which will move them to the macOS Trash once the server holds its own
-verified copy.
-
-### Edited keepers travel through the server
-
-A home-server owner finalizes on the server, which renders edited keepers
-itself from its own sidecar at Finalize time (§8) using the portable image core
-(`image-core`). Crop, tilt and rotation reach it through the same
-`POST …/changes` reconcile above (§3), so the sidecar the server finalizes is
-the authoritative edit set — a phone edit made after the last Mac pass is
-rendered too. In the archive, a RAW-backed edited keeper's JPG is replaced by
-that render and its uncropped original goes to `trash/<date>/` (§8), while a
-JPG-only keeper keeps its original in the archive because nothing backs up a
-replacement. In Immich (§9), the edited JPEG goes up in place of that photo's
-JPG under the original JPG's name, so the photo is exactly two assets (edited
-JPG + RAW) and never a second JPG.
-
-The Mac renders and uploads no edits: `image-core` writes byte-identical bytes
-on macOS and Linux, so a second render on the Mac would only be a copy of what
-the server makes anyway. A pass therefore sends previews, decisions and
-originals only, and its progress text never mentions edits. The server's render
-is derived data like a preview: a render that fails is logged and that keeper's
-archived JPG uploads to Immich without an edit, and a render is never a reason
-to fail a Finalize or withhold the safe-to-wipe badge — the badge's required
-files are the session's JPGs and RAWs only.
-
-The server stores manifests, per-file lock files, partials and verification
-records under `<parent of inbox>/.photocull-incoming/<date>/` on the same
-filesystem as the inbox. Only verified originals reach `inbox/<date>/`,
-alongside the regular sidecar. Previews use `.photocull-previews/` as before,
-and the server's own Finalize renders edited keepers into
-`.photocull-edits/<date>/<STEM>-edit.jpg` (§8). Both reads and writes refuse
-symlinked `.photocull-incoming/`, `.photocull-previews/` or
-`.photocull-edits/` directories (and their date subfolders or files).
-Interrupted or abandoned partials (`.part`) under `.photocull-incoming/` persist
-until a server-side Finalize (§8) empties that date's staging folder; they are
-safe to delete manually when no upload is running. Per-file `.lock` files are
-never unlinked (a retry must contend on the same inode), so a synced date keeps
-an otherwise empty staging folder holding only those locks — inert, because the
-date's finalized marker outlives it.
-Mac checksum bookkeeping lives in `<parent of inbox>/.photocull-sync/`, outside
-all session folders, and is not a substitute for checking the server's status.
-
-`<parent of inbox>/.photocull-finalized/<date>` is the durable record that a
-server-side Finalize moved that date (§8). It is one small JSON file, written as
-soon as the last photo has moved — before the session folder, its sidecar and
-the staging folder go — and it is what makes the 409 above outlive both the
-session folder and a restart. Its folder is flushed after the write, so the
-record survives a power cut with the move. Deleting it puts the date back on the
-uploader's list; recreate it only if you know the archived copy can take another
-pass. If `archive/<date>/` exists but `.photocull-finalized/<date>` does not (a
-crash between the last move and the marker), recreate the marker by hand before
-the Mac syncs again.
+**API v2 is the only upload path.** A client declares a session with its own id
+(`POST /api/uploads/sessions`), streams each file with a resumable offset
+(`PUT /api/uploads/sessions/{id}/files/{name}?offset=N`), and can push previews
+ahead of originals (`PUT /api/uploads/sessions/{id}/previews/{stem}`). Bytes
+stage in `.photocull/staging/`, the final byte verifies SHA-256, applies the
+declared mtime, and moves the file into `inbox/<session-folder>/`; the store's
+per-photo slot states are the progress a client resumes from. The contract is
+[ARCHITECTURE.md](ARCHITECTURE.md) §3.2 and [HOME-SERVER.md](HOME-SERVER.md) §7.1.
 
 ## 8. Server-side Finalize
 
@@ -544,9 +280,9 @@ A `photocull-serve` host runs the plain-file part itself, so a session can be
 finalized next to the photos and their decisions: keepers into the archive,
 rejects into a trash folder of its own.
 
-### POST /api/sessions/{date}/finalize
-Only hosts that register it have it — `photocull-serve`, like §7 — so on the
-Mac's embedded API the path is an ordinary 404. Those hosts say so in
+### POST /api/sessions/{id}/finalize
+Only hosts that register it have it — `photocull-serve` — so on the Mac's
+embedded API the path is an ordinary 404. Those hosts say so in
 `GET /api/health` with `"finalize": true` (§3).
 
 The PWA offers it as **Finalize…** in a session's culling view, only when health
@@ -566,22 +302,21 @@ nothing:
 
 - 404: not a session folder of this host (including one that vanished while the
   request was in flight).
-- 409 `still arriving`: the date has a §7 manifest and at least one declared
-  file is not `complete` yet (still missing, partial, or unverified). The body
-  names the count. Finalizing now would move a subset and delete the sidecar's
-  decisions for the rest, so finish the upload pass first. One declaration is
-  exempt: the RAW of a photo the session's own sidecar has decided `reject` at
-  finalize time, read from the same in-lock snapshot the moves are planned
-  from. §7 never uploads that RAW — the Mac keeps the original — so waiting for
-  it would refuse the date forever. The exemption covers the RAW only: a
-  declared JPG of a rejected photo must still be `complete` (it goes to
-  `trash/<date>/`), as must the RAW of a keep or undecided photo. A partially
-  staged RAW of a rejected photo is not required either; the leftover partial
-  leaves with the rest of that date's staging folder after the move.
+- 409 `still arriving`: at least one file the session declared is not
+  `complete` in `.photocull/state.db` yet (still missing or partial). The body
+  names the count. Finalizing now would move a subset and lose the rest, so
+  finish the upload first. One declaration is exempt: the RAW of a photo the
+  session's own sidecar has decided `reject` at finalize time, read from the
+  same in-lock snapshot the moves are planned from. A client never uploads that
+  RAW — it keeps the original — so waiting for it would refuse the session
+  forever. The exemption covers the RAW only: a declared JPG of a rejected photo
+  must still be `complete` (it goes to `trash/<folder>/`), as must the RAW of a
+  keep or undecided photo. A partially staged RAW of a rejected photo is not
+  required either; the leftover partial is inert under `.photocull/staging/`.
 - 409 `undecided`: at least one photo in the session is still **undecided**; the
   body names the count. The photo set is the one every other route serves: the
-  files on disk (orphan RAWs included) unioned with the manifest's declarations,
-  so a RAW-only stem counts like any other. This is stricter than the Mac, which
+  store's photo rows, which the disk scan keeps true (orphan RAWs included), so
+  a RAW-only stem counts like any other. This is stricter than the Mac, which
   treats undecided as keep: a phone-driven Finalize must not archive photos the
   owner never looked at.
 - 409 `collision`: a destination name is already taken in `archive/<date>/`, or
@@ -602,20 +337,19 @@ fail safely with a 500 and its recovery record: the exclusive rename never
 replaces a file, and nothing is ever renamed around it.
 
 The response is the summary (`GET /api/sessions` shape) of what Finalize moved —
-the whole session, because a date with a manifest only finalizes once every
-declared file it still requires has arrived: `keep` + `reject` = `total`,
-`undecided` 0, `status` `complete`.
-The counts come from the photo set the other routes serve, so a rejected photo
-counts once even when nothing but its declaration is left — a rejected RAW-only
-stem whose RAW never arrived has no file to move and is still a `reject`, exactly
-as `GET /api/sessions` lists it.
-Then the date is recorded as finalized (§7's
-`.photocull-finalized/<date>` marker, written as soon as the last photo has moved
-and before the session folder, its sidecar and the staging folder go; a crash in
-that window leaves `archive/<date>/` without a marker, and §7 says how to
-recreate it), so later uploads for it are a 409 with `"finalized": true` instead
-of recreating the session. The session folder is normally gone afterwards, so the
-date no longer appears in `GET /api/sessions`.
+the whole session, which only finalizes once every declared file it still
+requires has arrived: `keep` + `reject` = `total`, `undecided` 0, `status`
+`complete`.
+The counts describe what actually moved: a photo is counted once when at least
+one of its files is on disk, whatever its decision. A rejected photo whose RAW
+was never uploaded still counts as a `reject` when its JPG landed (and only that
+JPG goes to the trash); a stem with no file at all has nothing to move and is
+not counted.
+Then the session is recorded `finalized` in `.photocull/state.db` in the same
+transaction that marks its Immich rows `pending`, so a later upload or edit for
+it is a `410` instead of a session recreated from a stale client. The session
+folder is normally gone afterwards, so the session no longer appears in
+`GET /api/sessions`.
 
 A session folder kept for foreign files (step below) is the exception: it still
 exists, holds none of the finalized photos, and is therefore listed again — as
@@ -634,11 +368,10 @@ What moves, where, and with what guarantees:
   decision (`CORE-SPEC.md` §7), while the server sends a RAW-only stem decided
   `reject` to its trash like any other reject. A rejects-only date therefore
   leaves an empty `archive/<date>/` behind. `<data root>` is the inbox's parent,
-  exactly like `.photocull-incoming/` and `.photocull-previews/`, so DEV writes
-  under the dev root.
+  exactly like `.photocull/`, so DEV writes under the dev root.
 - **An edited keeper's JPG (with a RAW)** is rendered by the server's Finalize
   itself from the authoritative sidecar (crop, tilt and rotation shared through
-  §3/§7) using the portable image core (`ImagePipeline.export`, `requireMetadata:
+  §3) using the portable image core (`ImagePipeline.export`, `requireMetadata:
   true`, byte-identical to the Mac — `CORE-SPEC.md` §7/§8). The render is staged
   inside Finalize's claims folder, exclusive-renamed into `archive/<date>/`
   under the original JPG's name with the original's EXIF (Orientation 1, updated
@@ -655,12 +388,10 @@ What moves, where, and with what guarantees:
   A session left with anything besides its sidecar is retained, not deleted.
 - The emptied session folder and its sidecar are removed the way the Mac does
   it, so nothing but the photos is archived.
-- `<parent of inbox>/.photocull-incoming/<date>/` — manifest, partials,
-  receipts — is emptied once the move succeeded, which is where §7's leftover
-  partials go; its per-file `.lock` files stay, as §7 explains.
-  `.photocull-previews/<date>/` is dropped too: previews are disposable. Both
-  cleanups are best effort; a leftover folder is inert and safe to delete
-  manually. `.photocull-edits/<date>/` is kept only while the §9 hand-off still
+- `.photocull/previews/<session-folder>/` is dropped once the move succeeded:
+  previews are disposable. The cleanup is best effort; a leftover folder is
+  inert and safe to delete manually. Upload staging under `.photocull/staging/`
+  belongs to the sessions still arriving and is never touched here. `.photocull-edits/<date>/` is kept only while the §9 hand-off still
   has to upload it: the hand-off removes it after every asset of the date was
   confirmed or the date was dropped, and a host with no hand-off deletes it here.
   It is derived data either way — losing it costs the edited copy, never a photo.
@@ -751,7 +482,7 @@ reader on Linux, and Immich re-reads the original's metadata anyway.
 
 A keeper the owner cropped, tilted or rotated (on the Mac or on the phone)
 carries a rendered edit, and that render is uploaded **in the place of the
-keeper's JPG** (§7/§8):
+keeper's JPG** (§8/§9):
 `<data root>/.photocull-edits/<date>/<STEM>-edit.jpg` — rendered and named by
 the server's Finalize from its authoritative sidecar — goes up under the
 archived JPG's own name (`IMG_0001.JPG`), with the photo's
@@ -780,7 +511,7 @@ the owner edited away. The edit folder is never read for rejects, and `trash/` i
 never read at all. An empty archive folder (a rejects-only date) has nothing to
 send, completes at once and drops that date's edits.
 
-**Rendered-edit cleanup.** Edits are derived data (§7): a date's
+**Rendered-edit cleanup.** Edits are derived data (§8): a date's
 `.photocull-edits/<date>/` is removed once every asset of the session was
 confirmed (`created` or `duplicate`), and when a date is dropped as terminal —
 nothing will retry it. A photo whose render was replaced by its archived JPG has
@@ -794,8 +525,8 @@ because the retry still has to upload them. The archive copy is never touched.
 **Durable queue.** Pending dates are records under
 `<data root>/.photocull-immich/pending/<date>` (a tiny JSON with the queue
 time), written atomically and refusing a symlinked folder, like
-`.photocull-finalized/`. A record is removed when every file of that date was
-confirmed `created` or `duplicate`. Pending dates are resumed once at startup,
+`.photocull/`. A record is removed when every file of that date was confirmed
+`created` or `duplicate`. Pending dates are resumed once at startup,
 so a restart or a container stop never loses a date.
 
 The queue's own folders are opened at startup through the same real-directory
@@ -927,8 +658,8 @@ it — into
 
     <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
 
-That dot-folder is beside `.photocull-previews/` and `.photocull-incoming/`,
-never inside the inbox, archive or dump, and derives from the already
+That dot-folder is beside `.photocull/previews/`, never inside the inbox,
+archive or dump, and derives from the already
 mode-scoped config, so a DEV run can only write inside the dev library. There is
 no config key. Rendering runs off the main actor, between the confirmation and
 Finalize itself, and it is not a silent wait: the main window's Finalize toast
@@ -1023,10 +754,9 @@ the single owner of the Finalize → Immich hand-off (§9), so the Mac section i
 disabled with a one-line explanation and the upload path refuses — including for
 a pass that is already running, which stops before its next file. Configure the
 hand-off on the server (§6) and the Mac's section stays off. Edited keepers
-still reach Immich on that setup: the Server sync pass renders them on the Mac,
-uploads them to the server, and the server's Finalize hands them on with the
-originals (§7 "Edited keepers travel through the server"). The Mac's own render
-cache is used either way; only the uploader differs.
+still reach Immich on that setup: the server's Finalize renders them next to the
+photos (§8) and its uploader hands them on in place of the archived JPG (§9).
+The Mac never renders for Immich in Home Server mode.
 
 **Follow-up: stacks.** Immich v3 has no automatic RAW+JPG stacking, and the
 client does not return asset ids, so the Mac hand-off uploads a capture's JPG

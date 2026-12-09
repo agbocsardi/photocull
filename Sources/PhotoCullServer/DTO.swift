@@ -1,6 +1,6 @@
 import Foundation
 
-// Wire types for HTTP API v1 as specified in docs/REMOTE-CULL.md §3.
+// Wire types for HTTP API v2: docs/ARCHITECTURE.md §3 and docs/REMOTE-CULL.md §3.
 // Field names, value ranges and null-ness are part of that contract: do not
 // rename a property without changing the contract and the PWA together.
 
@@ -76,21 +76,20 @@ public struct ImmichRetryResponse: Codable, Sendable, Equatable {
 /// Body of `GET /api/health`.
 public struct HealthResponse: Codable, Sendable, Equatable {
     public var ok: Bool
-    /// The API generation this host serves (docs/ARCHITECTURE.md §3.1): `2`
-    /// since the session-id routes, while the legacy `/api/sync` routes stay
-    /// registered for `photocull-serve` until Slice 5.
+    /// The API generation this host serves (docs/ARCHITECTURE.md §3.1): `2`,
+    /// the session-id routes and the v2 upload protocol.
     public var api: Int
     public var name: String
-    /// The host's library mode: `dev`, `real` or `fixture` (§7: an uploader
-    /// only syncs to a host in its own mode).
+    /// The host's library mode: `dev`, `real` or `fixture` (an uploader only
+    /// sends to a host in its own mode).
     public var mode: String
-    /// Whether `/api/sync` upload routes exist on this host.
+    /// Whether the v2 `/api/uploads` routes exist on this host.
     public var upload: Bool
     /// Optional and additive: absent unless the host has the Immich hand-off
     /// configured, so a client that does not know it sees the old body.
     public var immich: ImmichHealth?
     /// Optional and additive: `true` only on a host that registers
-    /// `POST /api/sessions/{date}/finalize` (§8); absent everywhere else, so the
+    /// `POST /api/sessions/{id}/finalize` (§8); absent everywhere else, so the
     /// Mac's embedded API keeps its old body and the PWA hides Finalize there.
     public var finalize: Bool?
 
@@ -103,35 +102,6 @@ public struct HealthResponse: Codable, Sendable, Equatable {
         self.upload = upload
         self.immich = immich
         self.finalize = finalize
-    }
-}
-
-/// One original in a sync status (docs/REMOTE-CULL.md §7).
-public struct SyncFileStatus: Codable, Sendable, Equatable {
-    /// `missing`, `partial`, `complete` or `present`.
-    public var state: String
-    public var name: String
-    /// Bytes the host holds: the offset the next upload of this file starts at.
-    public var received: Int64
-
-    public init(name: String, state: String, received: Int64) {
-        self.name = name
-        self.state = state
-        self.received = received
-    }
-}
-
-/// Body of `GET /api/sync/sessions/{date}` and `PUT …/manifest`.
-public struct SyncStatusResponse: Codable, Sendable, Equatable {
-    public var date: String
-    /// Stems whose stored preview matches the manifest's preview source.
-    public var previews: [String]
-    public var files: [SyncFileStatus]
-
-    public init(date: String, previews: [String], files: [SyncFileStatus]) {
-        self.date = date
-        self.previews = previews
-        self.files = files
     }
 }
 

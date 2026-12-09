@@ -108,7 +108,7 @@ public enum LegacyImmichQueue {
     @discardableResult
     public static func requeueArchiveDate(cfg: PCConfig, date: String,
                                           log: (String) -> Void = { _ in }) throws -> Int {
-        guard SyncStore.validDate(date), date != "undated" else {
+        guard WireValidation.validDate(date), date != "undated" else {
             throw RequeueError.invalidDate(date)
         }
         let archive = PCConfig.expandHome(cfg.paths.archive)
@@ -182,7 +182,7 @@ public enum LegacyImmichQueue {
     /// `YYYY-MM-DD` record files in a pinned, real folder. A symlinked folder, a
     /// symlinked record, a subfolder or anything else is not a record.
     private static func dateRecords(in folder: URL) -> [String] {
-        regularFileNames(in: folder).filter { SyncStore.validDate($0) }
+        regularFileNames(in: folder).filter { WireValidation.validDate($0) }
     }
 
     /// Directly contained regular, non-symlink files of a real directory, sorted.

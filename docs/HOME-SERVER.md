@@ -68,13 +68,15 @@ $PHOTOCULL_DATA/
   dump/                                    # Mac-only, stays empty here
   .photocull/
     state.db                               # sessions, photos, decisions, Immich queue
+    previews/<session-folder>/             # 2048 px preview cache (disposable)
     staging/                               # bytes of an upload still arriving
     immich-tmp/                            # Immich render/multipart spool, wiped at start
     immich.lock                            # flock: one uploader per library root
-  .photocull-previews/<session-folder>/    # 2048 px preview cache
-  .photocull-incoming/<session-folder>/    # staging for the legacy /api/sync routes (§7)
-  .photocull-finalized/<session-folder>    # one record per finalized folder
 ```
+
+A `.photocull-previews/` folder beside the inbox is an older install's preview
+cache. It is never read any more and can be deleted; the startup log says so
+once.
 
 A session is addressed by an opaque id its client chooses when it declares the
 upload (§7), and that id is also the `inbox/`, `archive/` and `trash/` folder
@@ -178,21 +180,19 @@ https://<magicdns>:8443/#token=<token>
 
 The PWA stores the token and removes the fragment from the address bar.
 
-## 7. Clients: the phone PWA, and the Mac until Slice 4
+## 7. Clients: the phone PWA and the Mac
 
 The **phone PWA** the server serves at `/` is a full client: it lists sessions by
 id, culls, and (on a host whose `/api/health` says `"finalize": true`) finalizes,
 all over the routes below.
 
-The **Mac app** is not on this API yet. Its Settings → Server sync still uses the
-legacy date-addressed `/api/sync/sessions/{date}` routes (manifest, previews,
-files) and it still reads and writes a session's `.photocull.json`; the server
-keeps registering those routes for it, and a date Finalize recorded in
-`.photocull-finalized/<session-folder>` makes the Mac's later upload passes skip
-it. `/api/health` now reports `"api": 2`; the legacy client accepts any
-generation ≥ 1, because the routes it calls are still there and `"upload"` is
-what really says whether they are. Moving the Mac onto the session-id API is
-Slice 4 of [ARCHITECTURE.md](ARCHITECTURE.md).
+The **Mac app** in Home Server mode is a client of the same API: it declares its
+session over `POST /api/uploads/sessions`, uploads the files, and posts its
+decisions to `/api/sessions/{id}/changes`. The legacy date-addressed `/api/sync`
+protocol (manifest, previews, file staging) was deleted in Slice 5c together with
+the Mac client that called it: **API v2 is the only upload path**, and a request
+to `/api/sync/sessions` is a `404`. `/api/health` reports `"api": 2`; `"upload"`
+says whether this host accepts a library at all.
 
 ### 7.1 Upload a session (the v2 routes)
 
@@ -240,10 +240,9 @@ RAW-only stem included) to `trash/<session-folder>/`, and the emptied session
 folder with its `.photocull.json` goes away along with that session's preview
 cache. The response is the
 session's summary (`status: finalized`, the `keep`/`reject` counts) and the
-session leaves every list; its detail route then answers `410`. The folder is
-recorded in `.photocull-finalized/` as soon as the last photo has moved, so the
-legacy Mac upload passes skip it instead of recreating the session it just
-emptied.
+session leaves every list; its detail route then answers `410`. Any later write
+for that session is a `410` too, so nothing recreates the session Finalize just
+emptied — the store's `finalized` row is the record, not a marker file.
 
 An **edited keeper with a RAW** (cropped, tilted or rotated in the session's
 authoritative state — from the Mac or the phone) is rendered by the server
@@ -298,12 +297,6 @@ A startup refusal (missing marker, bad token file) is permanent, so with
 
 Still pending (later phases of [ARCHITECTURE.md](ARCHITECTURE.md)):
 
-- The Mac app is still a legacy date-addressed `/api/sync` client (§7); only the
-  phone PWA speaks the session-id API.
-- Previews and the legacy upload staging still live in `.photocull-previews/`
-  and `.photocull-incoming/` beside the inbox rather than under `.photocull/`
-  ([§2.1](ARCHITECTURE.md#21-on-disk-layout)); consolidating them is a migration
-  scheduled with the deletion of the legacy routes in Slice 5.
 - Mac cache eviction (sessions the server has verified are marked “safe to
   wipe”; the Mac keeps every original until eviction ships), RAW+JPG stacking in
   Immich, and deleting PhotoCull's archived copy once Immich confirmed it.

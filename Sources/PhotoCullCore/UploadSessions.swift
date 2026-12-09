@@ -625,7 +625,7 @@ public enum LibraryUploads {
     /// cannot be staged or applied.
     private static func validated(_ manifest: UploadManifest, jpgExtensions: Set<String>,
                                   rawExtensions: Set<String>) throws -> UploadManifest {
-        guard isPlainComponent(manifest.id) else {
+        guard WireValidation.plainComponent(manifest.id) else {
             throw UploadError.invalidDeclaration("session id \(manifest.id) is not a folder name")
         }
         guard manifest.date == "undated" || LibraryStore.date(forInboxFolder: manifest.date) == manifest.date else {
@@ -666,7 +666,7 @@ public enum LibraryUploads {
 
     private static func validate(_ file: UploadFile, slot: UploadSlot, stem: String,
                                  extensions: Set<String>) throws {
-        guard isPlainComponent(file.name) else {
+        guard WireValidation.plainComponent(file.name) else {
             throw UploadError.invalidDeclaration("file name \(file.name) is not a plain file name")
         }
         let nameStem = (file.name as NSString).deletingPathExtension.uppercased()
@@ -693,19 +693,6 @@ public enum LibraryUploads {
         }
     }
 
-    /// A single path component that a plain name can hold: no separators, no
-    /// NUL or control bytes, no leading dot (dot entries are never photo files),
-    /// at most 255 UTF-8 bytes.
-    static func isPlainComponent(_ value: String) -> Bool {
-        let bytes = value.utf8
-        return !bytes.isEmpty
-            && bytes.first != UInt8(ascii: ".")
-            && !bytes.contains(UInt8(ascii: "/"))
-            && !bytes.contains(UInt8(ascii: "\\"))
-            && !bytes.contains(0)
-            && bytes.count <= 255
-            && !bytes.contains(where: { $0 < 0x20 || $0 == 0x7f })
-    }
 }
 
 // MARK: - Slot access

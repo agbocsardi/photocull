@@ -563,11 +563,13 @@ func suiteUploadRoutes() throws {
                 body: Data("not a JPEG".utf8))
             checkEqual(status(notJPEG), 400, "a preview that is not a JPEG is 400")
 
-            // The cache lives outside the inbox, keyed by the session folder.
-            let cached = root.appendingPathComponent(".photocull-previews")
+            // The cache lives under the library's own state folder, outside the
+            // inbox, keyed by the session folder.
+            let cached = root.appendingPathComponent(".photocull")
+                .appendingPathComponent("previews")
                 .appendingPathComponent("shoot-6").appendingPathComponent("DSCF6000.jpg")
             check(FileManager.default.fileExists(atPath: cached.path),
-                  "the preview is cached outside the inbox, keyed by the session folder")
+                  "the preview is cached under .photocull/previews, keyed by the session folder")
         }
     }
 
@@ -609,6 +611,10 @@ func suiteUploadRoutes() throws {
             let health = try response.decode(HealthResponse.self)
             checkEqual(health.api, 2, "health reports the API generation (docs/ARCHITECTURE.md §3.1)")
             check(health.upload, "a host with upload routes advertises upload: true")
+            // The legacy date-addressed upload protocol is deleted: the host
+            // that used to register `/api/sync/*` now answers 404 there.
+            let legacy = try await server.client.request("GET", "/api/sync/sessions/2026-04-05")
+            checkEqual(status(legacy), 404, "the retired /api/sync routes answer 404")
             check(["dev", "real", "fixture"].contains(health.mode),
                   "health reports the library mode")
         }
@@ -619,6 +625,8 @@ func suiteUploadRoutes() throws {
             check(!health.upload, "the embedded host advertises upload: false")
             let upload = try await server.client.request("GET", "/api/uploads/sessions/x")
             checkEqual(status(upload), 404, "the embedded host has no upload status route")
+            let legacySync = try await server.client.request("GET", "/api/sync/sessions/x")
+            checkEqual(status(legacySync), 404, "the legacy /api/sync routes are gone")
         }
     }
 }
