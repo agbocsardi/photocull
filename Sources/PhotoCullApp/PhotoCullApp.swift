@@ -317,40 +317,68 @@ enum RemoteCullWiring {
 @MainActor
 enum MacImmich {
     private static var uploader: ImmichUploader?
-    /// What the running uploader serves, so an unchanged target is not restarted
-    /// (a restart would drop the root lock and any in-flight transfer).
-    private static var current: (root: URL, origin: URL)?
-    static var isRunning: Bool { uploader != nil }
+    /// What the running or starting uploader serves, so an unchanged target is
+    /// not restarted (a restart would drop the root lock and any in-flight transfer).
+    private static var current: (root: URL, origin: URL, apiKey: String)?
+    private static var starting = false
+    private static var kickPending = false
+    private static var generation: UInt64 = 0
+    /// True when an uploader is running or starting for a valid target.
+    static var isRunning: Bool { uploader != nil || starting }
 
     /// Start, replace or stop the uploader for `libraryRoot`, depending on what
     /// the owner has configured now. One uploader per root: a finalize stages
-    /// `immich_queue` rows only when this one runs, and its root lock is what
-    /// keeps a Home Server from claiming the same queue.
+    /// `immich_queue` rows only when this one is active, and its root lock is
+    /// what keeps a Home Server from claiming the same queue.
     static func update(libraryRoot: URL?, target: (origin: URL, apiKey: String)?,
                        server: CullServerHost) {
         guard let libraryRoot, let target else {
             stop()
             return
         }
-        if uploader != nil, let current, current.root.path == libraryRoot.path,
-           current.origin == target.origin {
+        if (uploader != nil || starting), let current,
+           current.root.path == libraryRoot.path,
+           current.origin == target.origin,
+           current.apiKey == target.apiKey {
             return
         }
+        generation &+= 1
+        let myGen = generation
         let previous = uploader
         uploader = nil
-        current = nil
+        current = (libraryRoot, target.origin, target.apiKey)
+        starting = true
+        kickPending = false
         Task { @MainActor in
             if let previous { await previous.stop() }
+            guard myGen == generation else { return }
             let bus = await server.events
+            guard myGen == generation else { return }
             do {
                 let made = try ImmichUploader(
                     root: libraryRoot, origin: target.origin, apiKey: target.apiKey,
                     mode: LibraryMode.current, events: bus,
                     log: { @Sendable message in RemoteCullWiring.log(message) })
+                guard myGen == generation else {
+                    await made.stop()
+                    return
+                }
                 await made.start()
+                guard myGen == generation else {
+                    await made.stop()
+                    return
+                }
                 uploader = made
-                current = (libraryRoot, target.origin)
+                starting = false
+                if kickPending {
+                    kickPending = false
+                    await made.kick()
+                }
             } catch {
+                if myGen == generation {
+                    starting = false
+                    current = nil
+                }
                 RemoteCullWiring.log("immich: \(error)")
             }
         }
@@ -359,21 +387,30 @@ enum MacImmich {
     /// A finalize committed fresh rows: upload them now rather than after the
     /// worker's backoff.
     static func kick() {
-        guard let uploader else { return }
-        Task { await uploader.kick() }
+        if let uploader {
+            Task { await uploader.kick() }
+        } else if starting {
+            kickPending = true
+        }
     }
 
     static func stop() {
+        generation &+= 1
         let previous = uploader
         uploader = nil
         current = nil
+        starting = false
+        kickPending = false
         if let previous { Task { await previous.stop() } }
     }
 
     static func shutdown() async {
+        generation &+= 1
         let previous = uploader
         uploader = nil
         current = nil
+        starting = false
+        kickPending = false
         if let previous { await previous.stop() }
     }
 }
