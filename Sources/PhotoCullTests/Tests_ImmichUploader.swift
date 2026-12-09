@@ -3,6 +3,7 @@ import PhotoCullCore
 import PhotoCullHost
 import PhotoCullImage
 import PhotoCullImmich
+import PhotoCullServer
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -1000,5 +1001,42 @@ func suiteImmichUploader() throws {
         checkEqual(outer.uploaded, 1, "the outer pass uploads the row")
         checkEqual(inner.snapshot(), 0, "a pass started meanwhile claims nothing")
         checkEqual(sender.uploaded().count, 1, "the row went up exactly once")
+    }
+
+    // MARK: a settle publishes the queue's new depth on the host's bus
+
+    do {
+        let root = try tempLibrary("events")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "IMG_0009.JPG", bytes: baselineJPEG)
+        _ = try queue(root, [entry("IMG_0009", file: "IMG_0009.JPG")])
+        // `photocull-serve` builds the bus before the uploader and hands it to
+        // both (main.swift): a settle must reach `/api/events`, not just the
+        // store, or a connected UI only sees the depth when it polls.
+        let bus = CullEventBus()
+        let seen = LockedBox<[CullEvent]>([])
+        let stream = bus.subscribe()
+        let reader = Task.detached {
+            for await event in stream { seen.update { $0.append(event) } }
+        }
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: StubSender(), mode: .dev,
+                                          clock: TestClock().read, events: bus)
+        let result = try awaitAsync("events") { try await uploader.uploadDue() }
+        checkEqual(result.uploaded, 1, "the row uploaded")
+
+        var published: CullEvent?
+        let deadline = Date().addingTimeInterval(10)
+        repeat {
+            published = seen.snapshot().last { event in
+                if case .immichUpdated = event { return true }
+                return false
+            }
+            if published != nil { break }
+            usleep(20_000)
+        } while Date() < deadline
+        reader.cancel()
+        checkEqual(published, .immichUpdated(pending: 0, failed: 0),
+                   "the settle published immich_updated with the drained depth")
     }
 }

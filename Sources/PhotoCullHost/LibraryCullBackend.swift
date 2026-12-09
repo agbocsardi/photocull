@@ -26,25 +26,32 @@ import PhotoCullServer
 public struct LibraryCullBackend: CullBackend {
     /// Sessions a crash left `finalizing` are hidden from every list and refuse
     /// every write, so nothing would ever resolve them. Called once where the
-    /// host is created (docs/ARCHITECTURE.md §2.4 step 3): a finalize whose own
-    /// record says it may have moved files is held `recovering` (read-only until
-    /// the owner repairs it, and resumable from the finalize route once it is),
-    /// and one that moved nothing is `open` again, writable and finalizable.
+    /// host is created (docs/ARCHITECTURE.md §2.4 step 3): a finalize whose
+    /// files all moved is completed here (its archive day folder is the proof,
+    /// so only the commit is missing — a crashed process, or a store that
+    /// refused the transaction), one that moved nothing is `open` again, and one
+    /// that stopped between two moves is held `recovering` (read-only until the
+    /// owner repairs it, and resumable from the finalize route once it is).
     ///
-    /// Idempotent: only `finalizing` rows are touched, and the same folder keeps
-    /// answering the same way until it is repaired. A store that cannot be
+    /// A completing session gets the same `immich_queue` rows its own finalize
+    /// would have written, which is why the caller must say whether an Immich
+    /// target is configured — the same answer it gave the finalizer.
+    ///
+    /// Idempotent: a settled row is never `finalizing` again, and the same folder
+    /// keeps answering the same way until it is repaired. A store that cannot be
     /// opened or a row that cannot be updated is logged and skipped — startup is
     /// not the place to fail hard for one session.
     @discardableResult
     public static func recoverInterruptedFinalizes(
         cfg: PCConfig,
+        immichConfigured: Bool = false,
         log: @escaping @Sendable (String) -> Void = { _ in }
-    ) -> (recovering: [String], reopened: [String]) {
+    ) -> (recovering: [String], reopened: [String], completed: [String]) {
         let root = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox)).deletingLastPathComponent()
         // No store means no sessions: opening one here would create
         // `.photocull/state.db` for a library nothing has opened yet.
         guard FileManager.default.fileExists(atPath: LibraryStore.databasePath(root: root).path) else {
-            return ([], [])
+            return ([], [], [])
         }
         let store: LibraryStore
         do {
@@ -52,20 +59,24 @@ public struct LibraryCullBackend: CullBackend {
         } catch {
             log("could not open the library store to settle interrupted finalizes: "
                 + "\(error.localizedDescription)")
-            return ([], [])
+            return ([], [], [])
         }
         defer { store.close() }
 
         let pending: [SessionRecord]
         do {
-            pending = try store.sessions().filter { $0.status == .finalizing }
+            // Both statuses a finalize can be left in. A `recovering` one is
+            // only completed here when its files all moved; otherwise it keeps
+            // waiting for the repair and the finalize route.
+            pending = try store.sessions().filter { $0.status == .finalizing || $0.status == .recovering }
         } catch {
             log("could not read sessions to settle interrupted finalizes: \(error.localizedDescription)")
-            return ([], [])
+            return ([], [], [])
         }
 
         var recovering: [String] = []
         var reopened: [String] = []
+        var completed: [String] = []
         for record in pending {
             // A finalize running in another process holds the session folder's
             // lock for its whole run: leave its session alone.
@@ -73,6 +84,28 @@ public struct LibraryCullBackend: CullBackend {
                 log("session \(record.id) (\(record.folderName)): another process is finalizing it; left as is")
                 continue
             }
+            // Every file moved and only the commit is missing: the archive is
+            // the keepers' own copy, so the queue is rebuilt from the store and
+            // the session is finished instead of asking for a repair nothing
+            // needs.
+            if FinalizeCommit.everyFileMoved(cfg: cfg, folderName: record.folderName) {
+                do {
+                    _ = try FinalizeCommit.commit(store: store, sessionID: record.id,
+                                                  immichConfigured: immichConfigured)
+                    FinalizeCommit.dropDerivedData(cfg: cfg, date: record.folderName)
+                    completed.append(record.id)
+                    log("session \(record.id) (\(record.folderName)): every photo had already moved; "
+                        + "its finalize is recorded")
+                } catch {
+                    log("session \(record.id) (\(record.folderName)): every photo moved but its finalize "
+                        + "could not be recorded: \(error.localizedDescription)")
+                }
+                continue
+            }
+            // A `recovering` session whose folder is still there waits for the
+            // owner: only the finalize route may resume it, and only once the
+            // repair it describes is done.
+            guard record.status == .finalizing else { continue }
             let interrupted = ServerFinalize.interrupted(cfg: cfg, date: record.folderName)
             do {
                 if interrupted {
@@ -92,7 +125,7 @@ public struct LibraryCullBackend: CullBackend {
                     + "finalize: \(error.localizedDescription)")
             }
         }
-        return (recovering, reopened)
+        return (recovering, reopened, completed)
     }
 
     public let hostName: String

@@ -145,8 +145,8 @@ CREATE TABLE immich_queue (
 - **Finalize atomicity boundary:** SQLite cannot participate in POSIX `rename()`. Therefore:
   1. In SQLite, atomically transition `sessions.status` from `open` → `finalizing` (immediately rejecting concurrent edits and uploads with `409`, no cross-directory `flock` chains needed).
   2. Run `FinalizeSafety` for the physical file moves (exclusive renames, `O_NOFOLLOW`/pinned descriptors, identity checks, recovery journal). For edited keepers with a RAW, render via `image-core` into the claims folder and move the original JPG to trash.
-  3. If a crash happens mid-move, startup detects the recovery journal and sets `sessions.status = 'recovering'`, blocking all writes/uploads to that session until recovered.
-  4. Once every file has moved, run **one atomic SQLite transaction**: set `sessions.status = 'finalized'`, `finalized_at = now`, and insert all keeper rows into `immich_queue`. Then delete the emptied inbox folder and that session's preview/staging cache.
+  3. If a crash happens mid-move, startup detects the recovery journal and sets `sessions.status = 'recovering'`, blocking all writes/uploads to that session until recovered. A finalize whose *files all moved* is not a repair case: its inbox folder is gone and `archive/<folder>/` exists, so startup completes step 4 instead, and so does a retried `POST /api/sessions/{id}/finalize`.
+  4. Once every file has moved, run **one atomic SQLite transaction**: set `sessions.status = 'finalized'`, `finalized_at = now`, and insert all keeper rows into `immich_queue`. Then delete the emptied inbox folder and that session's preview/staging cache. The rows are a pure function of durable state — the session's `photos`/`decisions` rows plus `archive/<folder>/` — so the normal commit, a completed interrupted one and a retry all build them the same way; `capture_mtime` is the store's recorded `jpg_mtime_ns`/`raw_mtime_ns` (Finalize preserves the source mtime on every archived file, promoted edit render included), never a fresh stat of the archive.
 
 ---
 
@@ -251,7 +251,7 @@ Replace the six overlapping tabs with a clear top-level **Library** choice:
 
 One `ImmichUploader` actor in `PhotoCullHost` (or `PhotoCullCore` + `PhotoCullImmich`) drives the `immich_queue` table identically in both `photocull-serve` and Local Mac mode:
 
-- **Atomic enqueue:** Finalize writes `immich_queue` rows in the same SQLite transaction that marks the session `finalized`.
+- **Atomic enqueue:** Finalize writes `immich_queue` rows in the same SQLite transaction that marks the session `finalized`. The rows are built from the store and `archive/<folder>/` (`PhotoCullHost/FinalizeCommit.swift`), never from a list held in memory, so a commit that is lost is rebuilt identically on the next startup or finalize retry. A keeper whose archived file cannot be read at enqueue time still gets its row: the uploader then records a retryable `failed` row, which is visible in `/api/immich/status`, instead of the keeper disappearing silently.
 - **Exactly one uploader per library root:** it holds a non-blocking `flock` on `<root>/.photocull/immich.lock` for its lifetime, and a second uploader — in any process — fails to start (`Refusal.alreadyRunning`) instead of racing the first. That is what the queue rests on: a row needs no lease, no ownership token and no renewal, so reading the next due row *is* the claim and a settle is a plain update by id. A stopped run has nothing to hand back, and a crash leaves a pending row the next uploader reads at once. Because `immich-tmp/` is nobody else's while the lock is held, every start wipes it and recreates it.
 - **Attempts count failures, not claims:** `attempts` is charged by the settle that records a failure, and the retry delay runs from the failure itself, so an upload that works first time, an idle pass or a stopped run never inflates a row's backoff.
 - **Edited keepers:**

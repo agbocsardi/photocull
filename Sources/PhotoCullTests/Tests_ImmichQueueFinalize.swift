@@ -19,10 +19,16 @@ import PhotoCullServer
 //     gets a plain JPG row (no `edit_json`) plus its RAW row;
 //   * a JPG-only edited keeper keeps the uncropped original in the archive and
 //     gets `edit_json`, which `ImmichUploader` renders on demand;
-//   * `capture_mtime` is the archived file's own modification time, the value the
-//     file hand-off read as Immich's `fileCreatedAt`;
+//   * `capture_mtime` is the store's `jpg_mtime_ns`/`raw_mtime_ns` for the stem —
+//     the source's own time, which Finalize keeps on the archived file, promoted
+//     edit render included — the value the file hand-off read as Immich's
+//     `fileCreatedAt`;
 //   * a reject is trashed, never queued, and a host with no Immich target queues
-//     nothing at all.
+//     nothing at all;
+//   * the rows are a pure function of durable state (the store's `photos` /
+//     `decisions` rows and the session's `archive/<folder>/`), so a finalize
+//     whose commit never ran is completed later with the same rows, and an
+//     archived file that cannot be read at enqueue time is still queued.
 //
 // Every root is a throwaway directory under the harness temp root, and nothing
 // here talks to an Immich server.
@@ -119,6 +125,35 @@ private func openSession(_ cfg: PCConfig,
 private func change(_ stem: String,
                      _ value: PhotoCullServer.SessionChange.Value) -> PhotoCullServer.SessionChange {
     PhotoCullServer.SessionChange(stem: stem, value: value, at: LibraryStore.nowMilliseconds())
+}
+
+/// A commit that is refused after every file moved (`CoreFinalizer.beforeCommit`).
+private struct RefusedCommit: Error {}
+
+/// Leaves the state a process death or a refused transaction leaves behind: the
+/// files are all archived, the session is still `recovering`, and no queue row
+/// exists. Returns the session id.
+private func finalizeWithRefusedCommit(_ root: URL, _ cfg: PCConfig, _ folder: String,
+                                       _ name: String) async throws -> String {
+    try write(inboxFile(root, folder, name), baselineJPEG)
+    try write(inboxFile(root, folder, (name as NSString).deletingPathExtension + ".RAF"),
+              Data(repeating: 0x52, count: 128))
+    let stem = (name as NSString).deletingPathExtension
+    let id = try await openSession(cfg, [change(stem, .decision(.keep))])
+    let refused = CoreFinalizer(cfg: cfg, immichConfigured: true,
+                                beforeCommit: { throw RefusedCommit() })
+    do {
+        _ = try await refused.finalize(sessionID: id)
+        check(false, "the refused commit fails the finalize")
+    } catch let error as CullBackendError {
+        if case .failure = error { check(true, "the refused commit is a 500") }
+        else { check(false, "the refused commit is a 500 (got \(error))") }
+    }
+    checkEqual(try storeStatus(root, id), .recovering,
+               "the refused commit holds the session recovering")
+    check(!exists(inboxFile(root, folder, name)), "every file had moved before it failed")
+    checkEqual(try queueRows(root, id).count, 0, "and the refused commit wrote no row")
+    return id
 }
 
 func suiteFinalizeImmichQueue() throws {
@@ -266,7 +301,9 @@ func suiteFinalizeImmichQueue() throws {
         try store.createSession(id: id, date: displayDate, folderName: id)
         try store.upsertPhoto(PhotoRecord(sessionID: id, stem: "DSCF0007", jpgName: "DSCF0007.JPG",
                                           jpgSize: Int64(baselineJPEG.count), jpgSHA256: nil,
-                                          jpgMTimeNS: 0, jpgState: .complete,
+                                          jpgMTimeNS: Int64(captureDate.timeIntervalSince1970)
+                                              * 1_000_000_000,
+                                          jpgState: .complete,
                                           jpgReceived: Int64(baselineJPEG.count)))
         try store.applyChanges(sessionID: id, changes: [
             .init(stem: "DSCF0007", field: .decision, value: .decision(.keep),
@@ -283,6 +320,8 @@ func suiteFinalizeImmichQueue() throws {
         checkEqual(rows.first?.date, id,
                    "the row is keyed on the archive folder, not the display date")
         checkEqual(rows.first?.archivePath, "DSCF0007.JPG", "and names the archived file")
+        checkEqual(rows.first?.captureMTime, captureMilliseconds,
+                   "the capture time is the store's recorded mtime")
     }
 
     // MARK: - a refused finalize writes no rows
@@ -306,5 +345,87 @@ func suiteFinalizeImmichQueue() throws {
         checkEqual(try storeStatus(root, id), .open, "a refusal that moved nothing reopens the session")
         checkEqual(try queueRows(root, id).count, 0, "a refused finalize queues nothing")
         check(exists(inboxFile(root, folder, "DSCF0006.JPG")), "nothing moved")
+    }
+
+    // MARK: - a commit refused after the moves is completed at startup
+
+    asyncBlock("refused-commit-settles") {
+        let (root, cfg) = try tempLibrary("refused-commit")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = "2026-07-08"
+        let id = try await finalizeWithRefusedCommit(root, cfg, folder, "DSCF0010.JPG")
+        check(exists(archivedFile(root, folder, "DSCF0010.JPG")), "the keeper is in the archive")
+
+        // The rows are a pure function of durable state, so the next startup
+        // rebuilds exactly the queue the failed commit would have written.
+        let outcome = LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg, immichConfigured: true)
+        checkEqual(outcome.completed, [id], "the finalize whose files all moved is completed")
+        check(outcome.recovering.isEmpty && outcome.reopened.isEmpty, "and nothing else is touched")
+        checkEqual(try storeStatus(root, id), .finalized, "the session is finalized")
+
+        let rows = try queueRows(root, id)
+        checkEqual(rows.map(\.archivePath), ["DSCF0010.JPG", "DSCF0010.RAF"],
+                   "the queue names the keeper files the archive holds")
+        checkEqual(rows.map(\.kind), [.jpg, .raw], "each one as the file it is")
+        checkEqual(rows.map(\.captureMTime), [captureMilliseconds, captureMilliseconds],
+                   "capture times come from the store's recorded mtimes")
+        checkEqual(rows.map(\.date), [folder, folder], "rows are keyed on the archive folder")
+
+        let again = LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg, immichConfigured: true)
+        check(again.completed.isEmpty && again.recovering.isEmpty && again.reopened.isEmpty,
+              "a second startup pass changes nothing")
+    }
+
+    // MARK: - a retried finalize completes it too, instead of answering 404
+
+    asyncBlock("refused-commit-route") {
+        let (root, cfg) = try tempLibrary("refused-commit-route")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = "2026-07-09"
+        let id = try await finalizeWithRefusedCommit(root, cfg, folder, "DSCF0011.JPG")
+
+        let summary = try await CoreFinalizer(cfg: cfg, immichConfigured: true).finalize(sessionID: id)
+        checkEqual(summary.status, "finalized", "the retried finalize completes the session")
+        checkEqual(summary.total, 1, "with the counts the store still holds")
+        checkEqual(summary.keep, 1, "one keeper")
+        checkEqual(try storeStatus(root, id), .finalized, "and the store agrees")
+        checkEqual(try queueRows(root, id).map(\.archivePath), ["DSCF0011.JPG", "DSCF0011.RAF"],
+                   "the retry queues the keeper files")
+
+        // A further call has nothing left to do: the session is gone for good.
+        do {
+            _ = try await CoreFinalizer(cfg: cfg, immichConfigured: true).finalize(sessionID: id)
+            check(false, "a completed session does not finalize twice")
+        } catch let error as CullBackendError {
+            if case .notFound = error { check(true, "a completed session answers 404") }
+            else { check(false, "a completed session answers 404 (got \(error))") }
+        }
+        checkEqual(try queueRows(root, id).count, 2, "and writes no second pair of rows")
+    }
+
+    // MARK: - an archived file gone at enqueue time still gets its row
+
+    asyncBlock("missing-at-enqueue") {
+        let (root, cfg) = try tempLibrary("missing-at-enqueue")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = "2026-07-10"
+        try write(inboxFile(root, folder, "DSCF0012.JPG"), baselineJPEG)
+        let id = try await openSession(cfg, [change("DSCF0012", .decision(.keep))])
+        // The archive loses the file after the move and before the commit. An
+        // enqueue that probed the archive would silently drop the keeper here;
+        // a row the uploader settles as `failed` is visible and retryable.
+        let finalizer = CoreFinalizer(cfg: cfg, immichConfigured: true, beforeCommit: {
+            try FileManager.default.removeItem(at: archivedFile(root, folder, "DSCF0012.JPG"))
+        })
+        _ = try await finalizer.finalize(sessionID: id)
+
+        checkEqual(try storeStatus(root, id), .finalized, "the finalize still commits")
+        check(!exists(archivedFile(root, folder, "DSCF0012.JPG")), "the archived file is gone")
+        let rows = try queueRows(root, id)
+        checkEqual(rows.map(\.archivePath), ["DSCF0012.JPG"], "the keeper is queued anyway")
+        checkEqual(rows.map(\.kind), [.jpg], "as its JPG slot")
+        checkEqual(rows.map(\.captureMTime), [captureMilliseconds],
+                   "its capture time is the store's mtime, never a read of the archive")
+        checkEqual(rows.map(\.editJSON), [nil] as [String?], "an unedited keeper carries no edit")
     }
 }

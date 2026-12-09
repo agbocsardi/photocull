@@ -71,6 +71,12 @@ func run(_ options: ServeOptions) async throws {
         log("inbox \(library.cfg.paths.inbox) does not exist; serving an empty session list")
     }
 
+    // §3.1: one in-process bus. The backends, the upload receiver, the finalizer
+    // and the uploader publish to it; `GET /api/events` reads it. Built before the
+    // uploader so the uploader's own settles (`immich_updated`) reach connected
+    // clients too.
+    let events = CullEventBus()
+
     // §5: the upload hand-off is opt-in. Without the flags nothing is queued, no
     // `immich` field appears in health, and `/api/immich/*` does not exist.
     // One uploader per library root.
@@ -85,7 +91,8 @@ func run(_ options: ServeOptions) async throws {
         do {
             uploader = try ImmichUploader(
                 root: URL(fileURLWithPath: library.cfg.paths.inbox).deletingLastPathComponent(),
-                origin: immich.origin, apiKey: immich.apiKey, mode: library.mode, log: log)
+                origin: immich.origin, apiKey: immich.apiKey, mode: library.mode,
+                events: events, log: log)
         } catch {
             throw StartupError("could not start Immich uploads: \(error)")
         }
@@ -97,14 +104,15 @@ func run(_ options: ServeOptions) async throws {
         uploader = nil
     }
 
-    // §3.1: one in-process bus. The backends, the upload receiver, the finalizer
-    // and the uploader publish to it; `GET /api/events` reads it.
-    let events = CullEventBus()
     let server = CullServer()
     // A crash during an earlier finalize may have left a session `finalizing`,
     // which every list hides and every write refuses: settle it before the
-    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3).
-    LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg, log: log)
+    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3). A finalize whose
+    // files had all moved is completed here, with the same queue rows this host
+    // would have written, so it too needs to know about the target.
+    LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg,
+                                                   immichConfigured: uploader != nil,
+                                                   log: log)
     // A host with an Immich target writes the just-archived keepers into
     // `immich_queue` in the finalize's own transaction (§5); without one the
     // finalize queues nothing.
