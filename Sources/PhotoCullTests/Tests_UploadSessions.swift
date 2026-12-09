@@ -943,8 +943,8 @@ func suiteUploadSessions() throws {
         let onDisk = try row(store, id, stem)
         checkEqual(onDisk?.jpgState, .complete, "the scan discovers the file")
         checkEqual(onDisk?.jpgSHA256, nil, "the scan knows no hash")
-        let rev = try store.session(id: id)?.rev
-        let mtime = onDisk?.jpgMTimeNS ?? 0
+        var rev = try store.session(id: id)?.rev
+        var mtime = onDisk?.jpgMTimeNS ?? 0
 
         func declaration(_ sha256: String) -> UploadManifest {
             manifest(id, "2026-05-04", [
@@ -976,6 +976,15 @@ func suiteUploadSessions() throws {
         try refuses("a file replaced before the commit is not recorded") {
             try? jpegBytes.write(to: path, options: .atomic)
         }
+
+        // The replacement gave the file a new mtime: the client declares what
+        // a fresh scan reports (a file whose mtime differs from the row is
+        // never hashed, since its row would be changed by the next scan).
+        _ = try InboxReconcile.reconcile(
+            store: store, sessionID: id, folder: folder,
+            jpgExtensions: jpgExtensions, rawExtensions: rawExtensions)
+        mtime = try row(store, id, stem)?.jpgMTimeNS ?? 0
+        rev = try store.session(id: id)?.rev
 
         // Nothing replaced: the same declaration now records the hash.
         let declared = try declareUpload(declaration(sha(jpegBytes)), in: store)

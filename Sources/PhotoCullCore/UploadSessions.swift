@@ -600,14 +600,20 @@ public enum LibraryUploads {
         let fd = openat(folder.fd, file.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        // The full identity (inode, size, mtime) before and after the read must
+        // be the same: a file written to while it was hashed gets no hash.
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, isRegularFile(opened),
+              FinalizeIdentity(before) == FinalizeIdentity(opened) else { return nil }
         guard let sha256 = try? SyncHash.hex(fd: fd) else { return nil }
-        // Read the identity back after the hash: it is what the committing
-        // transaction must find at the name.
         var after = stat()
-        guard fstat(fd, &after) == 0, isRegularFile(after),
-              FinalizeIdentity(before).sameObject(FinalizeIdentity(after)),
-              Int64(after.st_size) == file.size else { return nil }
-        return OnDiskHash(identity: FinalizeIdentity(after), sha256: sha256)
+        guard fstat(fd, &after) == 0,
+              FinalizeIdentity(opened) == FinalizeIdentity(after) else { return nil }
+        // The row is recorded with the declared mtime, so the file must carry
+        // it; otherwise the next scan would see a change and drop the hash.
+        let identity = FinalizeIdentity(after)
+        guard identity.seconds * 1_000_000_000 + identity.nanos == file.mtimeNS else { return nil }
+        return OnDiskHash(identity: identity, sha256: sha256)
     }
 
     // MARK: Manifest validation
@@ -758,6 +764,11 @@ struct OnDiskHash {
     /// True when `name` in `folder` still resolves to that very file, i.e. to
     /// the bytes that were hashed: the same device and inode with the same size
     /// and mtime. A name that was replaced, unlinked or rewritten does not.
+    ///
+    /// Limit: an in-place rewrite of the same size that also restores the mtime
+    /// (or lands within the filesystem's mtime granularity) is indistinguishable
+    /// by identity. The server owns `inbox/`; nothing but this code and Finalize
+    /// writes there, so this guards against accidents, not a hostile writer.
     func stillNames(_ name: String, in folder: FinalizeDirectory) -> Bool {
         var now = stat()
         return fstatat(folder.fd, name, &now, AT_SYMLINK_NOFOLLOW) == 0
@@ -967,7 +978,17 @@ public final class UploadWriter {
         let destination = openat(inbox.fd, file.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard destination >= 0 else { return nil }
         defer { close(destination) }
+        // Same rule as `hashOnDisk`: the identity (inode, size, mtime) must not
+        // move while the bytes are read, or the hash may describe other bytes.
+        var opened = stat()
+        guard fstat(destination, &opened) == 0, isRegularFile(opened),
+              FinalizeIdentity(before) == FinalizeIdentity(opened) else { return nil }
         guard let sha256 = try? SyncHash.hex(fd: destination), sha256 == file.sha256 else { return nil }
+        var hashed = stat()
+        guard fstat(destination, &hashed) == 0,
+              FinalizeIdentity(opened) == FinalizeIdentity(hashed) else {
+            throw UploadError.conflict("\(file.name) changed while it was checked; retry")
+        }
         try applyDeclaredMTime(fd: destination)
         try PosixIO.fsyncFD(destination, action: "adopted \(file.name)")
         var stamped = stat()
