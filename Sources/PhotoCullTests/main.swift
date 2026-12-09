@@ -24,6 +24,8 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("Rotation", suiteRotation))
     #endif
     runners.append(("Library", suiteLibrary))
+    // Portable image-core checks that do not need ImageIO: they run everywhere.
+    runners.append(("ImageCoreExif", suiteImageCoreExif))
     #if canImport(ImageIO)
     runners.append(("EndToEnd", suiteEndToEnd))
     #endif

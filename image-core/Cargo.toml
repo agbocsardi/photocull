@@ -15,6 +15,9 @@ turbojpeg = { version = "1.5", default-features = false, features = ["cmake", "r
 fast_image_resize = "6.2"
 # Pure-Rust libm: trigonometry must not depend on the platform libm (docs §5).
 libm = "0.2"
+# Portable EXIF summary (docs §7 slice (f)); 0.6.2 is the minimum with the
+# 2026-11 security fix. Safe Rust, bounded and loop-detected parsing.
+kamadak-exif = "0.6.2"
 
 [dev-dependencies]
 # SHA-256 for the golden-hash check (`examples/golden.rs`); examples may use dev-deps.

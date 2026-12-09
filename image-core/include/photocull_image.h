@@ -61,6 +61,19 @@ const char *pc_status_message(int32_t status);
 
 int32_t pc_probe(const uint8_t *bytes, size_t len, PcProbe *out);
 
+// Portable EXIF summary as compact UTF-8 JSON: a stable key order, absent
+// fields omitted, and `is_raw` always present. Works for a JPEG and for the
+// TIFF-based RAW containers (DNG/NEF/ARW/PEF/CR2/RW2/ORF) and RAF; a CR3
+// gives an empty summary (its vendor boxes are not parsed). An image with no
+// EXIF gives a summary with only the fields the core does know. Free the
+// buffer with pc_free. Returns PC_UNSUPPORTED for anything else.
+//
+// Keys: make, model, lens_model, iso, exposure_time ("1/250"),
+// exposure_time_seconds, f_number, focal_length_mm, date_time_original
+// ("YYYY-MM-DDTHH:MM:SS[+HH:MM]"), orientation (1...8), pixel_width,
+// pixel_height (oriented), is_raw.
+int32_t pc_exif_json(const uint8_t *bytes, size_t len, PcBuf *out);
+
 // Remote-cull preview: EXIF orientation applied, long edge <= max_edge (never
 // upscaled), converted to sRGB, written as a baseline JPEG at the core's preview
 // quality with no metadata segments. Accepts a JPEG, or a RAW with an embedded JPEG.

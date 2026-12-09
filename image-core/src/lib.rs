@@ -6,6 +6,7 @@
 //! integer or fixed-point; trigonometry uses the pure-Rust `libm` crate.
 
 pub mod color;
+pub mod exif;
 pub mod ffi;
 pub mod geometry;
 pub mod jpeg;
@@ -59,6 +60,13 @@ pub struct Edit {
 /// Probe a JPEG or a RAW's embedded JPEG.
 pub fn probe(bytes: &[u8]) -> Result<Probe> {
     jpeg::probe(bytes)
+}
+
+/// Portable EXIF summary as compact JSON bytes (see `pc_exif_json` in the header).
+/// Works for JPEG and the RAW containers `raw.rs` recognises; an image without
+/// EXIF (or a CR3) gives a summary with only the fields it does know.
+pub fn exif_json(bytes: &[u8]) -> Result<Vec<u8>> {
+    exif::exif_summary(bytes).map(|summary| summary.to_json())
 }
 
 /// Remote-cull preview JPEG (see `pc_preview` in the header).

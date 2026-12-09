@@ -54,6 +54,44 @@ public struct RenderedPixels: Sendable {
     public var height: UInt32
 }
 
+/// The portable EXIF summary (`ImageCore.exif`): the same fields on macOS and
+/// Linux, so a headless host can fill `photos.exif_json` without ImageIO. It is
+/// decoded from the core's stable JSON; the Mac's ImageIO reader
+/// (`ExifReader`) stays the source for Ingest's `captureDate`.
+public struct ImageCoreExif: Codable, Sendable, Equatable {
+    public var make: String?
+    public var model: String?
+    public var lensModel: String?
+    public var iso: UInt32?
+    /// ExposureTime as the camera wrote it, reduced: "1/250", or "2" for whole seconds.
+    public var exposureTime: String?
+    public var exposureTimeSeconds: Double?
+    public var fNumber: Double?
+    public var focalLengthMm: Double?
+    /// "YYYY-MM-DDTHH:MM:SS", plus OffsetTimeOriginal when valid.
+    public var dateTimeOriginal: String?
+    /// EXIF orientation 1...8, when present.
+    public var orientation: UInt8?
+    /// Oriented pixel size (width and height swap for 5...8).
+    public var pixelWidth: UInt32?
+    public var pixelHeight: UInt32?
+    /// The bytes were a RAW container (not a JPEG).
+    public var isRaw: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case make, model, iso, orientation
+        case lensModel = "lens_model"
+        case exposureTime = "exposure_time"
+        case exposureTimeSeconds = "exposure_time_seconds"
+        case fNumber = "f_number"
+        case focalLengthMm = "focal_length_mm"
+        case dateTimeOriginal = "date_time_original"
+        case pixelWidth = "pixel_width"
+        case pixelHeight = "pixel_height"
+        case isRaw = "is_raw"
+    }
+}
+
 /// A `PC_*` status and the core's static English message for it.
 public struct ImageCoreError: Error, Equatable, CustomStringConvertible, LocalizedError {
     public var status: Int32
@@ -91,6 +129,23 @@ public enum ImageCore {
         }
         try check(status)
         return take(&out)
+    }
+
+    /// Portable EXIF summary as the core's compact JSON (stable key order,
+    /// absent fields omitted). JPEG and the TIFF-based RAW containers (plus
+    /// RAF) are supported; a CR3 gives an empty summary.
+    public static func exifJSON(_ bytes: Data) throws -> Data {
+        var out = PcBuf()
+        let status = bytes.withUnsafeBytes { raw in
+            pc_exif_json(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, &out)
+        }
+        try check(status)
+        return take(&out)
+    }
+
+    /// The portable EXIF summary, decoded from `exifJSON`.
+    public static func exif(_ bytes: Data) throws -> ImageCoreExif {
+        try JSONDecoder().decode(ImageCoreExif.self, from: try exifJSON(bytes))
     }
 
     /// Full-resolution edited export of a JPEG at the core's export quality.

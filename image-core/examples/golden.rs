@@ -5,8 +5,9 @@
 //! each EXIF orientation, an Orientation stored as a LONG, an EXIF that restates
 //! the image size, a Display P3 ICC source, an Adobe RGB (InteropIndex "R03")
 //! source, and three synthetic RAW containers. They go through `probe`,
-//! `preview`, `render`, `render_rgba`, `crop_rect` and `cover_scale`, and every
-//! result is hashed with SHA-256. The hashes are committed in
+//! `preview`, `render`, `render_rgba`, `crop_rect`, `cover_scale` and the
+//! portable EXIF summary, and every result is hashed with SHA-256. The hashes are
+//! committed in
 //! `image-core/golden.txt`, so any byte-level change becomes a visible, deliberate
 //! event: bump `RENDER_VERSION`, regenerate the file, and say why in the commit.
 //!
@@ -99,6 +100,14 @@ fn ascii_entry(tag: u16, text: &str) -> Entry {
     Entry::new(tag, 2, value, count)
 }
 
+/// An unsigned RATIONAL count 1 (type 5), as ExposureTime/FNumber/FocalLength.
+fn rational_entry(tag: u16, num: u32, denom: u32) -> Entry {
+    let mut value = Vec::with_capacity(8);
+    value.extend_from_slice(&num.to_le_bytes());
+    value.extend_from_slice(&denom.to_le_bytes());
+    Entry::new(tag, 5, value, 1)
+}
+
 fn ifd_size(entries: &[Entry]) -> u32 {
     2 + 12 * entries.len() as u32 + 4
 }
@@ -121,6 +130,33 @@ fn write_ifd(out: &mut Vec<u8>, entries: &[Entry], next: u32) {
     out.extend_from_slice(&next.to_le_bytes());
 }
 
+/// Camera tags for the portable EXIF summary inputs. Values are fixed, so the
+/// summary JSON (and its hash) is reproducible.
+#[derive(Clone, Copy)]
+struct CameraTags {
+    make: &'static str,
+    model: &'static str,
+    lens: &'static str,
+    iso: u16,
+    exposure: (u32, u32),
+    f_number: (u32, u32),
+    focal_length: (u32, u32),
+    offset_time: Option<&'static str>,
+}
+
+fn camera_tags() -> CameraTags {
+    CameraTags {
+        make: "Fujifilm",
+        model: "X-T5",
+        lens: "XF23mmF2 R WR",
+        iso: 400,
+        exposure: (1, 250),
+        f_number: (28, 10),
+        focal_length: (23, 1),
+        offset_time: Some("+02:00"),
+    }
+}
+
 /// Which optional parts a synthetic EXIF block carries.
 struct ExifSpec {
     /// EXIF Orientation, when the source has the tag at all.
@@ -136,6 +172,9 @@ struct ExifSpec {
     /// PixelXDimension/PixelYDimension, as the source's own size: an export must
     /// rewrite them to its own.
     dimensions: Option<(u32, u32)>,
+    /// The full camera tag set for the portable EXIF summary. `None` keeps the
+    /// other synthetic EXIF byte-identical, so no committed hash moves.
+    camera: Option<CameraTags>,
 }
 
 impl Default for ExifSpec {
@@ -146,13 +185,20 @@ impl Default for ExifSpec {
             adobe_rgb: false,
             thumbnail: false,
             dimensions: None,
+            camera: None,
         }
     }
 }
 
 /// The APP1 payload (`Exif\0\0` + a little-endian TIFF block) for `spec`.
 fn build_exif(spec: &ExifSpec) -> Vec<u8> {
-    let mut ifd0 = vec![ascii_entry(0x010F, "PhotoCull Golden")];
+    let mut ifd0 = match spec.camera {
+        Some(camera) => vec![
+            ascii_entry(0x010F, camera.make),
+            ascii_entry(0x0110, camera.model),
+        ],
+        None => vec![ascii_entry(0x010F, "PhotoCull Golden")],
+    };
     if let Some(orientation) = spec.orientation {
         ifd0.push(if spec.orientation_long {
             long_entry(0x0112, u32::from(orientation))
@@ -176,6 +222,16 @@ fn build_exif(spec: &ExifSpec) -> Vec<u8> {
         Vec::new()
     };
     let mut exif_ifd = vec![ascii_entry(0x9003, "2026:12:06 10:00:00")];
+    if let Some(camera) = spec.camera {
+        exif_ifd.push(short_entry(0x8827, camera.iso));
+        exif_ifd.push(rational_entry(0x829A, camera.exposure.0, camera.exposure.1));
+        exif_ifd.push(rational_entry(0x829D, camera.f_number.0, camera.f_number.1));
+        exif_ifd.push(rational_entry(0x920A, camera.focal_length.0, camera.focal_length.1));
+        exif_ifd.push(ascii_entry(0xA434, camera.lens));
+        if let Some(offset) = camera.offset_time {
+            exif_ifd.push(ascii_entry(0x9011, offset));
+        }
+    }
     if let Some((width, height)) = spec.dimensions {
         exif_ifd.push(long_entry(0xA002, width));
         exif_ifd.push(long_entry(0xA003, height));
@@ -271,6 +327,15 @@ fn exif_with_dimensions(width: u32, height: u32, orientation: u8) -> Vec<u8> {
         orientation: Some(orientation),
         thumbnail: true,
         dimensions: Some((width, height)),
+        ..ExifSpec::default()
+    })
+}
+
+/// An EXIF with the full camera tag set the portable summary reports.
+fn exif_with_camera(orientation: Option<u8>) -> Vec<u8> {
+    build_exif(&ExifSpec {
+        orientation,
+        camera: Some(camera_tags()),
         ..ExifSpec::default()
     })
 }
@@ -535,6 +600,68 @@ fn rw2_container(preview: &[u8], orientation: u16) -> Vec<u8> {
     out
 }
 
+/// A TIFF-based RAW (NEF/DNG-shaped) with the full camera tag set in IFD0 and
+/// an EXIF IFD, plus a JPEG preview behind JPEGInterchangeFormat: exactly the
+/// structure `raw.rs` walks and the portable EXIF reader parses.
+fn tiff_raw_container(preview: &[u8], camera: &CameraTags, orientation: u16) -> Vec<u8> {
+    let ifd0_offset = 8u32;
+    let mut ifd0 = vec![
+        ascii_entry(0x010F, camera.make),
+        ascii_entry(0x0110, camera.model),
+        short_entry(0x0112, orientation),
+        long_entry(0x8769, 0),
+        long_entry(0x0201, 0),                    // JPEGInterchangeFormat
+        long_entry(0x0202, preview.len() as u32), // JPEGInterchangeFormatLength
+    ];
+    let mut exif_ifd = vec![
+        short_entry(0x8827, camera.iso),
+        rational_entry(0x829A, camera.exposure.0, camera.exposure.1),
+        rational_entry(0x829D, camera.f_number.0, camera.f_number.1),
+        rational_entry(0x920A, camera.focal_length.0, camera.focal_length.1),
+        ascii_entry(0x9003, "2026:12:06 10:00:00"),
+        ascii_entry(0xA434, camera.lens),
+    ];
+    if let Some(offset) = camera.offset_time {
+        exif_ifd.push(ascii_entry(0x9011, offset));
+    }
+    ifd0.sort_by_key(|entry| entry.tag);
+    exif_ifd.sort_by_key(|entry| entry.tag);
+
+    let exif_offset = ifd0_offset + ifd_size(&ifd0);
+    let mut cursor = exif_offset + ifd_size(&exif_ifd);
+    let mut data = Vec::new();
+    for block in [&mut ifd0, &mut exif_ifd] {
+        for entry in block.iter_mut() {
+            if entry.value.len() > 4 {
+                entry.offset = Some(cursor);
+                cursor += entry.value.len() as u32;
+                data.extend_from_slice(&entry.value);
+                if entry.value.len() % 2 == 1 {
+                    data.push(0);
+                    cursor += 1;
+                }
+            }
+        }
+    }
+    for entry in ifd0.iter_mut() {
+        match entry.tag {
+            0x8769 => entry.value = exif_offset.to_le_bytes().to_vec(),
+            0x0201 => entry.value = cursor.to_le_bytes().to_vec(),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&ifd0_offset.to_le_bytes());
+    write_ifd(&mut out, &ifd0, 0);
+    write_ifd(&mut out, &exif_ifd, 0);
+    out.extend_from_slice(&data);
+    out.extend_from_slice(preview);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Sources
 
@@ -611,6 +738,18 @@ fn sources() -> Vec<(String, Vec<u8>)> {
     let rw2_preview = encode(40, 30, 32, 92, None, None);
     out.push(("rw2".into(), rw2_container(&rw2_preview, 6)));
 
+    // Portable EXIF summary inputs: the full camera tag set in a JPEG, in a
+    // RAF's embedded preview, and in a TIFF-based RAW's IFD0 + EXIF IFD. They
+    // are new sources, so no existing hash moves.
+    out.push((
+        "exif-full".into(),
+        encode(96, 64, 40, 92, Some(&exif_with_camera(Some(6))), None),
+    ));
+    let raf_exif_preview = encode(48, 32, 41, 92, Some(&exif_with_camera(Some(3))), None);
+    out.push(("raf-exif".into(), raf_container(&raf_exif_preview)));
+    let tiff_raw_preview = encode(48, 32, 42, 92, None, None);
+    out.push(("tiff-raw-exif".into(), tiff_raw_container(&tiff_raw_preview, &camera_tags(), 6)));
+
     out
 }
 
@@ -676,6 +815,14 @@ fn probe_case(recorder: &mut Recorder, name: &str, bytes: &[u8]) {
     recorder.text(&format!("{name}/probe"), &text);
 }
 
+/// The portable EXIF summary's JSON bytes, or the error as canonical text.
+fn exif_json_case(recorder: &mut Recorder, name: &str, bytes: &[u8]) {
+    match photocull_image::exif_json(bytes) {
+        Ok(json) => recorder.bytes(name, &json),
+        Err(error) => recorder.text(name, &format!("error {error:?}")),
+    }
+}
+
 fn preview_case(recorder: &mut Recorder, name: &str, bytes: &[u8], max_edge: u32) {
     let text = match photocull_image::preview(bytes, max_edge) {
         Ok(jpeg) => {
@@ -726,12 +873,23 @@ fn collect() -> Recorder {
             .1
     };
 
-    // Every source through probe and both preview sizes.
+    // Every source through probe, the portable EXIF summary, and both preview
+    // sizes.
     for (name, bytes) in &sources {
         probe_case(&mut recorder, name, bytes);
+        exif_json_case(&mut recorder, &format!("{name}/exif"), bytes);
         preview_case(&mut recorder, name, bytes, 256);
         preview_case(&mut recorder, name, bytes, 2048);
     }
+
+    // Not an image at all: a stable error, never a panic. A CR3 container gives
+    // the documented empty summary (its vendor boxes are not parsed).
+    exif_json_case(&mut recorder, "exif/garbage", &[0x42u8; 4096]);
+    let mut cr3 = Vec::new();
+    cr3.extend_from_slice(&24u32.to_be_bytes());
+    cr3.extend_from_slice(b"ftypcrx ");
+    cr3.extend_from_slice(&[0u8; 12]);
+    exif_json_case(&mut recorder, "exif/cr3", &cr3);
 
     // Renders: each quarter turn, the tilts, a crop, and crop + tilt + turn on
     // the plain JPEG; then every EXIF orientation through all three stages at
