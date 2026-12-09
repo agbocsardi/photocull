@@ -54,6 +54,21 @@ init_check_build() {
   IMAGE="$BUILD/image"
   FLAGS+=(-I "$ROOT/Sources/CPhotoCullImage/include" -I "$IMAGE"
     -L "$IMAGE" -L "$ROOT/.build/image-core/lib")
+  # The vendored SQLite amalgamation (Sources/CSQLite): its modulemap here, its
+  # own archive here. build_sqlite_module() must run before the first
+  # compile_check, which fingerprints the archive key of every -I directory.
+  # -lCSQLite is explicit because Sources/CSQLite's modulemap has no `link`
+  # directive (that one breaks SwiftPM's Linux link step); see the modulemap.
+  CLANG=$(xcrun --sdk macosx --find clang)
+  HOST_TARGET="$target"
+  SQLITE="$BUILD/sqlite"
+  FLAGS+=(-I "$SQLITE" -L "$SQLITE" -lCSQLite)
+  # Same defines as Package.swift's cSettings for CSQLite, so check binaries run
+  # exactly what the app ships. -Wno-ambiguous-macro matches its unsafeFlags.
+  SQLITE_CFLAGS=(-target "$HOST_TARGET" -isysroot "$sdk" -O2 -g0 -Wno-ambiguous-macro
+    -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_DQS=0
+    -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_LOAD_EXTENSION
+    -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR)
   CORE="$BUILD/core"
   CORE_SOURCES=("$ROOT"/Sources/PhotoCullCore/*.swift)
   APP_SOURCES=()
@@ -119,6 +134,31 @@ build_check_module() {
     -emit-module -emit-module-path "$dir/$name.swiftmodule" -module-name "$name" "$@"
 }
 
+# The vendored SQLite amalgamation as a check module every Core build can
+# import: one C source, one archive, and our modulemap next to it. A subshell
+# (like compile_check) so the cleanup trap's `stage` stays in scope.
+build_sqlite_module() (
+  local dir="$SQLITE" dest="$SQLITE/libCSQLite.a" key stage
+  mkdir -p -- "$dir"
+  cache_source "$ROOT/Sources/CSQLite/include/sqlite3.h" "$dir/sqlite3.h"
+  cache_source "$ROOT/Sources/CSQLite/include/module.modulemap" "$dir/module.modulemap"
+  key=$({
+    printf '%s\0' "$CLANG" "${SQLITE_CFLAGS[@]}" "$dest"
+    /usr/bin/shasum -a 256 "$ROOT/Sources/CSQLite/sqlite3.c" \
+      "$dir/sqlite3.h" "$dir/module.modulemap"
+  } | /usr/bin/shasum -a 256)
+  if [[ -f "$dest" && -f "$dest.key" && $(<"$dest.key") == "$key" ]]; then return; fi
+  printf 'Building %s\n' "${dest#"$BUILD/"}"
+  stage=$(mktemp -d "$dir/.build-XXXXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  rm -f -- "$dest.key"
+  "$CLANG" "${SQLITE_CFLAGS[@]}" -c "$ROOT/Sources/CSQLite/sqlite3.c" -o "$stage/sqlite3.o"
+  /usr/bin/libtool -static -o "$stage/libCSQLite.a" "$stage/sqlite3.o"
+  publish_check_file "$stage/libCSQLite.a" "$dest"
+  printf '%s\n' "$key" > "$stage/key"
+  publish_check_file "$stage/key" "$dest.key"
+)
+
 # The Swift wrapper over image-core, as a check module every Core build can
 # import. The Rust staticlib itself comes from scripts/build-image-core.sh.
 build_image_module() {
@@ -128,6 +168,7 @@ build_image_module() {
 
 build_regular_checks() {
   local check name app_built=false app="$BUILD/app" tests="$ROOT/Tests" harness="$ROOT/Sources/PhotoCullTests"
+  build_sqlite_module
   build_image_module
   build_check_module "$CORE" PhotoCullCore "${CORE_SOURCES[@]}"
   for check in "$@"; do
@@ -172,6 +213,7 @@ build_fixture_checks() {
   local fixture="$BUILD/fixture" test="$ROOT/Tests/App/FixtureStartupChecks.swift"
   local kind dest variant_core src
   local variant_app=()
+  build_sqlite_module
   build_image_module
   # The generator has no application sources.
   compile_check "$fixture/generator" -parse-as-library \

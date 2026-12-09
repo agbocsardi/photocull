@@ -1,0 +1,15 @@
+// Explicit (rather than SwiftPM-synthesised) so that scripts/lib/check-build.sh,
+// which compiles with raw swiftc, finds the same module. It is called CSQLite
+// rather than SQLite3 so it cannot collide with Apple's system SQLite3 module
+// (importing that one would link /usr/lib/libsqlite3.dylib instead of the
+// vendored build). `[system]` keeps the 700 KB header's diagnostics out of our
+// warning output.
+//
+// No `link "CSQLite"` here on purpose: SwiftPM compiles this target's objects
+// into the binary itself, and the Linux link step would then also demand a
+// libCSQLite that does not exist. The check scripts pass -lCSQLite against the
+// archive they build instead (scripts/lib/check-build.sh).
+module CSQLite [system] {
+    header "sqlite3.h"
+    export *
+}
