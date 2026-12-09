@@ -97,7 +97,7 @@ func run(_ options: ServeOptions) async throws {
             throw StartupError("could not start Immich uploads: \(error)")
         }
         log("immich uploads to \(immich.origin.absoluteString)")
-        LegacyImmichQueue.warnAboutRecords(cfg: library.cfg, log: log)
+        LegacyImmichQueue.warnAboutRecords(cfg: library.cfg, mode: library.mode, log: log)
         if let counts = try? await uploader?.immichStatus() {
             log("immich queue: \(counts.pending) pending, \(counts.failed) failed")
         }

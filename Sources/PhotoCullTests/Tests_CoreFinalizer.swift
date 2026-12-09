@@ -867,5 +867,30 @@ func suiteCoreFinalizer() throws {
         check(exists(trashRoot.appendingPathComponent("2026-01-07")), "a symlinked entry is kept")
         check(exists(outside), "a symlink target outside the trash is never touched")
         check(logs.contains { $0.contains("done-session") }, "the sweep logs what it removed")
+
+        // A finalized name reused by a newer session that is still recovering
+        // (its rejects are what a repair needs), and a date name a live session
+        // owns, are kept.
+        let reuse = try LibraryStore(root: root)
+        try reuse.createSession(id: "old-x", date: "2026-01-08", folderName: "reused")
+        try reuse.beginFinalize(sessionID: "old-x")
+        try reuse.finalize(sessionID: "old-x")
+        try reuse.createSession(id: "new-x", date: "2026-01-09", folderName: "reused")
+        try reuse.beginFinalize(sessionID: "new-x")
+        try reuse.markRecovering(sessionID: "new-x")
+        try reuse.createSession(id: "dated", date: "2026-01-10", folderName: "2026-01-10")
+        reuse.close()
+        try makeFolder("reused", ageDays: 60)
+        try makeFolder("2026-01-10", ageDays: 60)
+        // A WAL reader may create SQLite's -shm/-wal sidecars; what must not
+        // change is the database itself (no migration, no write).
+        let dbPath = root.appendingPathComponent(".photocull/state.db")
+        let before = try Data(contentsOf: dbPath)
+        TrashRetention.sweep(cfg: cfg, days: 30)
+        check(exists(trashRoot.appendingPathComponent("reused")),
+              "a finalized name now owned by a recovering session is kept")
+        check(exists(trashRoot.appendingPathComponent("2026-01-10")),
+              "a date folder a live session owns is kept")
+        check(try Data(contentsOf: dbPath) == before, "the read-only sweep does not write the database")
     }
 }

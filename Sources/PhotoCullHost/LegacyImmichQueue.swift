@@ -48,6 +48,7 @@ public enum LegacyImmichQueue {
         case invalidDate(String)
         case archiveFolderMissing(String)
         case archiveFolderUnsafe(String)
+        case ambiguousStem(date: String, first: String, second: String)
 
         public var description: String {
             switch self {
@@ -57,6 +58,9 @@ public enum LegacyImmichQueue {
                 return "there is no archive folder to re-queue: \(path)"
             case .archiveFolderUnsafe(let path):
                 return "\(path) is not a real directory; refusing to read it"
+            case .ambiguousStem(let date, let first, let second):
+                return "archive/\(date)/ holds \(first) and \(second), which the queue would "
+                    + "treat as one photo; rename or move one, then re-queue"
             }
         }
     }
@@ -71,11 +75,11 @@ public enum LegacyImmichQueue {
     /// Logs one line per leftover date record (docs/HOME-SERVER.md §10). Called at
     /// startup only when the Immich hand-off is configured — the records say
     /// nothing about a host that does not upload.
-    public static func warnAboutRecords(cfg: PCConfig, log: (String) -> Void) {
+    public static func warnAboutRecords(cfg: PCConfig, mode: LibraryMode, log: (String) -> Void) {
         let root = libraryRoot(cfg: cfg)
         // The repair must name the same library this host serves: a REAL host
         // needs its marker-proved root, a DEV one is the throwaway root already.
-        let target = LibraryMode.current == .real
+        let target = mode == .real
             ? "--real --data-root \(root.path) --immich-requeue-archive-date"
             : "--immich-requeue-archive-date"
         let left = records(root: root)
@@ -143,6 +147,17 @@ public enum LegacyImmichQueue {
         guard !entries.isEmpty else {
             log("immich: archive/\(date)/ holds no JPG or RAW to re-queue")
             return 0
+        }
+        // The queue holds one row per (stem, kind); two files that share both
+        // (IMG.JPG and IMG.JPEG, two RAW formats) can't both be queued, so the
+        // date is refused rather than half re-queued.
+        var seen: [String: String] = [:]
+        for entry in entries {
+            let key = "\(entry.stem)/\(entry.kind.rawValue)"
+            if let other = seen[key] {
+                throw RequeueError.ambiguousStem(date: date, first: other, second: entry.archivePath)
+            }
+            seen[key] = entry.archivePath
         }
         let store: LibraryStore
         do {

@@ -116,6 +116,12 @@ cleanup() {
         # A build can leave its result untagged as well; remove it by id.
         if [[ -n $BUILT_IMAGE_ID ]] && podman image exists "$BUILT_IMAGE_ID" >/dev/null 2>&1; then
             podman rmi -f "$BUILT_IMAGE_ID" >/dev/null 2>&1 && printf '   removed image %s\n' "$BUILT_IMAGE_ID"
+        fi        # Untagged images this run's build left (its build stage), by id.
+        if [[ -f $WORK/images-before ]]; then
+            podman images -q --no-trunc --filter dangling=true | sort -u \
+                | comm -13 "$WORK/images-before" - | while read -r id; do
+                    podman rmi "$id" >/dev/null 2>&1 && printf '   removed build-stage image %s\n' "${id:7:12}"
+                done
         fi
     fi
     if [[ $STARTED_MACHINE -eq 1 ]]; then
@@ -271,6 +277,9 @@ if [[ $KEEP_IMAGE -eq 1 ]]; then
     podman image exists "$IMAGE" || die "E2E_IMAGE=$IMAGE does not exist"
     note "reusing $IMAGE (E2E_IMAGE set: no build, no removal)"
 else
+    # The multi-stage build leaves its ~6 GB build stage as an untagged image;
+    # record which images existed so cleanup removes only what this run made.
+    podman images -q --no-trunc | sort -u > "$WORK/images-before"
     if ! alarm "$BUILD_TIMEOUT" podman build -f "$ROOT/deploy/Dockerfile" -t "$IMAGE" "$ROOT" \
             > "$WORK/build.log" 2>&1; then
         tail -40 "$WORK/build.log" >&2

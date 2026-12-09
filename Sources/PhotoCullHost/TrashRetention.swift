@@ -51,9 +51,13 @@ public enum TrashRetention {
             log("trash retention: cannot read \(root.path)")
             return
         }
-        let sessions = finalizedSessionFolders(cfg: cfg, log: log)
+        guard let sessions = sessionFolders(cfg: cfg, log: log) else {
+            log("trash retention: cannot read the library store; nothing removed")
+            return
+        }
         let cutoff = Date().timeIntervalSince1970 - Double(days) * 86_400
-        for name in names.sorted() where isSwept(name, sessionFolders: sessions) {
+        for name in names.sorted() where isSwept(name, finalized: sessions.finalized,
+                                                  live: sessions.live) {
             let folder = root.appendingPathComponent(name)
             var entry = stat()
             // lstat: a symlink is its own type here, so it is never followed.
@@ -69,47 +73,46 @@ public enum TrashRetention {
     }
 
     /// A trash folder is swept when it is a legacy `YYYY-MM-DD` folder or the
-    /// folder name of a finalized session. `undated` is never swept.
-    private static func isSwept(_ name: String, sessionFolders: Set<String>) -> Bool {
+    /// folder name of a finalized session, and no open, finalizing or
+    /// recovering session owns that name now (folder names are reused after a
+    /// finalize, and an interrupted finalize's rejects are what recovery needs).
+    /// `undated` is never swept.
+    private static func isSwept(_ name: String, finalized: Set<String>, live: Set<String>) -> Bool {
+        guard !live.contains(name) else { return false }
         if name != "undated", SyncStore.validDate(name) { return true }
-        return sessionFolders.contains(name)
+        return finalized.contains(name)
     }
 
-    /// The `folder_name` of every finalized session in `state.db`. Read-only: a
-    /// missing database is an empty set, never a database this sweep creates.
-    private static func finalizedSessionFolders(cfg: PCConfig,
-                                                log: (String) -> Void) -> Set<String> {
-        var names = Set<String>()
+    /// Folder names of finalized sessions, and of sessions that still own their
+    /// folder (open, finalizing, recovering). Opened read-only — no migration,
+    /// no WAL switch — so the sweep never writes the database. A missing
+    /// database means no sessions; an unreadable one returns nil (sweep nothing).
+    private static func sessionFolders(cfg: PCConfig, log: (String) -> Void)
+        -> (finalized: Set<String>, live: Set<String>)? {
+        var finalized = Set<String>(), live = Set<String>()
         let root = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
             .deletingLastPathComponent()
-        guard FileManager.default.fileExists(atPath: LibraryStore.databasePath(root: root).path) else {
-            return names
-        }
-        let store: LibraryStore
+        let path = LibraryStore.databasePath(root: root).path
+        guard FileManager.default.fileExists(atPath: path) else { return (finalized, live) }
         do {
-            store = try LibraryStore(root: root)
-        } catch {
-            log("trash retention: cannot open the library store: \(error.localizedDescription)")
-            return names
-        }
-        defer { store.close() }
-        let sessions: [SessionRecord]
-        do {
-            sessions = try store.sessions()
+            let db = try SQLiteDatabase.openReadOnly(path: path)
+            defer { db.close() }
+            let statement = try db.prepare("SELECT folder_name, status FROM sessions")
+            while try statement.step() == .row {
+                guard let name = statement.text(at: 0), let status = statement.text(at: 1) else { continue }
+                // A folder name is one path component by construction; anything
+                // else in a foreign database is not a folder this sweep may name.
+                guard isPlainName(name) else {
+                    log("trash retention: refused session folder \(name)")
+                    continue
+                }
+                if status == "finalized" { finalized.insert(name) } else { live.insert(name) }
+            }
         } catch {
             log("trash retention: cannot read sessions: \(error.localizedDescription)")
-            return names
+            return nil
         }
-        for record in sessions where record.status == .finalized {
-            // A folder name is one path component by construction; anything else
-            // in a foreign database is not a folder this sweep may name.
-            guard isPlainName(record.folderName) else {
-                log("trash retention: refused session folder \(record.folderName)")
-                continue
-            }
-            names.insert(record.folderName)
-        }
-        return names
+        return (finalized, live)
     }
 
     private static func isPlainName(_ name: String) -> Bool {

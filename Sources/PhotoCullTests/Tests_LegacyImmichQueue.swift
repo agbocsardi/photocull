@@ -64,8 +64,12 @@ func suiteLegacyImmichQueue() throws {
         check(!left.isEmpty, "leftover records are reported as present")
 
         var warnings: [String] = []
-        LegacyImmichQueue.warnAboutRecords(cfg: cfg, log: { warnings.append($0) })
+        LegacyImmichQueue.warnAboutRecords(cfg: cfg, mode: .dev, log: { warnings.append($0) })
         checkEqual(warnings.count, 2, "one warning per leftover date")
+        var realWarnings: [String] = []
+        LegacyImmichQueue.warnAboutRecords(cfg: cfg, mode: .real, log: { realWarnings.append($0) })
+        check(realWarnings.allSatisfy { $0.contains("--real --data-root") },
+              "a REAL host's warning names the REAL library")
         check(warnings.contains {
             $0.contains(".photocull-immich/pending/2026-01-01")
                 && $0.contains("--immich-requeue-archive-date 2026-01-01")
@@ -118,6 +122,18 @@ func suiteLegacyImmichQueue() throws {
         checkEqual(try store.immichQueue(sessionID: "legacy-\(date)").count, 2,
                    "the queue still holds exactly two rows")
         store.close()
+
+        // Two files of one stem and kind can't both be queued: refused whole.
+        let twin = root.appendingPathComponent("archive").appendingPathComponent("2026-02-05")
+        try writeFile(twin.appendingPathComponent("IMG.JPG"), Data([1]))
+        try writeFile(twin.appendingPathComponent("IMG.JPEG"), Data([2]))
+        do {
+            _ = try LegacyImmichQueue.requeueArchiveDate(cfg: cfg, date: "2026-02-05")
+            check(false, "a date with two JPGs of one stem is refused")
+        } catch let error as LegacyImmichQueue.RequeueError {
+            check("\(error)".contains("IMG.JPEG") && "\(error)".contains("IMG.JPG"),
+                  "the refusal names both files")
+        }
 
         do {
             _ = try LegacyImmichQueue.requeueArchiveDate(cfg: cfg, date: "2026-02-04")

@@ -435,7 +435,8 @@ public struct LibraryCullBackend: CullBackend {
                                   source: UploadPreview) {
         guard photo.exifJSON == nil, source.landed,
               let json = PhotoExifCache.json(fileAt: source.url) else { return }
-        try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem, json: json)
+        try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem, json: json,
+                                source: photo)
     }
 
     /// The complete JPG's URL, or nil when the store has none for this stem.
