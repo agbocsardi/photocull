@@ -59,11 +59,134 @@ public enum LibraryMode: Equatable, Sendable {
     /// dev root fail this test. Used to reject dev configs or Settings saves
     /// that would point at real (or any outside) folders.
     public static func devContains(_ path: String) -> Bool {
-        let root = canonical(devRoot) ?? devRoot
+        contains(path, root: canonical(devRoot) ?? devRoot)
+    }
+
+    /// The real library (`~/Pictures/PhotoCull`) and the real config folder
+    /// (`~/.config/photocull`): the two places a disposable run never opens.
+    static func realDataRoots() -> [String] {
+        [NSHomeDirectory() + "/Pictures/PhotoCull", NSHomeDirectory() + "/.config/photocull"]
+    }
+
+    /// Whether `path` is (or resolves into) the real library or the real config
+    /// folder. Read-only: it stats ancestors, it never creates anything.
+    public static func realDataContains(_ path: String) -> Bool {
+        realDataRoots().contains { contains(path, root: canonical($0) ?? $0) }
+    }
+
+    /// `<parent of inbox>`: the library root that holds `.photocull/state.db`,
+    /// `trash/`, the preview cache and the upload staging folders.
+    ///
+    /// This is the one derivation of "the database root of a config": the store
+    /// and everything that has to sit beside the inbox live in the inbox's
+    /// parent, so an inbox that is its own parent (`/`) has no library root at
+    /// all. `requireLibraryRoots` uses it, and `PCConfig.validate` reports the
+    /// same root the client opens.
+    public static func libraryRoot(forInbox inbox: String) -> String {
+        var path = PCConfig.expandHome(inbox)
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return (path as NSString).deletingLastPathComponent
+    }
+
+    /// The two folders one library spans: the inbox whose subfolders are the
+    /// sessions, and the root that holds `.photocull/` beside it.
+    public struct LibraryRoots: Sendable, Equatable {
+        public var inbox: String
+        public var root: String
+
+        public init(inbox: String, root: String) {
+            self.inbox = inbox
+            self.root = root
+        }
+    }
+
+    /// Whether a config's library may be opened in this mode, throwing instead
+    /// of returning a Bool so a caller cannot forget the check.
+    ///
+    /// This is the gate every store-opening client calls *before* it touches
+    /// the disk — `LibraryStore(root:)` creates `<root>/.photocull/`, so a folder
+    /// checked too late would already have written there. It derives the root
+    /// with `libraryRoot(forInbox:)` and then judges **both** folders, each after
+    /// realpath, so a symlink cannot smuggle either one out of the folders this
+    /// mode may open:
+    ///
+    ///   * DEV opens only the throwaway dev library: the inbox *and* the root
+    ///     must resolve inside `devRoot` (the rule `PCConfig.validate` and the
+    ///     DEV loader apply). Checking only the root missed an inbox that is a
+    ///     symlink out of the dev library.
+    ///   * REAL opens anything except the dev library: neither folder may
+    ///     resolve into it, so an installed app can never cull the throwaway
+    ///     one.
+    ///   * FIXTURE opens only the generated fixture root `PCConfig.loadFixture`
+    ///     accepts, with the inbox inside it, and never real data or the dev
+    ///     library.
+    ///
+    /// `path` is a configured folder (`paths.inbox`), `~`-expanded here.
+    public static func requireLibraryRoots(inbox path: String,
+                                           mode: LibraryMode = current) throws -> LibraryRoots {
+        var inbox = PCConfig.expandHome(path)
+        while inbox.count > 1, inbox.hasSuffix("/") { inbox.removeLast() }
+        guard inbox.utf8.first == UInt8(ascii: "/") else {
+            throw LibraryClientError.refusedRoot(
+                path: inbox, reason: "the inbox needs an absolute path: \(inbox)")
+        }
+        let root = libraryRoot(forInbox: inbox)
+        func refuse(_ path: String, _ reason: String) -> LibraryClientError {
+            LibraryClientError.refusedRoot(path: path, reason: reason)
+        }
+        // The store, its trash and its staging folders are the inbox's siblings,
+        // never the inbox itself: there is nowhere to put them.
+        guard root != inbox else {
+            throw refuse(inbox, "the inbox cannot be the library root itself: \(inbox)")
+        }
+        let dev = canonical(devRoot) ?? devRoot
+        switch mode {
+        case .dev:
+            // An inbox that *is* the dev root lands here too: its database root
+            // would be `~/Library/Caches`, outside the dev library.
+            guard contains(root, root: dev) else {
+                throw refuse(root, "development runs only open a library inside \(devRoot): "
+                    + "the inbox \(inbox) would put its database root at \(root)")
+            }
+            guard contains(inbox, root: dev) else {
+                throw refuse(inbox, "development runs only open an inbox inside \(devRoot): "
+                    + "\(inbox) resolves outside it")
+            }
+        case .real:
+            guard !contains(inbox, root: dev) else {
+                throw refuse(inbox, "the installed app (REAL) never opens the development library: \(inbox)")
+            }
+            guard !contains(root, root: dev) else {
+                throw refuse(root, "the installed app (REAL) never opens the development library: \(root)")
+            }
+        case .fixture:
+            let resolved = canonical(root) ?? root
+            guard PCConfig.isGeneratedFixtureRoot(resolved) else {
+                throw refuse(root, "fixture runs only open a generated fixture root under "
+                    + "/private/tmp, not \(root)")
+            }
+            guard contains(inbox, root: resolved) else {
+                throw refuse(inbox, "the fixture inbox must be inside its generated root "
+                    + "\(resolved): \(inbox)")
+            }
+            for folder in [root, inbox] {
+                guard !realDataContains(folder) else {
+                    throw refuse(folder, "fixture runs never open real data: \(folder)")
+                }
+                guard !devContains(folder) else {
+                    throw refuse(folder, "fixture runs never open the development library: \(folder)")
+                }
+            }
+        }
+        return LibraryRoots(inbox: inbox, root: root)
+    }
+
+    /// Canonical containment of `path` in `root`, for an existing or not-yet
+    /// existing path: realpath resolves only what exists, so containment is
+    /// judged from the deepest existing ancestor.
+    private static func contains(_ path: String, root: String) -> Bool {
         var candidate = PCConfig.expandHome(path)
         var resolved = canonical(candidate)
-        // realpath only resolves existing paths; walk up to the deepest
-        // existing ancestor and judge containment from there.
         while resolved == nil {
             let parent = (candidate as NSString).deletingLastPathComponent
             guard parent != candidate else { return false }

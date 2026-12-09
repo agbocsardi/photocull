@@ -46,6 +46,9 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("ImmichUploader", suiteImmichUploader))
     // The culling API's host side on that store: sessions by id (Slice 2a).
     runners.append(("LibraryCullBackend", suiteLibraryCullBackend))
+    // The Mac's library behind `LibraryClient` (Slice 3a): list/detail on the
+    // store, stamped writes, the shared change stream, mode-gated roots.
+    runners.append(("LocalLibraryClient", suiteLocalLibraryClient))
     // The finalize route on that store: claim, store-authoritative sidecar,
     // finalized commit, and the reopen/recovering responses to a refusal.
     runners.append(("CoreFinalizer", suiteCoreFinalizer))
