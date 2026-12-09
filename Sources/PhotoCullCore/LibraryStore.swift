@@ -553,44 +553,93 @@ public final class LibraryStore {
             }
             let existing = try photoRow(photo.sessionID, photo.stem)
             if existing == photo { return current }   // no change, no write, no new rev
-            let statement = try db.prepare("""
-                INSERT INTO photos
-                    (session_id, stem, jpg_name, jpg_size, jpg_sha256, jpg_mtime_ns,
-                     jpg_state, jpg_received, raw_name, raw_size, raw_sha256,
-                     raw_mtime_ns, raw_state, raw_received, preview_etag, exif_json)
-                VALUES
-                    (:session, :stem, :jpg_name, :jpg_size, :jpg_sha, :jpg_mtime,
-                     :jpg_state, :jpg_received, :raw_name, :raw_size, :raw_sha,
-                     :raw_mtime, :raw_state, :raw_received, :etag, :exif)
-                ON CONFLICT(session_id, stem) DO UPDATE SET
-                    jpg_name = excluded.jpg_name, jpg_size = excluded.jpg_size,
-                    jpg_sha256 = excluded.jpg_sha256, jpg_mtime_ns = excluded.jpg_mtime_ns,
-                    jpg_state = excluded.jpg_state, jpg_received = excluded.jpg_received,
-                    raw_name = excluded.raw_name, raw_size = excluded.raw_size,
-                    raw_sha256 = excluded.raw_sha256, raw_mtime_ns = excluded.raw_mtime_ns,
-                    raw_state = excluded.raw_state, raw_received = excluded.raw_received,
-                    preview_etag = excluded.preview_etag, exif_json = excluded.exif_json
-                """)
-            try statement.bindText(photo.sessionID, named: ":session")
-            try statement.bindText(photo.stem, named: ":stem")
-            try bindOptionalText(statement, photo.jpgName, named: ":jpg_name")
-            try bindOptionalInt64(statement, photo.jpgSize, named: ":jpg_size")
-            try bindOptionalText(statement, photo.jpgSHA256, named: ":jpg_sha")
-            try bindOptionalInt64(statement, photo.jpgMTimeNS, named: ":jpg_mtime")
-            try statement.bindText(photo.jpgState.rawValue, named: ":jpg_state")
-            try statement.bindInt64(photo.jpgReceived, named: ":jpg_received")
-            try bindOptionalText(statement, photo.rawName, named: ":raw_name")
-            try bindOptionalInt64(statement, photo.rawSize, named: ":raw_size")
-            try bindOptionalText(statement, photo.rawSHA256, named: ":raw_sha")
-            try bindOptionalInt64(statement, photo.rawMTimeNS, named: ":raw_mtime")
-            try statement.bindText(photo.rawState.rawValue, named: ":raw_state")
-            try statement.bindInt64(photo.rawReceived, named: ":raw_received")
-            try bindOptionalText(statement, photo.previewETag, named: ":etag")
-            try bindOptionalText(statement, photo.exifJSON, named: ":exif")
-            guard try statement.step() == .done else {
-                throw LibraryStoreError.invalidValue("photo upsert returned a row")
-            }
+            try writePhoto(photo)
             return try bumpRev(current)
+        }
+    }
+
+    /// Rewrites a session's photo rows in one transaction: `change` gets the
+    /// current rows (read under the write lock) and returns the rows to write
+    /// and the stems to delete. Identical rows are skipped and `rev` is bumped
+    /// once, only when something was written. Disk reconciliation uses this so
+    /// a pass is all-or-nothing and never merges against a stale snapshot.
+    @discardableResult
+    public func updatePhotos(
+        sessionID: String,
+        _ change: ([String: PhotoRecord]) throws -> (upserts: [PhotoRecord], deletes: [String])
+    ) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedWritableSession(sessionID)
+            var rows: [String: PhotoRecord] = [:]
+            for row in try photos(sessionID: sessionID) { rows[row.stem] = row }
+            let (upserts, deletes) = try change(rows)
+            let upsertStems = upserts.map { $0.stem.uppercased() }
+            let deleteStems = Set(deletes.map { $0.uppercased() })
+            guard Set(upsertStems).count == upsertStems.count,
+                  deleteStems.isDisjoint(with: upsertStems) else {
+                throw LibraryStoreError.invalidValue("a stem is upserted or deleted more than once")
+            }
+            var wrote = false
+            for var photo in upserts {
+                photo.stem = photo.stem.uppercased()
+                guard photo.sessionID == sessionID, !photo.stem.isEmpty else {
+                    throw LibraryStoreError.invalidValue("photo row for another session or empty stem")
+                }
+                if rows[photo.stem] == photo { continue }
+                try writePhoto(photo)
+                wrote = true
+            }
+            for stem in deletes {
+                let statement = try db.prepare(
+                    "DELETE FROM photos WHERE session_id = :session AND stem = :stem")
+                try statement.bindText(sessionID, named: ":session")
+                try statement.bindText(stem.uppercased(), named: ":stem")
+                guard try statement.step() == .done else {
+                    throw LibraryStoreError.invalidValue("photo delete returned a row")
+                }
+                if db.changes > 0 { wrote = true }
+            }
+            return wrote ? try bumpRev(current) : current
+        }
+    }
+
+    private func writePhoto(_ photo: PhotoRecord) throws {
+        let statement = try db.prepare("""
+            INSERT INTO photos
+                (session_id, stem, jpg_name, jpg_size, jpg_sha256, jpg_mtime_ns,
+                 jpg_state, jpg_received, raw_name, raw_size, raw_sha256,
+                 raw_mtime_ns, raw_state, raw_received, preview_etag, exif_json)
+            VALUES
+                (:session, :stem, :jpg_name, :jpg_size, :jpg_sha, :jpg_mtime,
+                 :jpg_state, :jpg_received, :raw_name, :raw_size, :raw_sha,
+                 :raw_mtime, :raw_state, :raw_received, :etag, :exif)
+            ON CONFLICT(session_id, stem) DO UPDATE SET
+                jpg_name = excluded.jpg_name, jpg_size = excluded.jpg_size,
+                jpg_sha256 = excluded.jpg_sha256, jpg_mtime_ns = excluded.jpg_mtime_ns,
+                jpg_state = excluded.jpg_state, jpg_received = excluded.jpg_received,
+                raw_name = excluded.raw_name, raw_size = excluded.raw_size,
+                raw_sha256 = excluded.raw_sha256, raw_mtime_ns = excluded.raw_mtime_ns,
+                raw_state = excluded.raw_state, raw_received = excluded.raw_received,
+                preview_etag = excluded.preview_etag, exif_json = excluded.exif_json
+            """)
+        try statement.bindText(photo.sessionID, named: ":session")
+        try statement.bindText(photo.stem, named: ":stem")
+        try bindOptionalText(statement, photo.jpgName, named: ":jpg_name")
+        try bindOptionalInt64(statement, photo.jpgSize, named: ":jpg_size")
+        try bindOptionalText(statement, photo.jpgSHA256, named: ":jpg_sha")
+        try bindOptionalInt64(statement, photo.jpgMTimeNS, named: ":jpg_mtime")
+        try statement.bindText(photo.jpgState.rawValue, named: ":jpg_state")
+        try statement.bindInt64(photo.jpgReceived, named: ":jpg_received")
+        try bindOptionalText(statement, photo.rawName, named: ":raw_name")
+        try bindOptionalInt64(statement, photo.rawSize, named: ":raw_size")
+        try bindOptionalText(statement, photo.rawSHA256, named: ":raw_sha")
+        try bindOptionalInt64(statement, photo.rawMTimeNS, named: ":raw_mtime")
+        try statement.bindText(photo.rawState.rawValue, named: ":raw_state")
+        try statement.bindInt64(photo.rawReceived, named: ":raw_received")
+        try bindOptionalText(statement, photo.previewETag, named: ":etag")
+        try bindOptionalText(statement, photo.exifJSON, named: ":exif")
+        guard try statement.step() == .done else {
+            throw LibraryStoreError.invalidValue("photo upsert returned a row")
         }
     }
 
