@@ -12,10 +12,10 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 ## Slice 1 — `CSQLite` + `LibraryStore` in `PhotoCullCore`
 - [x] Add `Sources/CSQLite` target with vendored SQLite amalgamation (`sqlite3.c` / `sqlite3.h`, WAL + FTS off / minimal flags) so macOS and static Linux Docker builds share the exact same SQLite with zero system deps
 - [x] Add thin, typed Swift SQLite wrapper (prepared statements, transactions, `busy_timeout`, WAL pragma, foreign keys)
-- [ ] Implement `LibraryStore` schema (`sessions`, `photos`, `decisions`, `immich_queue`, schema versioning/migrations) under `<root>/.photocull/state.db`
+- [x] Implement `LibraryStore` schema (`sessions`, `photos`, `decisions`, `immich_queue`, schema versioning/migrations) under `<root>/.photocull/state.db`
 - [ ] Implement disk reconciliation (`inbox/` ↔ `photos` table) preserving decisions when files change/disappear and invalidating previews/EXIF on `(size, mtime)` change
 - [ ] Implement one-time `.photocull.json` auto-import (including pre-stamp decisions) when opening an inbox folder not yet tracked in `state.db`
-- [ ] Implement atomic session state transitions (`open` → `finalizing` → `finalized` + `immich_queue` insert; `recovering` on crash journal detection)
+- [x] Implement atomic session state transitions (`open` → `finalizing` → `finalized` + `immich_queue` insert; `recovering` on crash journal detection)
 - [ ] Add `PhotoCullTests` coverage for `LibraryStore` (WAL concurrency, LWW merge, disk reconcile, one-time sidecar import, crash/recovering guard) and verify macOS + Linux builds
 
 ## Slice 2 — `photocull-serve` + HTTP API v2
@@ -56,6 +56,11 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [ ] Run full verification: `scripts/check-all.sh --with-fixture-startup`, pinned Linux Docker build, and real-data isolation check
 
 ## Log
+
+### 2026-12-10
+- `LibraryStore` (Slice 1, first half): `Sources/PhotoCullCore/LibraryStore.swift` opens `<root>/.photocull/state.db` through the vendored `SQLiteDatabase` (unmodified) and migrates `user_version` 0 → 1 in one transaction, creating the §2.3 tables. Migrations are an ordered list, so v2 appends one entry. Public surface: `createSession`, `session(s)`, `requireWritable` (refuses `finalizing`/`recovering` with `sessionNotWritable`, `finalized` with `sessionFinalized`), `beginFinalize`, `finalize(immich:)` (status + `finalized_at` + queue rows in one transaction), `markRecovering`, `resumeFinalize`, `upsertPhoto`/`deletePhoto`/`photos`, `applyChanges` (per-field LWW, future stamps clamped to now + 60 s, `rev` bumped once and only on a real change), `decisions`, `detail`, `immichQueue`. Type names avoid the existing `PhotoCullServer.SessionStatus`/`SessionDetail`/`SessionChange`: the status is `LibrarySessionStatus`, the detail is `LibrarySessionDetail`, and LWW input reuses `PhotoCullCore.SessionChange`.
+- New `LibraryStore` suite (106 checks, temp dirs only) covering the empty-root migration, reopen idempotence, illegal transitions, the recovering guard on every write path, the full finalize transaction, LWW (stale/equal/newer stamps, order-independent merge, clamping, invalid values), `rev` monotonicity and two WAL connections writing concurrently; plus macOS `scripts/test.sh`, `swift build --build-system native --product PhotoCull`, and the pinned `swift:6.2-noble` Linux build + the same two suites in `/tmp/build`. Live-data check empty.
+- Next: disk reconciliation (`inbox/` ↔ `photos`) and the one-time `.photocull.json` import, which are the rest of Slice 1.
 
 ### 2026-12-09
 - Merged Slice 0 (edit-upload removal), Slice 1a (vendored SQLite 3.55.0 + `SQLiteDatabase` wrapper) and the image-core EXIF summary (`pc_exif_json`), each after an adversarial review. Review fixes: a failed server edit render no longer keeps a stale `-edit.jpg` for Immich; EXIF orientation now matches the probe's oriented size, and CR3 reports `is_raw`; SQLite sets `busy_timeout` before WAL, checks that WAL took effect, and rejects multi-statement `prepare`.
