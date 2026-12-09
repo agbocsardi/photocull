@@ -67,6 +67,18 @@ private func jsonData<T: Encodable>(_ value: T) -> Data {
     (try? JSONEncoder().encode(value)) ?? Data()
 }
 
+/// A RAF container whose fixed header fields (big-endian u32 at 84 and 88) point
+/// at the embedded JPEG, the shape image-core's preview extraction reads.
+private func rafContainer(preview: Data) -> Data {
+    let start = 128
+    var out = Data(repeating: 0, count: start)
+    out.replaceSubrange(0..<15, with: Data("FUJIFILMCCD-RAW".utf8))
+    out.replaceSubrange(16..<20, with: Data("0201".utf8))
+    withUnsafeBytes(of: UInt32(start).bigEndian) { out.replaceSubrange(84..<88, with: $0) }
+    withUnsafeBytes(of: UInt32(preview.count).bigEndian) { out.replaceSubrange(88..<92, with: $0) }
+    return out + preview
+}
+
 // MARK: - Loopback client
 
 private struct APIResponse {
@@ -542,6 +554,35 @@ func suiteUploadRoutes() throws {
                 .appendingPathComponent("shoot-6").appendingPathComponent("DSCF6000.jpg")
             check(FileManager.default.fileExists(atPath: cached.path),
                   "the preview is cached outside the inbox, keyed by the session folder")
+        }
+    }
+
+    // MARK: the RAW may arrive before the JPG it is paired with
+
+    asyncBlock("a landed RAW previews a stem whose declared JPG has not arrived") {
+        try await withServer("raw-first") { _, _, server in
+            let client = server.client
+            let rawBytes = rafContainer(preview: tinyJPEG)
+            let manifest = UploadManifestBody(
+                id: "shoot-7", date: "2026-04-09",
+                photos: [photo("DSCF7000", jpg: bytes(500, seed: 4), raw: rawBytes)])
+            _ = try await client.request("POST", "/api/uploads/sessions", body: jsonData(manifest))
+
+            // Only the RAW lands, and no preview was uploaded: the declaration
+            // of the missing JPG must not shadow the RAW's embedded JPEG.
+            let put = try await client.request(
+                "PUT", "/api/uploads/sessions/shoot-7/files/DSCF7000.RAF?offset=0", body: rawBytes)
+            checkEqual(status(put), 200, "the RAW lands while the JPG is still declared only")
+            let preview = try await client.request("GET", "/api/sessions/shoot-7/photos/DSCF7000/preview")
+            checkEqual(status(preview), 200, "the RAW's embedded JPEG serves the preview")
+            checkEqual(preview.headers["content-type"], "image/jpeg", "the preview is a JPEG")
+            check(!preview.body.isEmpty, "the embedded JPEG was rendered")
+
+            let statusAfter = try await client.request("GET", "/api/uploads/sessions/shoot-7")
+            let body = try statusAfter.decode(UploadSessionResponse.self)
+            checkEqual(body.photos[0].jpg?.state ?? "", "missing", "the JPG is still missing")
+            checkEqual(body.photos[0].raw?.state ?? "", "complete", "the RAW is complete")
+            checkEqual(body.previews, ["DSCF7000"], "status reports the RAW-backed preview ready")
         }
     }
 

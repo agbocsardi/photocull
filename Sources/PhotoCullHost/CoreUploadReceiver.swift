@@ -231,36 +231,47 @@ struct UploadPreview {
     /// exactly the stamp a preview uploaded ahead of the original carries.
     var declaration: SyncFile? { landed ? nil : stamp }
 
-    /// The first source of a stem: its JPG (when declared or complete), else its
-    /// RAW, the same choice `PreviewStore`'s callers make everywhere else.
+    /// The first source of a stem: its complete JPG, else its complete RAW (the
+    /// embedded JPEG image-core renders), and only then the declaration of a
+    /// file that has not landed — the same choice `PreviewStore`'s callers make
+    /// everywhere else (`SyncSessionPhoto.previewSourceURL`: `jpg ?? raw`).
+    ///
+    /// A declared slot is a stamp, not a source: with no bytes on disk it can
+    /// only serve the preview uploaded ahead of that original, which is exactly
+    /// what `PreviewStore` matches it against. It must never shadow a slot that
+    /// *has* landed, or a stem whose RAW arrived first answers 404 for a preview
+    /// the RAW could render.
     static func source(record: SessionRecord, photo: PhotoRecord, inbox: URL) -> UploadPreview? {
         let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: record.folderName)
-        for slot in [(photo.jpgName, photo.jpgState, photo.jpgSize, photo.jpgMTimeNS, photo.jpgSHA256),
-                     (photo.rawName, photo.rawState, photo.rawSize, photo.rawMTimeNS, photo.rawSHA256)] {
-            let (name, state, size, mtime, sha) = slot
+        let slots: [(name: String?, state: PhotoFileState, size: Int64?, mtime: Int64?, sha: String?)] = [
+            (photo.jpgName, photo.jpgState, photo.jpgSize, photo.jpgMTimeNS, photo.jpgSHA256),
+            (photo.rawName, photo.rawState, photo.rawSize, photo.rawMTimeNS, photo.rawSHA256),
+        ]
+        for (name, state, size, mtime, sha) in slots where state == .complete {
             guard let name else { continue }
             let url = folder.appendingPathComponent(name)
-            if state == .complete {
-                // A complete slot's recorded stamp is what the landed file
-                // carries; a file found by a scan has both values from disk.
-                if let size, let mtime {
-                    return UploadPreview(url: url,
-                                         stamp: SyncFile(name: name, size: size,
-                                                         sha256: sha ?? "", mtimeNs: mtime),
-                                         landed: true)
-                }
-                if let stamp = try? SyncHash.stamp(fileAt: url.path) {
-                    return UploadPreview(url: url,
-                                         stamp: SyncFile(name: name, size: stamp.size,
-                                                         sha256: sha ?? "", mtimeNs: stamp.mtimeNs),
-                                         landed: true)
-                }
-                return nil
+            // A complete slot's recorded stamp is what the landed file carries;
+            // a file found by a scan has both values from disk.
+            if let size, let mtime {
+                return UploadPreview(url: url,
+                                     stamp: SyncFile(name: name, size: size,
+                                                     sha256: sha ?? "", mtimeNs: mtime),
+                                     landed: true)
             }
+            if let stamp = try? SyncHash.stamp(fileAt: url.path) {
+                return UploadPreview(url: url,
+                                     stamp: SyncFile(name: name, size: stamp.size,
+                                                     sha256: sha ?? "", mtimeNs: stamp.mtimeNs),
+                                     landed: true)
+            }
+            return nil
+        }
+        for (name, _, size, mtime, sha) in slots {
+            guard let name else { continue }
             // A declared slot always carries all three; a slot without them has
             // no source to stamp a preview against yet.
             guard let size, let mtime, let sha else { return nil }
-            return UploadPreview(url: url,
+            return UploadPreview(url: folder.appendingPathComponent(name),
                                  stamp: SyncFile(name: name, size: size, sha256: sha,
                                                  mtimeNs: mtime),
                                  landed: false)

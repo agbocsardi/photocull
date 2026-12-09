@@ -181,6 +181,80 @@ func suiteCoreFinalizer() throws {
                    "the detail reports the reopened session")
     }
 
+    // MARK: - a v2 upload must finish arriving before it can be finalized
+
+    asyncBlock("v2-still-arriving") {
+        let (root, cfg) = try tempLibrary("v2-arriving")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-03-01"
+        let jpgBytes = Data(repeating: 0x60, count: 32)
+        let rawBytes = Data(repeating: 0x61, count: 64)
+        let jpgMTime: Int64 = 1_770_000_000_123_456_789
+        let rawMTime: Int64 = 1_770_000_000_987_654_321
+        // A v2 declaration: both files are on their way, and the store records
+        // them `missing` until each one lands.
+        let declared = UploadManifest(id: "shoot-arriving", date: date, photos: [
+            UploadPhoto(stem: "DSCF0200",
+                        jpg: UploadFile(name: "DSCF0200.JPG", size: Int64(jpgBytes.count),
+                                        sha256: SyncHash.hex(jpgBytes), mtimeNS: jpgMTime),
+                        raw: UploadFile(name: "DSCF0200.RAF", size: Int64(rawBytes.count),
+                                        sha256: SyncHash.hex(rawBytes), mtimeNS: rawMTime)),
+        ])
+        let id = declared.id
+        do {
+            let store = try LibraryStore(root: root)
+            _ = try LibraryUploads.declare(declared, in: store, config: cfg)
+            let writer = try LibraryUploads.beginWrite(sessionID: id, name: "DSCF0200.JPG",
+                                                       offset: 0, in: store)
+            try writer.write(jpgBytes)
+            checkEqual(try writer.finish().state, .complete,
+                       "the JPG lands while the RAW is still on its way")
+            store.close()
+        }
+
+        // A preview is enough to cull with: the photo can be decided while its
+        // declared RAW is still missing.
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0200", value: .decision(.keep), at: at),
+        ])
+
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "a session whose declared RAW is still arriving is refused")
+        } catch let error as CullBackendError {
+            if case .conflict(let message) = error {
+                check(message.contains("1 file(s) still arriving"),
+                      "the refusal counts the file that has not landed")
+            } else {
+                check(false, "a still-arriving upload is a 409 conflict (got \(error))")
+            }
+        }
+        checkEqual(try status(root, id), .open, "the refusal reopens the session")
+        check(exists(sessionFile(root, id, "DSCF0200.JPG")), "the landed JPG stays in the inbox")
+        check(!exists(archived(root, id, "DSCF0200.JPG")), "nothing was archived")
+        check(!exists(trashed(root, id, "DSCF0200.JPG")), "nothing was trashed")
+
+        // Uploads are accepted again once the refusal reopened the session, and
+        // the archive takes both files as soon as the last one has landed.
+        do {
+            let store = try LibraryStore(root: root)
+            let writer = try LibraryUploads.beginWrite(sessionID: id, name: "DSCF0200.RAF",
+                                                       offset: 0, in: store)
+            try writer.write(rawBytes)
+            checkEqual(try writer.finish().state, .complete, "the RAW lands on the retry")
+            store.close()
+        }
+        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+        checkEqual(summary.status, "finalized", "the finished upload finalizes")
+        checkEqual(summary.total, 1, "one photo moved")
+        checkEqual(summary.keep, 1, "the keeper counts as keep")
+        check(exists(archived(root, id, "DSCF0200.JPG")), "the keeper's JPG reached the archive")
+        check(exists(archived(root, id, "DSCF0200.RAF")), "and so did its RAW")
+        checkEqual(try status(root, id), .finalized, "the store row is finalized")
+    }
+
     // MARK: - the sidecar is the store's state, and a refusal reopens
 
     asyncBlock("sidecar-from-store") {
