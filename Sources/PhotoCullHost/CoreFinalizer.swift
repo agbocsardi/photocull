@@ -125,7 +125,7 @@ public struct CoreFinalizer: SessionFinalizer {
         // the upload answered 410 forever: the original would never reach the
         // archive. Runs after the claim and for a resumed session too, before
         // anything moves.
-        try refuseStillArriving(store, sessionID: sessionID)
+        try refuseStillArriving(store, sessionID: sessionID, resumed: resumed)
 
         // §2.4: the store's own undecided count — now the merged one — decides
         // whether there is anything to move. Read after the claim, so no edit
@@ -141,10 +141,10 @@ public struct CoreFinalizer: SessionFinalizer {
                         + "undecided photo(s); decide every photo before finalizing")
                 }
             } catch let error as CullBackendError {
-                reopen(store, sessionID: sessionID)
+                reopen(store, sessionID: sessionID, resumed: resumed)
                 throw error
             } catch {
-                reopen(store, sessionID: sessionID)
+                reopen(store, sessionID: sessionID, resumed: resumed)
                 throw CullBackendError.scrubbedFailure("cannot count session \(sessionID): "
                     + "\(error.localizedDescription)", cfg: cfg)
             }
@@ -197,7 +197,7 @@ public struct CoreFinalizer: SessionFinalizer {
             // Every refusal is decided under the session lock before a
             // destination exists, so nothing moved and the session is writable
             // again.
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             switch error {
             case .locked(let message):
                 throw CullBackendError.locked(message)
@@ -209,7 +209,7 @@ public struct CoreFinalizer: SessionFinalizer {
             // Nothing could have moved yet, so the session is writable again. A
             // folder that is gone has nothing to finalize; any other vanished
             // file is a plain failure.
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             guard FileManager.default.fileExists(atPath: folder.path) else {
                 throw CullBackendError.notFound("unknown session \(sessionID)")
             }
@@ -224,7 +224,7 @@ public struct CoreFinalizer: SessionFinalizer {
             if ServerFinalize.interrupted(cfg: cfg, date: date) {
                 markRecovering(store, sessionID: sessionID)
             } else {
-                reopen(store, sessionID: sessionID)
+                reopen(store, sessionID: sessionID, resumed: resumed)
             }
             if let error = error as? SyncError {
                 throw CullBackendError.scrubbedFailure(error.description, cfg: cfg)
@@ -279,6 +279,9 @@ public struct CoreFinalizer: SessionFinalizer {
         }
         do {
             try store.resumeFinalize(sessionID: sessionID)
+        } catch LibraryStoreError.invalidTransition(let id, let from, _) {
+            // Another request resumed it first and owns the finalize now.
+            throw CullBackendError.locked("session \(id) is \(from.rawValue); retry later")
         } catch let error as LibraryStoreError {
             throw Self.backendError(error, cfg: cfg)
         } catch {
@@ -308,7 +311,14 @@ public struct CoreFinalizer: SessionFinalizer {
     /// Returns a session whose finalize was refused before it moved anything.
     /// Best effort: the refusal is the answer the caller gets, and a session
     /// left `finalizing` is reported as such by every later request.
-    private func reopen(_ store: LibraryStore, sessionID: String) {
+    private func reopen(_ store: LibraryStore, sessionID: String, resumed: Bool) {
+        // A resumed session may already have moved files in its interrupted
+        // run, and its staged rows describe them: a refusal sends it back to
+        // `recovering` with those rows kept, never to `open`.
+        if resumed {
+            markRecovering(store, sessionID: sessionID)
+            return
+        }
         do {
             try store.abandonFinalize(sessionID: sessionID)
         } catch {
@@ -320,7 +330,7 @@ public struct CoreFinalizer: SessionFinalizer {
     /// store's equivalent of the legacy manifest's still-arriving check (§3.2):
     /// a declared slot (`*_name` set) that is `missing` or `partial` is an
     /// upload in flight, and moving the session now would strand it.
-    private func refuseStillArriving(_ store: LibraryStore, sessionID: String) throws {
+    private func refuseStillArriving(_ store: LibraryStore, sessionID: String, resumed: Bool) throws {
         let rows: [PhotoRecord]
         let rejected: Set<String>
         do {
@@ -328,7 +338,7 @@ public struct CoreFinalizer: SessionFinalizer {
             rejected = Set(try store.decisions(sessionID: sessionID)
                 .filter { $0.decision == .reject }.map(\.stem))
         } catch {
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             throw CullBackendError.scrubbedFailure("cannot read session \(sessionID)'s files: "
                 + "\(error.localizedDescription)", cfg: cfg)
         }
@@ -340,7 +350,7 @@ public struct CoreFinalizer: SessionFinalizer {
                    && !rejected.contains(row.stem) ? 1 : 0)
         }
         guard arriving == 0 else {
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             throw CullBackendError.conflict("session \(sessionID) has \(arriving) file(s) "
                 + "still arriving; finish the upload before finalizing")
         }

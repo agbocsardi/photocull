@@ -380,6 +380,42 @@ func suiteLibraryStore() throws {
         check(refused, "a finalized session cannot become recovering")
     }
 
+    // MARK: a repaired session's re-finalize: rows, races, refusals
+
+    do {
+        let root = try tempStoreRoot("refinalize")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        try store.createSession(id: "q", date: "2026-12-09", folderName: "2026-12-09_q")
+        _ = try store.beginFinalize(sessionID: "q")
+        // Run 1 staged A (archived before the crash) and B.
+        try store.stageImmichRows(sessionID: "q", entries: [
+            ImmichQueueEntry(stem: "A", kind: .jpg, archivePath: "A.jpg", captureMTime: 1),
+            ImmichQueueEntry(stem: "B", kind: .jpg, archivePath: "B.jpg", captureMTime: 1),
+        ], plannedStems: ["A", "B"])
+        _ = try store.markRecovering(sessionID: "q")
+        checkEqual(try store.immichQueue(sessionID: "q").count, 2,
+                   "marking recovering keeps the staged rows")
+
+        // Only one request wins the resume.
+        _ = try store.resumeFinalize(sessionID: "q")
+        var secondRefused = false
+        do { _ = try store.resumeFinalize(sessionID: "q") } catch
+            LibraryStoreError.invalidTransition(id: "q", from: .finalizing, to: .finalizing) {
+            secondRefused = true
+        }
+        check(secondRefused, "a second resume of a live finalize is refused")
+
+        // Run 2 moves only B, now a reject: B's old row goes, A's stays.
+        try store.stageImmichRows(sessionID: "q", entries: [], plannedStems: ["B"])
+        checkEqual(try store.immichQueue(sessionID: "q").map(\.stem), ["A"],
+                   "a re-decided reject loses its staged row; an archived keeper keeps it")
+        _ = try store.finalize(sessionID: "q")
+        checkEqual(try store.immichQueue(sessionID: "q").map(\.status), [.pending],
+                   "only the still-valid row is published")
+    }
+
     // MARK: recovering after finalizing started
 
     do {

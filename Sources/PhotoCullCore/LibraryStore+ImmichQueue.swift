@@ -107,7 +107,13 @@ extension LibraryStore {
     /// The row's `date` is the session's own folder name: Finalize keys every
     /// file on it, and a v2 upload session's folder is named after its id, so
     /// `archive/<date>/<archive_path>` has to be built from that name.
-    public func stageImmichRows(sessionID: String, entries: [ImmichQueueEntry]) throws {
+    /// `plannedStems` are every stem this run is about to move (keepers and
+    /// rejects): their earlier staged rows are dropped first, so a stem a
+    /// repaired session moves again is described by this run's decision only.
+    /// Rows for stems outside the plan (already archived by an interrupted run)
+    /// are kept.
+    public func stageImmichRows(sessionID: String, entries: [ImmichQueueEntry],
+                                plannedStems: Set<String> = []) throws {
         for entry in entries where entry.stem.isEmpty || entry.archivePath.isEmpty {
             throw LibraryStoreError.invalidValue("queue entry needs a stem and archive path")
         }
@@ -120,6 +126,17 @@ extension LibraryStore {
             guard current.status == .finalizing else {
                 throw LibraryStoreError.invalidTransition(id: sessionID, from: current.status,
                                                           to: .finalized)
+            }
+            let drop = try db.prepare(
+                "DELETE FROM immich_queue WHERE session_id = :session AND stem = :stem AND status = 'staged'")
+            for stem in plannedStems {
+                drop.reset()
+                drop.clearBindings()
+                try drop.bindText(sessionID, named: ":session")
+                try drop.bindText(stem.uppercased(), named: ":stem")
+                guard try drop.step() == .done else {
+                    throw LibraryStoreError.invalidValue("immich stage drop returned a row")
+                }
             }
             for entry in entries {
                 let insert = try db.prepare("""

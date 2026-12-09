@@ -50,7 +50,8 @@ enum FinalizeQueue {
                       orphanRAWs: [(stem: String, raw: URL)]) throws {
         try store.stageImmichRows(
             sessionID: sessionID,
-            entries: try entries(session: session, pairs: pairs, orphanRAWs: orphanRAWs))
+            entries: try entries(session: session, pairs: pairs, orphanRAWs: orphanRAWs),
+            plannedStems: Set(pairs.map(\.stem) + orphanRAWs.map(\.stem)))
     }
 
     /// The transaction that ends the session: `finalizing` → `finalized`,

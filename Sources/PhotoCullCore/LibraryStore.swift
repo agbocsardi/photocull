@@ -524,6 +524,8 @@ public final class LibraryStore {
     /// is refused until `resumeFinalize` + `finalize` complete. Idempotent.
     @discardableResult
     public func markRecovering(sessionID: String) throws -> SessionRecord {
+        // Staged rows are kept: a recovering session may already have moved the
+        // files they describe, and only its eventual commit may publish them.
         try db.transaction {
             let current = try lockedSession(sessionID)
             if current.status == .recovering { return current }
@@ -535,12 +537,12 @@ public final class LibraryStore {
     }
 
     /// `recovering` → `finalizing`, once the interrupted file moves were
-    /// repaired. Idempotent while already finalizing.
+    /// repaired. Not idempotent: exactly one request wins the resume, so a
+    /// second one can't treat a live finalize as its own.
     @discardableResult
     public func resumeFinalize(sessionID: String) throws -> SessionRecord {
         try db.transaction {
             let current = try lockedSession(sessionID)
-            if current.status == .finalizing { return current }
             guard current.status == .recovering else {
                 throw transitionError(current, to: .finalizing)
             }
