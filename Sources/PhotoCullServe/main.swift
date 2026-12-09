@@ -106,6 +106,8 @@ func run(_ options: ServeOptions) async throws {
                                // finalizes sessions where they live (§8); the
                                // app's API does neither.
                                sync: CoreSyncReceiver(cfg: library.cfg),
+                               // §3.2: the v2 upload routes exist only here.
+                               upload: CoreUploadReceiver(cfg: library.cfg),
                                finalize: finalizer)
     } catch {
         throw StartupError("could not start the server: \(error)")

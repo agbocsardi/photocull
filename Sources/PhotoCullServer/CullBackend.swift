@@ -110,6 +110,38 @@ public protocol SyncReceiver: Sendable {
     func beginUpload(date: String, name: String, offset: Int64) async throws -> any SyncUploadSink
 }
 
+/// Receives a client's upload session (docs/ARCHITECTURE.md §3.2). Only hosts
+/// that accept uploads (`photocull-serve`) hand one to the server; without it the
+/// `/api/uploads` routes do not exist, exactly like `SyncReceiver`.
+///
+/// Like `CullBackend`, it validates every `id`, `name` and `stem` itself: the
+/// server passes path input through verbatim and never builds a file path from
+/// it.
+public protocol UploadReceiver: Sendable {
+    /// Largest original partial upload accepted per request.
+    var maxFileBytes: Int64 { get }
+    /// Largest preview body accepted.
+    var maxPreviewBytes: Int { get }
+    /// Largest manifest body accepted.
+    var maxManifestBytes: Int { get }
+
+    /// Creates or resumes the session and declares its files. Idempotent.
+    func declare(_ manifest: UploadManifestBody) async throws -> UploadSessionResponse
+    /// Per-file upload state and preview readiness of one session.
+    func uploadStatus(sessionID: String) async throws -> UploadSessionResponse
+    /// Stores a client-rendered preview, so it can be served before the original.
+    func storePreview(sessionID: String, stem: String, jpeg: Data) async throws
+    /// Opens `name` for writing at `offset`, which must equal the bytes held.
+    func beginUpload(sessionID: String, name: String, offset: Int64) async throws -> any UploadSink
+}
+
+/// One upload request's destination. Owned by one request; blocking writes.
+public protocol UploadSink: AnyObject {
+    func write(_ bytes: UnsafeRawBufferPointer) throws
+    /// Verifies and commits a complete file, or reports the bytes held.
+    func finish() throws -> UploadFileStatusResponse
+}
+
 /// Finalizes a session where its photos live (docs/REMOTE-CULL.md §8).
 ///
 /// Only hosts that own the files hand one to the server, so only

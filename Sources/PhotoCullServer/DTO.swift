@@ -291,3 +291,120 @@ public struct SessionChange: Sendable, Equatable {
         self.at = at
     }
 }
+
+// MARK: - Upload sessions (docs/ARCHITECTURE.md §3.2)
+
+// Wire types for the v2 upload routes. A client (the Mac in Home Server mode)
+// chooses the session id, declares exactly which bytes it will send, and then
+// streams them. Field names are part of the contract.
+
+/// One declared file: the bytes the client will send and how to check them.
+public struct UploadFileBody: Codable, Sendable, Equatable {
+    /// File name inside the session folder, e.g. `DSCF1234.RAF`.
+    public var name: String
+    public var size: Int64
+    /// 64 lowercase hex digits.
+    public var sha256: String
+    /// Modification time to stamp on the landed file, nanoseconds since the epoch.
+    public var mtimeNS: Int64
+
+    public init(name: String, size: Int64, sha256: String, mtimeNS: Int64) {
+        self.name = name
+        self.size = size
+        self.sha256 = sha256
+        self.mtimeNS = mtimeNS
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, size, sha256
+        case mtimeNS = "mtime_ns"
+    }
+}
+
+/// One declared photo pair. At least one of `jpg`/`raw` is normally set.
+public struct UploadPhotoBody: Codable, Sendable, Equatable {
+    public var stem: String
+    public var jpg: UploadFileBody?
+    public var raw: UploadFileBody?
+
+    public init(stem: String, jpg: UploadFileBody? = nil, raw: UploadFileBody? = nil) {
+        self.stem = stem
+        self.jpg = jpg
+        self.raw = raw
+    }
+}
+
+/// Body of `POST /api/uploads/sessions`. Declaring the same manifest again is a
+/// no-op, which is what makes the route safe to retry.
+public struct UploadManifestBody: Codable, Sendable, Equatable {
+    /// Client-generated opaque id; also the session's `inbox/` folder name.
+    public var id: String
+    /// `YYYY-MM-DD` or `undated`.
+    public var date: String
+    public var photos: [UploadPhotoBody]
+
+    public init(id: String, date: String, photos: [UploadPhotoBody]) {
+        self.id = id
+        self.date = date
+        self.photos = photos
+    }
+}
+
+/// Upload state of one declared file.
+public struct UploadFileStatusResponse: Codable, Sendable, Equatable {
+    /// `jpg` or `raw`.
+    public var slot: String
+    public var name: String
+    public var size: Int64
+    /// `missing`, `partial` or `complete`.
+    public var state: String
+    /// Bytes accepted so far; equals `size` once `state` is `complete`.
+    public var received: Int64
+
+    public init(slot: String, name: String, size: Int64, state: String, received: Int64) {
+        self.slot = slot
+        self.name = name
+        self.size = size
+        self.state = state
+        self.received = received
+    }
+}
+
+/// Upload state of one stem.
+public struct UploadPhotoStatusResponse: Codable, Sendable, Equatable {
+    public var stem: String
+    public var jpg: UploadFileStatusResponse?
+    public var raw: UploadFileStatusResponse?
+
+    public init(stem: String, jpg: UploadFileStatusResponse?, raw: UploadFileStatusResponse?) {
+        self.stem = stem
+        self.jpg = jpg
+        self.raw = raw
+    }
+}
+
+/// Body of `POST /api/uploads/sessions` and `GET /api/uploads/sessions/{id}`.
+public struct UploadSessionResponse: Codable, Sendable, Equatable {
+    /// The opaque session id the client chose.
+    public var id: String
+    /// `YYYY-MM-DD` or `undated`: display only.
+    public var date: String
+    /// The store's status (`open`, `finalizing`, `recovering`, `finalized`).
+    public var status: String
+    /// The store's monotonic revision.
+    public var rev: Int64
+    /// Sorted by stem.
+    public var photos: [UploadPhotoStatusResponse]
+    /// Stems whose preview the host holds and would serve right now, sorted.
+    public var previews: [String]
+
+    public init(id: String, date: String, status: String, rev: Int64,
+                photos: [UploadPhotoStatusResponse], previews: [String]) {
+        self.id = id
+        self.date = date
+        self.status = status
+        self.rev = rev
+        self.photos = photos
+        self.previews = previews
+    }
+}
