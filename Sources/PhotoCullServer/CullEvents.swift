@@ -101,8 +101,23 @@ public final class CullEventBus: @unchecked Sendable {
 
     /// One client's event stream. The subscription ends — and is forgotten —
     /// when the consumer stops (a disconnect) or calls `finish()`.
+    ///
+    /// The default buffer is the SSE policy: a slow HTTP client loses the oldest
+    /// notification and resynchronises from `rev`.
     public func subscribe() -> AsyncStream<CullEvent> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(Self.bufferSize)) { continuation in
+        subscribe(bufferingPolicy: .bufferingNewest(Self.bufferSize))
+    }
+
+    /// Same, with the subscriber's own buffer. An in-process consumer that raises
+    /// its own overflow signal (a `LibraryClient` change stream delivering
+    /// `.resync`) asks for `.unbounded`: a bus-sized buffer would drop changes
+    /// before that consumer could report them, and its own bounded queue is the
+    /// stage that decides. Such a consumer pumps without ever blocking, so
+    /// nothing piles up here.
+    public func subscribe(
+        bufferingPolicy: AsyncStream<CullEvent>.Continuation.BufferingPolicy
+    ) -> AsyncStream<CullEvent> {
+        AsyncStream(bufferingPolicy: bufferingPolicy) { continuation in
             lock.lock()
             let id = nextID
             nextID += 1

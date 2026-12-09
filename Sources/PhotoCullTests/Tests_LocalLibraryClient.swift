@@ -118,7 +118,7 @@ func suiteLocalLibraryClient() throws {
         // A second, sidecar-less folder: the client still makes it a session.
         try writeFile(folderURL(root, "2026-03-05").appendingPathComponent("DSCF0003.JPG"), tinyJPEG)
 
-        let client = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
         let sessions = try await client.sessions()
         checkEqual(sessions.count, 2, "one session per inbox folder")
         checkEqual(sessions.map(\.session.date).sorted(), ["2026-03-04", "2026-03-05"],
@@ -207,7 +207,7 @@ func suiteLocalLibraryClient() throws {
         try writeFile(folderURL(root, "2026-03-06").appendingPathComponent("DSCF0010.RAF"))
         let raw = try writeFile(folderURL(root, "2026-03-06").appendingPathComponent("DSCF0011.RAF"))
 
-        let client = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
         let session = try await client.sessions().first!
         let display = try await client.image(sessionID: session.session.id, stem: "DSCF0010",
                                             variant: .display)
@@ -256,7 +256,7 @@ func suiteLocalLibraryClient() throws {
         defer { try? FileManager.default.removeItem(at: card) }
         try writeFile(card.appendingPathComponent("DCIM/100_FUJI/DSF1000.JPG"), tinyJPEG)
 
-        let client = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
         let stream = client.changes()
         let result = try await client.ingest(source: card) { _ in }
         checkEqual(result.copied, 1, "ingest copied the card's one JPG")
@@ -284,7 +284,7 @@ func suiteLocalLibraryClient() throws {
         let (root, cfg) = try tempLibrary("write")
         defer { try? FileManager.default.removeItem(at: root) }
         try writeFile(folderURL(root, "2026-03-07").appendingPathComponent("DSCF0020.JPG"), tinyJPEG)
-        let client = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
         let listed = try await client.sessions().first!
         let stream = client.changes()
 
@@ -334,7 +334,7 @@ func suiteLocalLibraryClient() throws {
         let (root, cfg) = try tempLibrary("finalize")
         defer { try? FileManager.default.removeItem(at: root) }
         try writeFile(folderURL(root, "2026-03-08").appendingPathComponent("DSCF0030.JPG"), tinyJPEG)
-        let client = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
         let session = try await client.sessions().first!
         do {
             _ = try await client.finalize(LibraryFinalizeRequest(sessionIDs: [session.session.id],
@@ -358,7 +358,7 @@ func suiteLocalLibraryClient() throws {
         // One bus for both sides: the client publishes and listens on the same
         // bus `CullServerHost` serves `/api/events` from.
         let bus = CullEventBus()
-        let client = try LocalLibraryClient(cfg: cfg, events: bus, mode: .fixture)
+        let client = try LocalLibraryClient(cfg: cfg, events: bus, mode: .real)
         let listed = try await client.sessions().first!
         let stream = client.changes()
 
@@ -388,13 +388,14 @@ func suiteLocalLibraryClient() throws {
         defer { try? FileManager.default.removeItem(at: root) }
 
         // DEV may only open the throwaway dev library. The refusal happens before
-        // the store is opened, so nothing was created for this root.
+        // the store is opened, so nothing was created for this root. The message
+        // is about the database root the inbox would get: `<parent of inbox>`.
         do {
             _ = try LocalLibraryClient(cfg: cfg, mode: .dev)
             check(false, "a dev-mode client accepted a root outside the dev library")
         } catch let error as LibraryClientError {
             if case let .refusedRoot(path, reason) = error {
-                checkEqual(path, root.path, "the refused path is the library root")
+                checkEqual(path, root.path, "the refused path is the database root")
                 check(reason.contains(LibraryMode.devRoot), "the reason names the dev root")
             } else {
                 check(false, "unexpected refusal: \(error)")
@@ -403,13 +404,40 @@ func suiteLocalLibraryClient() throws {
         check(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".photocull").path),
               "a refused root gets no .photocull directory")
 
-        // FIXTURE and REAL may open a disposable absolute root, and a fixture
-        // client lists an empty inbox without creating a session for it.
-        let fixtureClient = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+        // REAL may open a disposable absolute root, and lists an empty inbox
+        // without creating a session for it. FIXTURE may not: only a generated
+        // fixture root is openable there (checked below).
+        let realClient = try LocalLibraryClient(cfg: cfg, mode: .real)
+        checkEqual(try await realClient.sessions().count, 0,
+                   "a REAL client lists an empty inbox")
+        do {
+            _ = try LocalLibraryClient(cfg: cfg, mode: .fixture)
+            check(false, "a fixture client accepted a root that is not a generated fixture root")
+        } catch let error as LibraryClientError {
+            if case .refusedRoot = error { check(true, "a non-generated fixture root is refused") }
+            else { check(false, "unexpected refusal: \(error)") }
+        }
+
+        // A generated fixture root — the only shape `PCConfig.loadFixture`
+        // accepts — is openable in FIXTURE mode, and is the root the gate derives.
+        let fixtureRoot = "/private/tmp/" + PCConfig.generatedFixtureRootPrefixes[0]
+            + UUID().uuidString.lowercased()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: fixtureRoot, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(atPath: fixtureRoot) }
+        for name in ["inbox", "archive", "export"] {
+            try fm.createDirectory(atPath: fixtureRoot + "/" + name, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        }
+        let fixtureCfg = PCConfig(
+            paths: PathsConfig(inbox: fixtureRoot + "/inbox",
+                               archive: fixtureRoot + "/archive",
+                               dump: fixtureRoot + "/export"),
+            files: PCConfig.defaultConfig().files)
+        let fixtureClient = try LocalLibraryClient(cfg: fixtureCfg, mode: .fixture)
         checkEqual(try await fixtureClient.sessions().count, 0,
-                   "a fixture client lists an empty inbox")
-        _ = try LocalLibraryClient(cfg: cfg, mode: .real)
-        check(true, "a disposable temp library is permitted in fixture and REAL mode")
+                   "a fixture client opens the generated fixture root")
 
         // FIXTURE refuses the real library, and REAL refuses the dev library. The
         // gate is pure (it canonicalises ancestors and never creates), so naming
@@ -432,5 +460,129 @@ func suiteLocalLibraryClient() throws {
         gated(NSHomeDirectory() + "/Pictures/PhotoCull/inbox", .fixture,
               "the real library in fixture mode")
         gated(LibraryMode.devRoot + "/inbox", .real, "the dev library in REAL mode")
+    }
+
+    // MARK: - the gate judges the inbox too, resolved
+
+    asyncBlock("inbox-symlink-gate") {
+        // The finding this covers: the database root looked right (a folder
+        // inside the dev library) while the inbox itself was a symlink out of it.
+        // Creating the scratch folders under the dev library is what a dev run
+        // does anyway, and it is never the real library. Nothing is left behind.
+        let realLike = try makeTempDir("local-client-real-like")
+        defer { try? FileManager.default.removeItem(at: realLike) }
+        let scratch = LibraryMode.devRoot + "/t3-gate-" + UUID().uuidString.lowercased()
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: scratch, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(atPath: scratch) }
+        let link = scratch + "/inbox"
+        try fm.createSymbolicLink(atPath: link, withDestinationPath: realLike.path)
+        let escaped = PCConfig(paths: PathsConfig(inbox: link,
+                                                  archive: scratch + "/archive",
+                                                  dump: scratch + "/dump"),
+                               files: PCConfig.defaultConfig().files)
+        do {
+            _ = try LocalLibraryClient(cfg: escaped, mode: .dev)
+            check(false, "a dev-mode client followed an inbox symlink out of the dev library")
+        } catch let error as LibraryClientError {
+            if case let .refusedRoot(path, reason) = error {
+                checkEqual(path, link, "the refused folder is the inbox that escapes")
+                check(reason.contains("resolves outside"), "the reason says the inbox escapes")
+            } else {
+                check(false, "unexpected refusal: \(error)")
+            }
+        }
+        check(!fm.fileExists(atPath: scratch + "/.photocull"),
+              "a refused inbox leaves no store behind")
+
+        // An inbox that *is* the dev library root is one decision, reported by the
+        // client and by `PCConfig.validate` alike: its database root would be
+        // `~/Library/Caches`, outside the dev library.
+        let atRoot = PCConfig(paths: PathsConfig(inbox: LibraryMode.devRoot,
+                                                 archive: LibraryMode.devRoot + "/archive",
+                                                 dump: LibraryMode.devRoot + "/export"),
+                              files: PCConfig.defaultConfig().files)
+        var refusal: String?
+        do {
+            _ = try LocalLibraryClient(cfg: atRoot, mode: .dev)
+            check(false, "a dev-mode client accepted the dev library root as its inbox")
+        } catch let error as LibraryClientError {
+            if case let .refusedRoot(_, reason) = error { refusal = reason }
+        } catch {
+            check(false, "unexpected refusal: \(error)")
+        }
+        let reported = atRoot.validate()
+        check(refusal != nil && reported.contains { $0.contains(refusal!) },
+              "Settings reports the same refusal the client gives: \(reported)")
+        check(!FileManager.default.fileExists(atPath: LibraryMode.devRoot + "/.photocull"),
+              "neither the client nor validate created a store there")
+    }
+
+    // MARK: - an overflowed change stream says so instead of dropping
+
+    asyncBlock("stream-overflow") {
+        let (root, cfg) = try tempLibrary("overflow")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bus = CullEventBus()
+        let client = try LocalLibraryClient(cfg: cfg, events: bus, mode: .real)
+        let stream = client.changes()
+
+        // Nobody reads the stream while more changes than it buffers are
+        // published. The relay pumps the bus, so the bus buffers nothing: the
+        // overflow happens where the consumer's backlog is held. The short wait
+        // lets that pump catch up with the burst — nothing is consuming yet.
+        let excess = LocalLibraryClient.changeBufferLimit + 40
+        for index in 0..<excess {
+            bus.publish(.sessionUpdated(id: "s\(index)", rev: Int64(index)))
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let first = await nextChange(stream)
+        checkEqual(first, .resync,
+                   "past \(LocalLibraryClient.changeBufferLimit) unread changes the backlog is one .resync")
+
+        // And the stream recovers: everything published after the collapse still
+        // arrives, in order, so a listener that refetches on `.resync` keeps up.
+        bus.publish(.sessionFinalized(id: "after-resync"))
+        var recovered = false
+        for _ in 0..<(excess + 8) {
+            guard let change = await nextChange(stream) else { break }
+            if change == .sessionFinalized(id: "after-resync") { recovered = true; break }
+        }
+        check(recovered, "the stream keeps delivering changes after a resync")
+    }
+
+    // MARK: - a copied folder that cannot be registered is a failure
+
+    asyncBlock("ingest-registration-failure") {
+        let (root, cfg) = try tempLibrary("ingest-fail")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let card = try makeTempDir("local-client-card-fail")
+        defer { try? FileManager.default.removeItem(at: card) }
+        let source = try writeFile(card.appendingPathComponent("DCIM/100_FUJI/DSF1001.JPG"), tinyJPEG)
+        // The date folder ingest will write into already exists, with a sidecar
+        // the one-time import cannot read (a directory, so the read is an I/O
+        // error rather than "absent"): the folder cannot become a session.
+        let date = ExifReader.captureDate(url: source)
+        try FileManager.default.createDirectory(
+            at: folderURL(root, date).appendingPathComponent(".photocull.json"),
+            withIntermediateDirectories: true)
+
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
+        do {
+            _ = try await client.ingest(source: card) { _ in }
+            check(false, "ingest reported a clean success for a folder it could not register")
+        } catch let error as LibraryClientError {
+            if case let .ingestRegistrationFailed(folders, reason) = error {
+                checkEqual(folders, [date], "the copied folder that did not register is named")
+                check(!reason.isEmpty, "with the store's reason")
+            } else {
+                check(false, "unexpected ingest error: \(error)")
+            }
+        }
+        // The copy itself happened: the failure is about registration, not the card.
+        check(FileManager.default.fileExists(
+                  atPath: folderURL(root, date).appendingPathComponent("DSF1001.JPG").path),
+              "the card's photo was copied before registration failed")
     }
 }

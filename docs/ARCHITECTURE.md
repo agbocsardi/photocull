@@ -209,6 +209,8 @@ Both **Mac (`RemoteLibraryClient`)** and **Phone (`pwa/`)** speak the same API o
 - Backed directly by `LibraryStore` on local disk (`~/Pictures/PhotoCull`, gated by `LibraryMode`).
 - Keeps full native Mac capabilities: direct ImageIO hardware display, "Reveal in Finder", "Open in Preview", macOS Trash, optional `dump/` exports, and the unified SQLite-backed `ImmichUploader`.
 - Optional **"Share with phone"** toggle inside Local mode starts an embedded `CullServer` pointing at this same `LibraryStore` (and `tailscale serve` helper). Because `CullServer` and `AppState` share one SQLite `LibraryStore` in-process, remote phone writes trigger an immediate in-process event—no 1-second sidecar poll needed.
+- AppState keeps itself current from `LocalLibraryClient.changes()`: session changes, finalizes, upload progress and the Immich queue depth arrive as events. The stream is bounded, and a consumer that falls far enough behind loses the individual changes but receives one `resync`, which it answers by refetching its whole view—an overflow is never a silent gap.
+- The library is two folders: the inbox (one subfolder per session) and the database root beside it (`<parent of inbox>`, holding `.photocull/`, `trash/`, previews and upload staging). Both are resolved through symlinks and gated by the library mode before any store is opened, by the same function `PCConfig.validate` uses, so Settings cannot accept a folder this client would refuse.
 
 ### 4.2 `RemoteLibraryClient` (Home Server Mode)
 

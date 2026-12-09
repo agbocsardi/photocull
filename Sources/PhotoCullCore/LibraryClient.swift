@@ -119,6 +119,10 @@ public struct LibraryImageAsset: Sendable, Equatable {
 /// This is a notification, never data: a client compares `rev` with the state it
 /// holds and refetches only when it is behind, so a missed event costs latency,
 /// not correctness.
+///
+/// A consumer **must** handle `.resync`: the stream keeps a bounded queue, and a
+/// consumer that falls far enough behind loses the individual changes in favour
+/// of that one case, which says "refetch everything".
 public enum LibraryChange: Sendable, Equatable {
     /// The session's photos, decisions or status changed; `rev` is the store's
     /// new monotonic revision.
@@ -129,6 +133,11 @@ public enum LibraryChange: Sendable, Equatable {
     case uploadProgress(id: String, verified: Int, required: Int)
     /// The Immich queue's depth changed.
     case immichChanged(pending: Int64, failed: Int64)
+    /// The consumer fell behind: changes were dropped instead of queued, so the
+    /// listener refetches its whole view — the session list, the open session
+    /// and the queue depth — and continues from the delivered `rev`s. Never a
+    /// silent gap: an overflow always produces this case.
+    case resync
 }
 
 // MARK: - Finalize
@@ -177,6 +186,11 @@ public enum LibraryClientError: Error, Equatable, Sendable {
     /// context (dump exports, macOS Trash, the Immich render pass and its
     /// progress/toast reporting). Slice 3b.
     case finalizePendingAppState(sessionID: String)
+    /// Ingest copied a card into these folders, but the store refused to register
+    /// at least one of them as a session, so it is not in the store (and not in
+    /// any list) until a later reconcile. The copies are on disk; this is never
+    /// reported as a clean ingest.
+    case ingestRegistrationFailed(folders: [String], reason: String)
 }
 
 // MARK: - The client
@@ -207,6 +221,8 @@ public protocol LibraryClient: Sendable {
 
     /// Copy an SD card into the library and register the sessions it created, so
     /// they are in the store (and on every connected UI) the moment it returns.
+    /// Throws `ingestRegistrationFailed` when the copy happened but a folder could
+    /// not become a session: a partial ingest is never a silent success.
     func ingest(source: URL?,
                 progress: @escaping @Sendable (IngestProgress) -> Void) async throws -> IngestResult
 

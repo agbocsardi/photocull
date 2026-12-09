@@ -51,18 +51,20 @@ public struct LocalLibraryClient: LibraryClient {
     ///   - mode: the process's measured mode, so the root gate is decided on
     ///     what the process actually is (`LibraryMode.current` by default).
     /// - Throws: `LibraryClientError.refusedRoot` when the mode does not permit
-    ///   the root. Checked before the store is opened, so a refused root never
-    ///   gets a `.photocull/` directory.
+    ///   the inbox *or* the database root beside it (`<parent of inbox>`), each
+    ///   judged after symlinks are resolved. Checked before the store is opened,
+    ///   so a refused library never gets a `.photocull/` directory.
     public init(cfg: PCConfig, events: CullEventBus = CullEventBus(),
                 mode: LibraryMode = LibraryMode.current) throws {
-        let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
-        let root = inbox.deletingLastPathComponent()
-        try LibraryMode.requireLibraryRoot(root.path, mode: mode)
+        // One gate for both folders: `PCConfig.validate` asks the same function,
+        // so Settings and this client cannot disagree about which database root
+        // a config names or whether this mode may open it.
+        let roots = try LibraryMode.requireLibraryRoots(inbox: cfg.paths.inbox, mode: mode)
         self.configuration = cfg
         self.mode = mode
         self.events = events
-        self.root = root
-        self.inbox = inbox
+        self.root = URL(fileURLWithPath: roots.root)
+        self.inbox = URL(fileURLWithPath: roots.inbox)
     }
 
     // MARK: - Sessions
@@ -199,20 +201,30 @@ public struct LocalLibraryClient: LibraryClient {
         // The folders ingest created are sessions from this moment on: register
         // them (one-time sidecar import included) and reconcile what landed, so
         // the store — and every UI listening to the bus — has them without a
-        // rescan of the whole inbox by the caller.
-        let opened = try withStore { store in
-            try result.folders.compactMap { folder -> SessionRecord? in
-                guard let session = try? store.openInboxFolder(folder, inbox: inbox) else {
-                    return nil
-                }
+        // rescan of the whole inbox by the caller. A folder that does not become
+        // a session is collected, not swallowed: the copy already happened, so
+        // the caller must hear that the ingest was not clean.
+        var opened: [SessionRecord] = []
+        var failed: [(folder: String, reason: String)] = []
+        try withStore { store in
+            for folder in result.folders {
                 do {
-                    return try InboxReconcile.reconcile(store: store, sessionID: session.session.id,
-                                                        config: configuration, inbox: inbox).session
-                } catch let error as LibraryStoreError {
-                    switch error {
-                    case .sessionNotWritable, .sessionFinalized: return session.session
-                    default: throw error
+                    let session = try store.openInboxFolder(folder, inbox: inbox)
+                    do {
+                        let reconciled = try InboxReconcile.reconcile(
+                            store: store, sessionID: session.session.id,
+                            config: configuration, inbox: inbox)
+                        opened.append(reconciled.session)
+                    } catch let error as LibraryStoreError {
+                        // A session that stopped being writable under us is still
+                        // registered; its photos are reconciled on the next open.
+                        switch error {
+                        case .sessionNotWritable, .sessionFinalized: opened.append(session.session)
+                        default: throw error
+                        }
                     }
+                } catch {
+                    failed.append((folder, "\(error)"))
                 }
             }
         }
@@ -220,6 +232,10 @@ public struct LocalLibraryClient: LibraryClient {
             // A listener that does not know this id yet refetches the list: the
             // stream has no separate "the session set changed" case.
             events.publish(.sessionUpdated(id: record.id, rev: record.rev))
+        }
+        if let first = failed.first {
+            throw LibraryClientError.ingestRegistrationFailed(
+                folders: failed.map(\.folder), reason: first.reason)
         }
         return result
     }
@@ -232,17 +248,18 @@ public struct LocalLibraryClient: LibraryClient {
     /// it writes `dump/` exports (`cfg.finalize.exportJPGs`), moves rejects to
     /// the macOS Trash instead of `trash/<folder>/`, suffixes a colliding archive
     /// name instead of refusing it, treats an undecided photo as keep rather
-    /// than refusing, and its Immich copy pass (`ImmichUploads.prepareEdits` /
-    /// `attachEdits`) reports progress through AppState's toast and modal. Those
-    /// belong to AppState's context, not to a mode-agnostic library client.
+    /// than refusing, and its Immich queue is drained by the Mac's own
+    /// `ImmichUploader`. Those belong to AppState's context, not to a
+    /// mode-agnostic library client.
     ///
-    /// The shape of the implementation is already fixed by the store (see
-    /// docs/SLICE-3-PLAN.md, "Mac Finalize"): claim the session
-    /// (`beginFinalize`) → merge sidecar↔store while `open` → write the merged
-    /// sidecar from the store → `Finalize.runMultiPartial` with the Mac's default
-    /// hooks plus `beforeMoves` (`FinalizeQueue.stage`) and `allMoved`
-    /// (`FinalizeQueue.commit`), reusing `CoreFinalizer`'s sidecar merge rather
-    /// than a second copy of it.
+    /// The order is fixed by docs/SLICE-3-PLAN.md ("Mac Finalize"): claim the
+    /// session (`beginFinalize`) → `refuseStillArriving` (shared with the
+    /// server) → the Mac's undecided policy → build the sidecar **from the
+    /// store** and write it → `Finalize.runMultiPartial` with the Mac's default
+    /// hooks plus `beforeMoves` (`FinalizeQueue.stage`, from the archive names
+    /// that run planned) and `allMoved` (`FinalizeQueue.commit`). No sidecar →
+    /// store merge: the Mac no longer writes sidecars, and the one-time import
+    /// already happened at `openInboxFolder`.
     public func finalize(_ request: LibraryFinalizeRequest) async throws -> LibraryFinalizeOutcome {
         guard let first = request.sessionIDs.first else {
             throw LibraryStoreError.invalidValue("no sessions to finalize")
@@ -252,18 +269,27 @@ public struct LocalLibraryClient: LibraryClient {
 
     // MARK: - Live changes
 
+    /// How many changes the stream holds for a consumer that is behind. Past
+    /// this, replaying them is pointless — the consumer refetches everything
+    /// anyway — so the backlog becomes one `.resync`.
+    public static let changeBufferLimit = 256
+
     public func changes() -> AsyncStream<LibraryChange> {
-        let upstream = events.subscribe()
-        return AsyncStream(bufferingPolicy: .bufferingNewest(256)) { continuation in
-            // The bus's own buffer already holds what was published before this
-            // subscription starts consuming, so a change published while the
-            // caller is still installing its `for await` is not lost.
-            let task = Task {
-                for await event in upstream { continuation.yield(Self.change(from: event)) }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        // The relay below is the bounded stage. The bus hop beneath it is
+        // unbounded on purpose: a bus-sized buffer would drop changes *before*
+        // the relay could report an overflow, and a silent gap is exactly what
+        // `.resync` exists to prevent. The relay pumps the bus without ever
+        // blocking, so nothing piles up there.
+        let upstream = events.subscribe(bufferingPolicy: .unbounded)
+        let relay = ChangeRelay(limit: Self.changeBufferLimit)
+        let task = Task {
+            for await event in upstream { relay.push(Self.change(from: event)) }
+            relay.finish()
         }
+        return AsyncStream(unfolding: { await relay.next() }, onCancel: {
+            task.cancel()
+            relay.finish()
+        })
     }
 
     // MARK: - Store plumbing
@@ -322,5 +348,85 @@ public struct LocalLibraryClient: LibraryClient {
                 catch { continuation.resume(throwing: error) }
             }
         }
+    }
+}
+
+/// The bounded queue behind `LocalLibraryClient.changes()`.
+///
+/// The bus pushes and this relay holds at most `limit` changes for a consumer
+/// that has not asked for them yet. A consumer further behind than that would
+/// refetch everything anyway, so the whole backlog collapses to a single
+/// `.resync`: an overflow is reported, never silent. Changes published after it
+/// are queued normally — they postdate the refetch the consumer is about to do,
+/// and `rev` makes a stale one harmless.
+///
+/// `AsyncStream(unfolding:)` pulls one element at a time, so only one `next()`
+/// is ever suspended; `push`/`finish` resume it directly or queue behind it.
+private final class ChangeRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var pending: [LibraryChange] = []
+    private var waiter: CheckedContinuation<LibraryChange?, Never>?
+    private var finished = false
+
+    init(limit: Int) { self.limit = limit }
+
+    func push(_ change: LibraryChange) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        if let waiter {
+            self.waiter = nil
+            lock.unlock()
+            waiter.resume(returning: change)
+            return
+        }
+        pending.append(change)
+        if pending.count > limit { pending = [.resync] }
+        lock.unlock()
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        waiter?.resume(returning: nil)
+    }
+
+    func next() async -> LibraryChange? {
+        if let ready = drain() { return ready }
+        if isFinished() { return nil }
+        return await withCheckedContinuation { continuation in
+            // Locked again here (a synchronous closure): a push between the two
+            // checks above and this point must not be lost.
+            lock.lock()
+            if !pending.isEmpty {
+                let change = pending.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: change)
+                return
+            }
+            if finished {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+
+    /// One queued change, or nil. Synchronous, so the lock never spans an `await`.
+    private func drain() -> LibraryChange? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.isEmpty ? nil : pending.removeFirst()
+    }
+
+    private func isFinished() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
     }
 }

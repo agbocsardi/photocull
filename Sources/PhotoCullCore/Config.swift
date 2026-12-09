@@ -115,8 +115,16 @@ public struct PCConfig: Codable, Sendable, Equatable {
             cfg.paths.inbox = expandHome(cfg.paths.inbox)
             cfg.paths.archive = expandHome(cfg.paths.archive)
             cfg.paths.dump = expandHome(cfg.paths.dump)
-            let contained = [cfg.paths.inbox, cfg.paths.archive, cfg.paths.dump]
+            // The same two rules `PCConfig.validate` reports and the client
+            // enforces: every folder inside the dev library, and a library the
+            // dev mode may actually open (an inbox that *is* the dev root is
+            // not one). A config that fails either is regenerated, never used.
+            var contained = [cfg.paths.inbox, cfg.paths.archive, cfg.paths.dump]
                 .allSatisfy { LibraryMode.devContains($0) }
+            if contained {
+                contained = (try? LibraryMode.requireLibraryRoots(inbox: cfg.paths.inbox,
+                                                                 mode: .dev)) != nil
+            }
             if !contained {
                 cfg = devDefaultConfig()
                 try? writeDefaultConfig(cfg, to: url)
@@ -150,6 +158,36 @@ public struct PCConfig: Codable, Sendable, Equatable {
         return cfg
     }
 
+    /// Name prefixes of the generated disposable fixture roots: the launcher's
+    /// and the manual-finalize generator's `/private/tmp/photocull-manual-…`
+    /// folders. One list, read by `loadFixture` and by the library-root gate.
+    public static let generatedFixtureRootPrefixes = ["photocull-manual-fixture-",
+                                                      "photocull-manual-launch-"]
+
+    /// Whether `path` is one of those generated fixture roots: spelled
+    /// canonically as `/private/tmp/photocull-manual-…`, a real directory (never
+    /// a symlink), owned by this user and private to it.
+    ///
+    /// `loadFixture` validates the generated tree with this rule, and
+    /// `LibraryMode.requireLibraryRoots` uses it as the only library root a
+    /// fixture run may open, so the fixture checks and the mode gate cannot
+    /// disagree about what a fixture root is.
+    public static func isGeneratedFixtureRoot(_ path: String) -> Bool {
+        let components = path.split(separator: "/").map(String.init)
+        guard path.hasPrefix("/private/tmp/"), components.count == 3,
+              path == "/" + components.joined(separator: "/"),
+              !components.contains("."), !components.contains(".."),
+              let name = components.last,
+              generatedFixtureRootPrefixes.contains(where: { name.hasPrefix($0) }) else {
+            return false
+        }
+        var st = stat()
+        guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
+              st.st_uid == getuid(), st.st_mode & 0o400 != 0, st.st_mode & 0o077 == 0,
+              let resolved = LibraryMode.canonical(path) else { return false }
+        return resolved == path
+    }
+
     /// Strict, read-only loader for generated disposable fixtures, never normal config/defaults.
     public static func loadFixture(from path: String) throws -> PCConfig {
         func reject(_ message: String) -> Error {
@@ -171,16 +209,16 @@ public struct PCConfig: Codable, Sendable, Equatable {
         }
         let url = URL(fileURLWithPath: path), root = url.deletingLastPathComponent().deletingLastPathComponent()
         guard url.lastPathComponent == "config.toml", url.deletingLastPathComponent().lastPathComponent == "config",
-              root.lastPathComponent.hasPrefix("photocull-manual-fixture-") || root.lastPathComponent.hasPrefix("photocull-manual-launch-") else {
-            throw reject("Expected generated fixture root/config/config.toml")
+              Self.isGeneratedFixtureRoot(root.path) else {
+            throw NSError(domain: "PhotoCull.Fixture", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Expected a generated fixture root/config/config.toml (canonical, private "
+                + "/private/tmp/photocull-manual-… directory)"])
         }
         // Inspect each ancestor BEFORE realpath/open so a bad link cannot lead into user data.
         for ancestor in ["/private", "/private/tmp"] {
             var st = stat()
             guard lstat(ancestor, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { throw reject("Fixture ancestor is not a real directory") }
         }
-        let rootInfo = try inspect(root.path, directory: true)
-        guard rootInfo.st_mode & 0o077 == 0 else { throw reject("Fixture root must be private to its owner") }
         _ = try inspect(url.deletingLastPathComponent().path, directory: true)
         let before = try inspect(path, directory: false)
         guard let resolved = realpath(path, nil) else { throw reject("Cannot resolve fixture config") }
@@ -346,8 +384,23 @@ public struct PCConfig: Codable, Sendable, Equatable {
             return Self.comparablePath(expanded)
         }
 
+        // The inbox is gated through the same function the client calls (its
+        // database root is derived from the inbox's parent), in every mode: a
+        // folder this Settings sheet accepts is a folder the library opens.
+        if !paths.inbox.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            do {
+                _ = try LibraryMode.requireLibraryRoots(inbox: paths.inbox)
+            } catch let error as LibraryClientError {
+                if case let .refusedRoot(_, reason) = error {
+                    problems.append("No usable library: \(reason).")
+                }
+            } catch {
+                problems.append("\(error)")
+            }
+        }
+
         if LibraryMode.current == .dev {
-            for (name, path) in [("Inbox", paths.inbox), ("Archive", paths.archive), ("Exports", paths.dump)]
+            for (name, path) in [("Archive", paths.archive), ("Exports", paths.dump)]
             where !path.isEmpty && !LibraryMode.devContains(path) {
                 problems.append("Development builds only use folders inside \(Self.abbreviateHome(LibraryMode.devRoot)): \(name) is outside it.")
             }
