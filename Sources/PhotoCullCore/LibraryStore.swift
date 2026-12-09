@@ -1,0 +1,1013 @@
+import Foundation
+
+// LibraryStore.swift — the unified host storage (docs/ARCHITECTURE.md §2).
+//
+// One SQLite WAL database at `<root>/.photocull/state.db` holds everything that
+// is operational metadata: sessions, their photos, the per-field culling/edit
+// state and the durable Immich queue. Photo bytes never live here: they stay
+// plain files in `inbox/`, `archive/` and `trash/`, so deleting the database
+// cannot lose a photo.
+//
+// This slice implements the schema, its migrations, the session state machine
+// (open → finalizing → finalized, plus recovering) and LWW decision writes.
+// Disk reconciliation of `inbox/` and the one-time `.photocull.json` import are
+// deliberately left to the next slices; nothing here reads the library folder.
+//
+// Threading follows SQLiteDatabase: a LibraryStore owns one connection for one
+// thread at a time and is not Sendable. Concurrency is between stores (each
+// with its own connection) through WAL and busy_timeout.
+
+// MARK: - Records
+
+/// Lifecycle state of a session (docs/ARCHITECTURE.md §2.3). Only `open`
+/// sessions accept edits and uploads.
+public enum LibrarySessionStatus: String, Sendable, CaseIterable {
+    /// Live session; the only state that accepts edits, uploads and finalize.
+    case open
+    /// Finalize has claimed the session: file moves are in flight.
+    case finalizing
+    /// A crash left the recovery journal set; every write is refused until the
+    /// finalize is resumed and completed.
+    case recovering
+    /// Every file moved and the Immich queue rows are committed.
+    case finalized
+
+    /// True when the session accepts edits, uploads and a finalize request.
+    public var acceptsWrites: Bool { self == .open }
+}
+
+public struct SessionRecord: Sendable, Equatable {
+    public var id: String
+    /// `YYYY-MM-DD` or `undated`.
+    public var date: String
+    /// Subfolder under `inbox/` while the session is open.
+    public var folderName: String
+    public var status: LibrarySessionStatus
+    /// Monotonic counter bumped by every photos/decisions/status change.
+    public var rev: Int64
+    /// Unix ms.
+    public var createdAt: Int64
+    /// Unix ms.
+    public var finalizedAt: Int64?
+
+    public init(id: String, date: String, folderName: String, status: LibrarySessionStatus,
+                rev: Int64 = 1, createdAt: Int64, finalizedAt: Int64? = nil) {
+        self.id = id
+        self.date = date
+        self.folderName = folderName
+        self.status = status
+        self.rev = rev
+        self.createdAt = createdAt
+        self.finalizedAt = finalizedAt
+    }
+}
+
+/// Upload/discovery state of one file of a photo pair.
+public enum PhotoFileState: String, Sendable, CaseIterable {
+    case missing, partial, complete
+}
+
+/// One row of `photos`: the files known for a stem, plus their caches.
+public struct PhotoRecord: Sendable, Equatable {
+    public var sessionID: String
+    /// UPPERCASED stem.
+    public var stem: String
+    public var jpgName: String?
+    public var jpgSize: Int64?
+    public var jpgSHA256: String?
+    public var jpgMTimeNS: Int64?
+    public var jpgState: PhotoFileState
+    public var jpgReceived: Int64
+    public var rawName: String?
+    public var rawSize: Int64?
+    public var rawSHA256: String?
+    public var rawMTimeNS: Int64?
+    public var rawState: PhotoFileState
+    public var rawReceived: Int64
+    /// NULL while unavailable/pending.
+    public var previewETag: String?
+    /// Cached EXIF summary JSON, or nil.
+    public var exifJSON: String?
+
+    public init(sessionID: String, stem: String,
+                jpgName: String? = nil, jpgSize: Int64? = nil, jpgSHA256: String? = nil,
+                jpgMTimeNS: Int64? = nil, jpgState: PhotoFileState = .missing,
+                jpgReceived: Int64 = 0,
+                rawName: String? = nil, rawSize: Int64? = nil, rawSHA256: String? = nil,
+                rawMTimeNS: Int64? = nil, rawState: PhotoFileState = .missing,
+                rawReceived: Int64 = 0,
+                previewETag: String? = nil, exifJSON: String? = nil) {
+        self.sessionID = sessionID
+        self.stem = stem
+        self.jpgName = jpgName
+        self.jpgSize = jpgSize
+        self.jpgSHA256 = jpgSHA256
+        self.jpgMTimeNS = jpgMTimeNS
+        self.jpgState = jpgState
+        self.jpgReceived = jpgReceived
+        self.rawName = rawName
+        self.rawSize = rawSize
+        self.rawSHA256 = rawSHA256
+        self.rawMTimeNS = rawMTimeNS
+        self.rawState = rawState
+        self.rawReceived = rawReceived
+        self.previewETag = previewETag
+        self.exifJSON = exifJSON
+    }
+}
+
+/// One row of `decisions`: per-field values with their own last-writer stamps.
+public struct DecisionRecord: Sendable, Equatable {
+    /// UPPERCASED stem.
+    public var stem: String
+    public var decision: Decision
+    public var decisionAt: Int64
+    /// Quarter turns, 0..3.
+    public var rotation: Int
+    public var rotationAt: Int64
+    public var crop: CropRect?
+    public var cropAt: Int64
+    /// Degrees in -45..45.
+    public var tilt: Double
+    public var tiltAt: Int64
+
+    public init(stem: String, decision: Decision = .undecided, decisionAt: Int64 = 0,
+                rotation: Int = 0, rotationAt: Int64 = 0,
+                crop: CropRect? = nil, cropAt: Int64 = 0,
+                tilt: Double = 0, tiltAt: Int64 = 0) {
+        self.stem = stem
+        self.decision = decision
+        self.decisionAt = decisionAt
+        self.rotation = rotation
+        self.rotationAt = rotationAt
+        self.crop = crop
+        self.cropAt = cropAt
+        self.tilt = tilt
+        self.tiltAt = tiltAt
+    }
+}
+
+/// One keeper to upload once the session is finalized. The session id and date
+/// come from the session itself, so a row can never disagree with its session.
+public struct ImmichQueueEntry: Sendable, Equatable {
+    public enum Kind: String, Sendable {
+        case jpg, raw
+    }
+
+    /// UPPERCASED stem.
+    public var stem: String
+    public var kind: Kind
+    /// Relative to `archive/<date>/`.
+    public var archivePath: String
+    /// Unix ms, for Immich's `fileCreatedAt`.
+    public var captureMTime: Int64
+    /// Non-nil for JPG-only edited keepers that need an `image-core` render.
+    public var editJSON: String?
+
+    public init(stem: String, kind: Kind, archivePath: String, captureMTime: Int64,
+                editJSON: String? = nil) {
+        self.stem = stem
+        self.kind = kind
+        self.archivePath = archivePath
+        self.captureMTime = captureMTime
+        self.editJSON = editJSON
+    }
+}
+
+/// One row of `immich_queue` as stored.
+public struct ImmichQueueRecord: Sendable, Equatable {
+    public enum Status: String, Sendable {
+        case pending, done, failed
+    }
+
+    public var id: Int64
+    public var sessionID: String
+    public var date: String
+    public var stem: String
+    public var kind: ImmichQueueEntry.Kind
+    public var archivePath: String
+    public var captureMTime: Int64
+    public var editJSON: String?
+    public var status: Status
+    /// Enables a future RAW+JPG `/api/stacks`.
+    public var immichAssetID: String?
+    public var attempts: Int64
+    public var nextRetryAt: Int64
+    public var lastError: String?
+}
+
+/// A session with its photos and decisions, i.e. what `GET /api/sessions/{id}`
+/// serves.
+public struct LibrarySessionDetail: Sendable, Equatable {
+    public var session: SessionRecord
+    public var photos: [PhotoRecord]
+    public var decisions: [DecisionRecord]
+}
+
+// MARK: - Errors
+
+public enum LibraryStoreError: Error, Equatable, Sendable {
+    case sessionNotFound(String)
+    /// `409` territory: the session is finalizing or recovering, so edits and
+    /// uploads are refused until it settles.
+    case sessionNotWritable(id: String, status: LibrarySessionStatus)
+    /// `410` territory: the session is finalized.
+    case sessionFinalized(String)
+    /// The requested state change is not part of the state machine (e.g.
+    /// `open` → `finalized` without finalizing, or finalizing twice).
+    case invalidTransition(id: String, from: LibrarySessionStatus, to: LibrarySessionStatus)
+    /// The database was written by a newer build than this one.
+    case schemaTooNew(found: Int32, supported: Int32)
+    /// A value outside its documented range was passed in.
+    case invalidValue(String)
+}
+
+/// Lexicographic order over a crop's four fractions; an empty key (no crop)
+/// sorts first. `[Double]` is not `Comparable`, so the tie-break needs this.
+private struct CropOrderKey: Comparable {
+    let values: [Double]
+
+    init(_ values: [Double]) { self.values = values }
+
+    static func < (lhs: CropOrderKey, rhs: CropOrderKey) -> Bool {
+        for (left, right) in zip(lhs.values, rhs.values) where left != right {
+            return left < right
+        }
+        return lhs.values.count < rhs.values.count
+    }
+}
+
+// MARK: - Store
+
+public final class LibraryStore {
+    /// `PRAGMA user_version` this build writes and understands. Migrations are
+    /// applied in order and each records its own version; a later migration is
+    /// one more entry in `migrations`.
+    public static let schemaVersion: Int32 = 1
+
+    /// `<root>/.photocull/state.db`.
+    public static func databasePath(root: URL) -> URL {
+        root.appendingPathComponent(".photocull", isDirectory: true)
+            .appendingPathComponent("state.db", isDirectory: false)
+    }
+
+    public static func nowMilliseconds() -> Int64 {
+        Int64((Date().timeIntervalSince1970 * 1000).rounded())
+    }
+
+    public let rootURL: URL
+    public let databasePath: String
+
+    private let db: SQLiteDatabase
+
+    public convenience init(root: String) throws {
+        try self.init(root: URL(fileURLWithPath: root, isDirectory: true))
+    }
+
+    /// Opens (creating if needed) `<root>/.photocull/state.db` and brings its
+    /// schema up to `schemaVersion`.
+    public init(root: URL) throws {
+        let directory = root.appendingPathComponent(".photocull", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = Self.databasePath(root: root).path
+        let database = try SQLiteDatabase(path: path)
+        do {
+            try database.configure()
+        } catch {
+            database.close()
+            throw error
+        }
+        self.rootURL = root
+        self.databasePath = path
+        self.db = database
+        do {
+            try Self.migrate(database)
+        } catch {
+            database.close()
+            throw error
+        }
+    }
+
+    deinit { db.close() }
+
+    public func close() { db.close() }
+
+    /// The schema version on disk (equals `schemaVersion` after a successful open).
+    public func userVersion() throws -> Int32 { try db.userVersion() }
+
+    // MARK: Migrations
+
+    /// Ordered migrations. v1 creates the docs/ARCHITECTURE.md §2.3 schema; a
+    /// later slice appends v2 here and nothing else changes.
+    private static let migrations: [(version: Int32, sql: String)] = [
+        (1, schemaV1),
+    ]
+
+    private static func migrate(_ database: SQLiteDatabase) throws {
+        let found = try database.userVersion()
+        guard found <= schemaVersion else {
+            throw LibraryStoreError.schemaTooNew(found: found, supported: schemaVersion)
+        }
+        for migration in migrations where migration.version > found {
+            try database.transaction {
+                try database.execute(migration.sql)
+                try database.setUserVersion(migration.version)
+            }
+        }
+    }
+
+    private static let schemaV1 = """
+        -- Open, finalizing, recovering, or finalized sessions. Keyed by an
+        -- opaque id so two shoots on the same day never collide.
+        CREATE TABLE sessions (
+            id           TEXT PRIMARY KEY,
+            date         TEXT NOT NULL,
+            folder_name  TEXT NOT NULL,
+            status       TEXT NOT NULL,
+            rev          INTEGER NOT NULL DEFAULT 1,
+            created_at   INTEGER NOT NULL,
+            finalized_at INTEGER
+        );
+
+        -- Photos of a session. Disk is truth for which files exist; these rows
+        -- carry what the host knows about them (declared manifest, upload state,
+        -- caches).
+        CREATE TABLE photos (
+            session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            stem          TEXT NOT NULL,
+            jpg_name      TEXT,
+            jpg_size      INTEGER,
+            jpg_sha256    TEXT,
+            jpg_mtime_ns  INTEGER,
+            jpg_state     TEXT NOT NULL DEFAULT 'missing',
+            jpg_received  INTEGER NOT NULL DEFAULT 0,
+            raw_name      TEXT,
+            raw_size      INTEGER,
+            raw_sha256    TEXT,
+            raw_mtime_ns  INTEGER,
+            raw_state     TEXT NOT NULL DEFAULT 'missing',
+            raw_received  INTEGER NOT NULL DEFAULT 0,
+            preview_etag  TEXT,
+            exif_json     TEXT,
+            PRIMARY KEY (session_id, stem)
+        );
+
+        -- Per-field LWW culling and edit state.
+        CREATE TABLE decisions (
+            session_id   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            stem         TEXT NOT NULL,
+            decision     TEXT NOT NULL DEFAULT 'undecided',
+            decision_at  INTEGER NOT NULL DEFAULT 0,
+            rotation     INTEGER NOT NULL DEFAULT 0,
+            rotation_at  INTEGER NOT NULL DEFAULT 0,
+            crop_json    TEXT,
+            crop_at      INTEGER NOT NULL DEFAULT 0,
+            tilt         REAL NOT NULL DEFAULT 0,
+            tilt_at      INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (session_id, stem)
+        );
+
+        -- Per-file durable Immich upload queue.
+        CREATE TABLE immich_queue (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      TEXT NOT NULL,
+            date            TEXT NOT NULL,
+            stem            TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            archive_path    TEXT NOT NULL,
+            capture_mtime   INTEGER NOT NULL,
+            edit_json       TEXT,
+            status          TEXT NOT NULL,
+            immich_asset_id TEXT,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            next_retry_at   INTEGER NOT NULL DEFAULT 0,
+            last_error      TEXT,
+            UNIQUE (session_id, stem, kind)
+        );
+        """
+
+    // MARK: Sessions
+
+    /// Creates a session in the `open` state. Creating an id that exists is an
+    /// error rather than a silent reset, so a retried request cannot wipe state.
+    @discardableResult
+    public func createSession(id: String, date: String, folderName: String,
+                              now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionRecord {
+        guard !id.isEmpty, !folderName.isEmpty else {
+            throw LibraryStoreError.invalidValue("session id and folder name must not be empty")
+        }
+        let record = SessionRecord(id: id, date: date, folderName: folderName,
+                                   status: .open, createdAt: now)
+        try db.transaction {
+            if try sessionRow(id) != nil {
+                throw LibraryStoreError.invalidValue("session \(id) already exists")
+            }
+            let insert = try db.prepare("""
+                INSERT INTO sessions (id, date, folder_name, status, rev, created_at)
+                VALUES (:id, :date, :folder, 'open', 1, :created)
+                """)
+            try insert.bindText(id, named: ":id")
+            try insert.bindText(date, named: ":date")
+            try insert.bindText(folderName, named: ":folder")
+            try insert.bindInt64(now, named: ":created")
+            guard try insert.step() == .done else {
+                throw LibraryStoreError.invalidValue("session insert returned a row")
+            }
+        }
+        return record
+    }
+
+    public func session(id: String) throws -> SessionRecord? {
+        try sessionRow(id)
+    }
+
+    /// Every session, newest first (what the sessions list needs).
+    public func sessions() throws -> [SessionRecord] {
+        let statement = try db.prepare("""
+            SELECT id, date, folder_name, status, rev, created_at, finalized_at
+            FROM sessions ORDER BY created_at DESC, id
+            """)
+        var records: [SessionRecord] = []
+        while try statement.step() == .row {
+            records.append(try sessionRecord(statement))
+        }
+        return records
+    }
+
+    /// Reads a session and refuses the write unless it is `open`. This is the
+    /// guard the upload and edit paths call: a `recovering` or `finalizing`
+    /// session can never be modified, and a `finalized` one is gone for good.
+    public func requireWritable(sessionID: String) throws -> SessionRecord {
+        let record = try lockedWritableSession(sessionID)
+        return record
+    }
+
+    /// `open` → `finalizing`. From here on edits and uploads are refused, which
+    /// is what makes the physical file moves below safe.
+    @discardableResult
+    public func beginFinalize(sessionID: String) throws -> SessionRecord {
+        try transition(sessionID: sessionID, from: [.open], to: .finalizing)
+    }
+
+    /// `finalizing` → `finalized`, inserting the keeper rows of the Immich queue
+    /// in the same transaction. Either both happen or neither does, so a crash
+    /// can never leave a finalized session with an empty queue.
+    @discardableResult
+    public func finalize(sessionID: String, immich entries: [ImmichQueueEntry],
+                         now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            guard current.status == .finalizing else {
+                throw transitionError(current, to: .finalized)
+            }
+            for entry in entries {
+                guard !entry.stem.isEmpty, !entry.archivePath.isEmpty else {
+                    throw LibraryStoreError.invalidValue("queue entry needs a stem and archive path")
+                }
+                let insert = try db.prepare("""
+                    INSERT INTO immich_queue
+                        (session_id, date, stem, kind, archive_path, capture_mtime,
+                         edit_json, status, attempts, next_retry_at)
+                    VALUES (:session, :date, :stem, :kind, :path, :mtime,
+                            :edit, 'pending', 0, 0)
+                    """)
+                try insert.bindText(sessionID, named: ":session")
+                try insert.bindText(current.date, named: ":date")
+                try insert.bindText(entry.stem, named: ":stem")
+                try insert.bindText(entry.kind.rawValue, named: ":kind")
+                try insert.bindText(entry.archivePath, named: ":path")
+                try insert.bindInt64(entry.captureMTime, named: ":mtime")
+                if let edit = entry.editJSON {
+                    try insert.bindText(edit, named: ":edit")
+                } else {
+                    try insert.bindNull(named: ":edit")
+                }
+                guard try insert.step() == .done else {
+                    throw LibraryStoreError.invalidValue("queue insert returned a row")
+                }
+            }
+            let update = try db.prepare("""
+                UPDATE sessions SET status = 'finalized', finalized_at = :now, rev = rev + 1
+                WHERE id = :id
+                """)
+            try update.bindInt64(now, named: ":now")
+            try update.bindText(sessionID, named: ":id")
+            guard try update.step() == .done else {
+                throw LibraryStoreError.invalidValue("session update returned a row")
+            }
+            return try lockedSession(sessionID)
+        }
+    }
+
+    /// Marks a session `recovering`: the crash journal was found, so every write
+    /// is refused until `resumeFinalize` + `finalize` complete. Idempotent.
+    @discardableResult
+    public func markRecovering(sessionID: String) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            if current.status == .recovering { return current }
+            guard current.status == .open || current.status == .finalizing else {
+                throw transitionError(current, to: .recovering)
+            }
+            return try setStatus(current, .recovering)
+        }
+    }
+
+    /// `recovering` → `finalizing`, once the interrupted file moves were
+    /// repaired. Idempotent while already finalizing.
+    @discardableResult
+    public func resumeFinalize(sessionID: String) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            if current.status == .finalizing { return current }
+            guard current.status == .recovering else {
+                throw transitionError(current, to: .finalizing)
+            }
+            return try setStatus(current, .finalizing)
+        }
+    }
+
+    // MARK: Photos
+
+    /// Inserts or replaces the metadata row for one stem and bumps `rev` when
+    /// something actually changed. Disk reconciliation and the upload routes
+    /// both write through here; foreign keys keep the session real.
+    @discardableResult
+    public func upsertPhoto(_ photo: PhotoRecord) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(photo.sessionID)
+            if !current.status.acceptsWrites {
+                throw notWritableError(current)
+            }
+            guard !photo.stem.isEmpty else {
+                throw LibraryStoreError.invalidValue("photo stem must not be empty")
+            }
+            let existing = try photoRow(photo.sessionID, photo.stem)
+            let statement = try db.prepare("""
+                INSERT INTO photos
+                    (session_id, stem, jpg_name, jpg_size, jpg_sha256, jpg_mtime_ns,
+                     jpg_state, jpg_received, raw_name, raw_size, raw_sha256,
+                     raw_mtime_ns, raw_state, raw_received, preview_etag, exif_json)
+                VALUES
+                    (:session, :stem, :jpg_name, :jpg_size, :jpg_sha, :jpg_mtime,
+                     :jpg_state, :jpg_received, :raw_name, :raw_size, :raw_sha,
+                     :raw_mtime, :raw_state, :raw_received, :etag, :exif)
+                ON CONFLICT(session_id, stem) DO UPDATE SET
+                    jpg_name = excluded.jpg_name, jpg_size = excluded.jpg_size,
+                    jpg_sha256 = excluded.jpg_sha256, jpg_mtime_ns = excluded.jpg_mtime_ns,
+                    jpg_state = excluded.jpg_state, jpg_received = excluded.jpg_received,
+                    raw_name = excluded.raw_name, raw_size = excluded.raw_size,
+                    raw_sha256 = excluded.raw_sha256, raw_mtime_ns = excluded.raw_mtime_ns,
+                    raw_state = excluded.raw_state, raw_received = excluded.raw_received,
+                    preview_etag = excluded.preview_etag, exif_json = excluded.exif_json
+                """)
+            try statement.bindText(photo.sessionID, named: ":session")
+            try statement.bindText(photo.stem, named: ":stem")
+            try bindOptionalText(statement, photo.jpgName, named: ":jpg_name")
+            try bindOptionalInt64(statement, photo.jpgSize, named: ":jpg_size")
+            try bindOptionalText(statement, photo.jpgSHA256, named: ":jpg_sha")
+            try bindOptionalInt64(statement, photo.jpgMTimeNS, named: ":jpg_mtime")
+            try statement.bindText(photo.jpgState.rawValue, named: ":jpg_state")
+            try statement.bindInt64(photo.jpgReceived, named: ":jpg_received")
+            try bindOptionalText(statement, photo.rawName, named: ":raw_name")
+            try bindOptionalInt64(statement, photo.rawSize, named: ":raw_size")
+            try bindOptionalText(statement, photo.rawSHA256, named: ":raw_sha")
+            try bindOptionalInt64(statement, photo.rawMTimeNS, named: ":raw_mtime")
+            try statement.bindText(photo.rawState.rawValue, named: ":raw_state")
+            try statement.bindInt64(photo.rawReceived, named: ":raw_received")
+            try bindOptionalText(statement, photo.previewETag, named: ":etag")
+            try bindOptionalText(statement, photo.exifJSON, named: ":exif")
+            guard try statement.step() == .done else {
+                throw LibraryStoreError.invalidValue("photo upsert returned a row")
+            }
+            if existing == photo { return current }   // no change, no new rev
+            return try bumpRev(current)
+        }
+    }
+
+    /// Removes a photo row (its folder was deleted or the file is gone).
+    @discardableResult
+    public func deletePhoto(sessionID: String, stem: String) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            if !current.status.acceptsWrites {
+                throw notWritableError(current)
+            }
+            let statement = try db.prepare(
+                "DELETE FROM photos WHERE session_id = :session AND stem = :stem")
+            try statement.bindText(sessionID, named: ":session")
+            try statement.bindText(stem, named: ":stem")
+            guard try statement.step() == .done else {
+                throw LibraryStoreError.invalidValue("photo delete returned a row")
+            }
+            if db.changes == 0 { return current }
+            return try bumpRev(current)
+        }
+    }
+
+    public func photos(sessionID: String) throws -> [PhotoRecord] {
+        let statement = try db.prepare("""
+            SELECT session_id, stem, jpg_name, jpg_size, jpg_sha256, jpg_mtime_ns,
+                   jpg_state, jpg_received, raw_name, raw_size, raw_sha256,
+                   raw_mtime_ns, raw_state, raw_received, preview_etag, exif_json
+            FROM photos WHERE session_id = :session ORDER BY stem
+            """)
+        try statement.bindText(sessionID, named: ":session")
+        var records: [PhotoRecord] = []
+        while try statement.step() == .row {
+            records.append(try photoRecord(statement))
+        }
+        return records
+    }
+
+    // MARK: Decisions (per-field LWW)
+
+    /// Merges a batch of edits into a session, one field at a time.
+    ///
+    /// A field is overwritten only when the incoming stamp is newer than the
+    /// stored one; on an equal stamp the larger value wins (`keep` beats
+    /// `reject` beats `undecided`, larger rotation/tilt, lexicographically
+    /// larger crop). That tie-break is what makes the merge order-independent:
+    /// two hosts applying the same batch in either order land on the same state.
+    /// Stamps in the future are clamped to `now + 60 s` so a skewed client
+    /// clock cannot pin a field forever. `rev` is bumped once, and only when at
+    /// least one field actually changed.
+    @discardableResult
+    public func applyChanges(sessionID: String, changes: [SessionChange],
+                             now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            if !current.status.acceptsWrites {
+                throw notWritableError(current)
+            }
+            let ceiling = now + 60_000
+            // Existing rows, read once: several changes may target one stem.
+            var rows: [String: DecisionRecord] = [:]
+            var applied = false
+
+            for change in changes {
+                let stem = change.stem.uppercased()
+                guard !stem.isEmpty else {
+                    throw LibraryStoreError.invalidValue("change needs a stem")
+                }
+                var row: DecisionRecord
+                if let stored = rows[stem] {
+                    row = stored
+                } else {
+                    row = try decisionRow(sessionID, stem) ?? DecisionRecord(stem: stem)
+                }
+                let at = min(change.at, ceiling)
+
+                switch change.value {
+                case .decision(let value):
+                    guard change.field == .decision else {
+                        throw LibraryStoreError.invalidValue("decision value on \(change.field) change")
+                    }
+                    if Self.wins(at: at, storedAt: row.decisionAt,
+                                 incoming: Self.decisionRank(value),
+                                 stored: Self.decisionRank(row.decision)) {
+                        row.decision = value
+                        row.decisionAt = at
+                        applied = true
+                    }
+                case .rotation(let value):
+                    guard change.field == .rotation else {
+                        throw LibraryStoreError.invalidValue("rotation value on \(change.field) change")
+                    }
+                    guard (0...3).contains(value) else {
+                        throw LibraryStoreError.invalidValue("rotation must be 0..3, got \(value)")
+                    }
+                    if Self.wins(at: at, storedAt: row.rotationAt,
+                                 incoming: Int64(value), stored: Int64(row.rotation)) {
+                        row.rotation = value
+                        row.rotationAt = at
+                        applied = true
+                    }
+                case .tilt(let value):
+                    guard change.field == .tilt else {
+                        throw LibraryStoreError.invalidValue("tilt value on \(change.field) change")
+                    }
+                    guard value.isFinite, (-45...45).contains(value) else {
+                        throw LibraryStoreError.invalidValue("tilt must be -45..45, got \(value)")
+                    }
+                    if Self.wins(at: at, storedAt: row.tiltAt,
+                                 incoming: value, stored: row.tilt) {
+                        row.tilt = value
+                        row.tiltAt = at
+                        applied = true
+                    }
+                case .crop(let value):
+                    guard change.field == .crop else {
+                        throw LibraryStoreError.invalidValue("crop value on \(change.field) change")
+                    }
+                    if let value, !Self.isValid(crop: value) {
+                        throw LibraryStoreError.invalidValue("crop must be inside 0...1")
+                    }
+                    if Self.wins(at: at, storedAt: row.cropAt,
+                                 incoming: Self.cropOrderKey(value),
+                                 stored: Self.cropOrderKey(row.crop)) {
+                        row.crop = value
+                        row.cropAt = at
+                        applied = true
+                    }
+                }
+                rows[stem] = row
+            }
+
+            guard applied else { return current }
+            for row in rows.values {
+                let statement = try db.prepare("""
+                    INSERT INTO decisions
+                        (session_id, stem, decision, decision_at, rotation, rotation_at,
+                         crop_json, crop_at, tilt, tilt_at)
+                    VALUES (:session, :stem, :decision, :decision_at, :rotation,
+                            :rotation_at, :crop, :crop_at, :tilt, :tilt_at)
+                    ON CONFLICT(session_id, stem) DO UPDATE SET
+                        decision = excluded.decision, decision_at = excluded.decision_at,
+                        rotation = excluded.rotation, rotation_at = excluded.rotation_at,
+                        crop_json = excluded.crop_json, crop_at = excluded.crop_at,
+                        tilt = excluded.tilt, tilt_at = excluded.tilt_at
+                    """)
+                try statement.bindText(sessionID, named: ":session")
+                try statement.bindText(row.stem, named: ":stem")
+                try statement.bindText(row.decision.rawValue, named: ":decision")
+                try statement.bindInt64(row.decisionAt, named: ":decision_at")
+                try statement.bindInt64(Int64(row.rotation), named: ":rotation")
+                try statement.bindInt64(row.rotationAt, named: ":rotation_at")
+                try bindOptionalText(statement, Self.encode(crop: row.crop), named: ":crop")
+                try statement.bindInt64(row.cropAt, named: ":crop_at")
+                try statement.bindDouble(row.tilt, named: ":tilt")
+                try statement.bindInt64(row.tiltAt, named: ":tilt_at")
+                guard try statement.step() == .done else {
+                    throw LibraryStoreError.invalidValue("decision upsert returned a row")
+                }
+            }
+            return try bumpRev(current)
+        }
+    }
+
+    public func decisions(sessionID: String) throws -> [DecisionRecord] {
+        let statement = try db.prepare("""
+            SELECT stem, decision, decision_at, rotation, rotation_at,
+                   crop_json, crop_at, tilt, tilt_at
+            FROM decisions WHERE session_id = :session ORDER BY stem
+            """)
+        try statement.bindText(sessionID, named: ":session")
+        var records: [DecisionRecord] = []
+        while try statement.step() == .row {
+            records.append(try decisionRecord(statement))
+        }
+        return records
+    }
+
+    // MARK: Detail and queue
+
+    /// The whole session as the API serves it, or nil when it does not exist.
+    public func detail(sessionID: String) throws -> LibrarySessionDetail? {
+        try db.transaction(immediate: false) {
+            guard let session = try sessionRow(sessionID) else { return nil }
+            return LibrarySessionDetail(session: session,
+                                        photos: try photos(sessionID: sessionID),
+                                        decisions: try decisions(sessionID: sessionID))
+        }
+    }
+
+    public func immichQueue(sessionID: String) throws -> [ImmichQueueRecord] {
+        let statement = try db.prepare("""
+            SELECT id, session_id, date, stem, kind, archive_path, capture_mtime,
+                   edit_json, status, immich_asset_id, attempts, next_retry_at,
+                   last_error
+            FROM immich_queue WHERE session_id = :session ORDER BY id
+            """)
+        try statement.bindText(sessionID, named: ":session")
+        var records: [ImmichQueueRecord] = []
+        while try statement.step() == .row {
+            records.append(try immichQueueRecord(statement))
+        }
+        return records
+    }
+
+    // MARK: Row helpers
+
+    private func lockedSession(_ id: String) throws -> SessionRecord {
+        guard let record = try sessionRow(id) else {
+            throw LibraryStoreError.sessionNotFound(id)
+        }
+        return record
+    }
+
+    private func lockedWritableSession(_ id: String) throws -> SessionRecord {
+        let record = try lockedSession(id)
+        guard record.status.acceptsWrites else { throw notWritableError(record) }
+        return record
+    }
+
+    private func notWritableError(_ record: SessionRecord) -> LibraryStoreError {
+        record.status == .finalized
+            ? .sessionFinalized(record.id)
+            : .sessionNotWritable(id: record.id, status: record.status)
+    }
+
+    private func transitionError(_ record: SessionRecord,
+                                 to target: LibrarySessionStatus) -> LibraryStoreError {
+        .invalidTransition(id: record.id, from: record.status, to: target)
+    }
+
+    private func transition(sessionID: String, from allowed: Set<LibrarySessionStatus>,
+                            to target: LibrarySessionStatus) throws -> SessionRecord {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            guard allowed.contains(current.status) else {
+                throw transitionError(current, to: target)
+            }
+            return try setStatus(current, target)
+        }
+    }
+
+    private func setStatus(_ current: SessionRecord,
+                           _ status: LibrarySessionStatus) throws -> SessionRecord {
+        let statement = try db.prepare("""
+            UPDATE sessions SET status = :status, rev = rev + 1 WHERE id = :id
+            """)
+        try statement.bindText(status.rawValue, named: ":status")
+        try statement.bindText(current.id, named: ":id")
+        guard try statement.step() == .done else {
+            throw LibraryStoreError.invalidValue("status update returned a row")
+        }
+        var updated = current
+        updated.status = status
+        updated.rev = current.rev + 1
+        return updated
+    }
+
+    private func bumpRev(_ current: SessionRecord) throws -> SessionRecord {
+        let statement = try db.prepare("UPDATE sessions SET rev = rev + 1 WHERE id = :id")
+        try statement.bindText(current.id, named: ":id")
+        guard try statement.step() == .done else {
+            throw LibraryStoreError.invalidValue("rev update returned a row")
+        }
+        var updated = current
+        updated.rev = current.rev + 1
+        return updated
+    }
+
+    private func sessionRow(_ id: String) throws -> SessionRecord? {
+        let statement = try db.prepare("""
+            SELECT id, date, folder_name, status, rev, created_at, finalized_at
+            FROM sessions WHERE id = :id
+            """)
+        try statement.bindText(id, named: ":id")
+        guard try statement.step() == .row else { return nil }
+        return try sessionRecord(statement)
+    }
+
+    private func sessionRecord(_ statement: SQLiteStatement) throws -> SessionRecord {
+        guard let id = statement.text(at: 0), let date = statement.text(at: 1),
+              let folder = statement.text(at: 2), let rawStatus = statement.text(at: 3),
+              let status = LibrarySessionStatus(rawValue: rawStatus) else {
+            throw LibraryStoreError.invalidValue("unreadable sessions row")
+        }
+        return SessionRecord(id: id, date: date, folderName: folder, status: status,
+                             rev: statement.int64(at: 4) ?? 0,
+                             createdAt: statement.int64(at: 5) ?? 0,
+                             finalizedAt: statement.int64(at: 6))
+    }
+
+    private func photoRow(_ sessionID: String, _ stem: String) throws -> PhotoRecord? {
+        let statement = try db.prepare("""
+            SELECT session_id, stem, jpg_name, jpg_size, jpg_sha256, jpg_mtime_ns,
+                   jpg_state, jpg_received, raw_name, raw_size, raw_sha256,
+                   raw_mtime_ns, raw_state, raw_received, preview_etag, exif_json
+            FROM photos WHERE session_id = :session AND stem = :stem
+            """)
+        try statement.bindText(sessionID, named: ":session")
+        try statement.bindText(stem, named: ":stem")
+        guard try statement.step() == .row else { return nil }
+        return try photoRecord(statement)
+    }
+
+    private func photoRecord(_ statement: SQLiteStatement) throws -> PhotoRecord {
+        guard let session = statement.text(at: 0), let stem = statement.text(at: 1),
+              let jpgState = PhotoFileState(rawValue: statement.text(at: 6) ?? ""),
+              let rawState = PhotoFileState(rawValue: statement.text(at: 12) ?? "") else {
+            throw LibraryStoreError.invalidValue("unreadable photos row")
+        }
+        return PhotoRecord(
+            sessionID: session, stem: stem,
+            jpgName: statement.text(at: 2), jpgSize: statement.int64(at: 3),
+            jpgSHA256: statement.text(at: 4), jpgMTimeNS: statement.int64(at: 5),
+            jpgState: jpgState, jpgReceived: statement.int64(at: 7) ?? 0,
+            rawName: statement.text(at: 8), rawSize: statement.int64(at: 9),
+            rawSHA256: statement.text(at: 10), rawMTimeNS: statement.int64(at: 11),
+            rawState: rawState, rawReceived: statement.int64(at: 13) ?? 0,
+            previewETag: statement.text(at: 14), exifJSON: statement.text(at: 15))
+    }
+
+    private func decisionRow(_ sessionID: String, _ stem: String) throws -> DecisionRecord? {
+        let statement = try db.prepare("""
+            SELECT stem, decision, decision_at, rotation, rotation_at,
+                   crop_json, crop_at, tilt, tilt_at
+            FROM decisions WHERE session_id = :session AND stem = :stem
+            """)
+        try statement.bindText(sessionID, named: ":session")
+        try statement.bindText(stem, named: ":stem")
+        guard try statement.step() == .row else { return nil }
+        return try decisionRecord(statement)
+    }
+
+    private func decisionRecord(_ statement: SQLiteStatement) throws -> DecisionRecord {
+        guard let stem = statement.text(at: 0),
+              let decision = Decision(rawValue: statement.text(at: 1) ?? "") else {
+            throw LibraryStoreError.invalidValue("unreadable decisions row")
+        }
+        return DecisionRecord(
+            stem: stem, decision: decision, decisionAt: statement.int64(at: 2) ?? 0,
+            rotation: Int(statement.int64(at: 3) ?? 0),
+            rotationAt: statement.int64(at: 4) ?? 0,
+            crop: Self.decode(crop: statement.text(at: 5)),
+            cropAt: statement.int64(at: 6) ?? 0,
+            tilt: statement.double(at: 7) ?? 0,
+            tiltAt: statement.int64(at: 8) ?? 0)
+    }
+
+    private func immichQueueRecord(_ statement: SQLiteStatement) throws -> ImmichQueueRecord {
+        guard let session = statement.text(at: 1), let date = statement.text(at: 2),
+              let stem = statement.text(at: 3),
+              let kind = ImmichQueueEntry.Kind(rawValue: statement.text(at: 4) ?? ""),
+              let path = statement.text(at: 5),
+              let status = ImmichQueueRecord.Status(rawValue: statement.text(at: 8) ?? "") else {
+            throw LibraryStoreError.invalidValue("unreadable immich_queue row")
+        }
+        return ImmichQueueRecord(
+            id: statement.int64(at: 0) ?? 0, sessionID: session, date: date, stem: stem,
+            kind: kind, archivePath: path, captureMTime: statement.int64(at: 6) ?? 0,
+            editJSON: statement.text(at: 7), status: status,
+            immichAssetID: statement.text(at: 9), attempts: statement.int64(at: 10) ?? 0,
+            nextRetryAt: statement.int64(at: 11) ?? 0, lastError: statement.text(at: 12))
+    }
+
+    private func bindOptionalText(_ statement: SQLiteStatement, _ value: String?,
+                                  named name: String) throws {
+        if let value {
+            try statement.bindText(value, named: name)
+        } else {
+            try statement.bindNull(named: name)
+        }
+    }
+
+    private func bindOptionalInt64(_ statement: SQLiteStatement, _ value: Int64?,
+                                   named name: String) throws {
+        if let value {
+            try statement.bindInt64(value, named: name)
+        } else {
+            try statement.bindNull(named: name)
+        }
+    }
+
+    // MARK: LWW ordering
+
+    /// The merge rule for one field: strictly newer wins, an equal stamp is
+    /// broken by the larger value.
+    private static func wins<T: Comparable>(at: Int64, storedAt: Int64,
+                                            incoming: T, stored: T) -> Bool {
+        if at != storedAt { return at > storedAt }
+        return incoming > stored
+    }
+
+    private static func decisionRank(_ decision: Decision) -> Int64 {
+        switch decision {
+        case .undecided: return 0
+        case .reject: return 1
+        case .keep: return 2
+        }
+    }
+
+    /// Total order over `CropRect?` where nil sorts first.
+    private static func cropOrderKey(_ crop: CropRect?) -> CropOrderKey {
+        guard let crop else { return CropOrderKey([]) }
+        return CropOrderKey([crop.x, crop.y, crop.w, crop.h])
+    }
+
+    private static func isValid(crop: CropRect) -> Bool {
+        let values = [crop.x, crop.y, crop.w, crop.h]
+        guard values.allSatisfy({ $0.isFinite && (0...1).contains($0) }),
+              crop.w > 0, crop.h > 0 else { return false }
+        return crop.x + crop.w <= 1.000_001 && crop.y + crop.h <= 1.000_001
+    }
+
+    private static func encode(crop: CropRect?) -> String? {
+        guard let crop else { return nil }
+        // Fixed key order and no whitespace: the column is compared and cached
+        // by clients, so its spelling must be stable.
+        let text = String(format: "{\"x\":%.6f,\"y\":%.6f,\"w\":%.6f,\"h\":%.6f}",
+                          crop.x, crop.y, crop.w, crop.h)
+        return text
+    }
+
+    private static func decode(crop text: String?) -> CropRect? {
+        guard let text, let data = text.data(using: .utf8),
+              let crop = try? JSONDecoder().decode(CropRect.self, from: data),
+              isValid(crop: crop) else { return nil }
+        return crop
+    }
+}

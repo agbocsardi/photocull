@@ -32,6 +32,8 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("PairRepair", suitePairRepair))
     // Vendored SQLite: C-only, so it runs identically on macOS and Linux.
     runners.append(("SQLite", suiteSQLite))
+    // The unified host storage on top of it: temp dirs only, no real library.
+    runners.append(("LibraryStore", suiteLibraryStore))
     return runners
 }()
 
