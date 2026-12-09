@@ -183,6 +183,15 @@ final class HomeServerSettings: ObservableObject {
         onChange?()
     }
 
+    /// Puts the switch back after the app refused or failed to change library,
+    /// without asking for another change.
+    func restoreEnabled(_ on: Bool) {
+        guard LibraryMode.current != .fixture, on != enabled else { return }
+        enabled = on
+        AppDefaults.store.set(on ? "1" : "0", forKey: Self.enabledKey)
+        status = "The library did not change; finish the current operation and try again."
+    }
+
     func setCacheGB(_ gb: Int) {
         let clamped = min(Self.cacheRange.upperBound, max(Self.cacheRange.lowerBound, gb))
         guard clamped != cacheGB else { return }

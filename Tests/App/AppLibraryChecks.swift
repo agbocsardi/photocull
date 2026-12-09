@@ -612,8 +612,10 @@ private func runAppLibraryChecks() async throws {
                            initializeAppearance: false, openInitialSession: false)
         await until("this Mac's library listed") { app.sessions.count == 1 }
         expect(app.sessions.first?.date == "2026-07-01", "the window starts on this Mac's library")
-        app.reloadClient()
-        await until("the Home Server's list") { app.sessions.count == 2 }
+        var swapped: Bool?
+        app.reloadClient { swapped = $0 }
+        await until("the Home Server's list") { app.sessions.count == 2 && swapped != nil }
+        expect(swapped == true, "a successful swap reports it")
         expect(app.sessions.map(\.date) == ["2026-07-03", "2026-07-02"],
                "reloading the client lists the library it now serves")
         expect(app.cfg == mac.cfg, "the switch rebuilds the client without saving a config")
@@ -629,8 +631,10 @@ private func runAppLibraryChecks() async throws {
         let app = AppState(cfg: mac.cfg, makeClient: { _ in try factory.next() },
                            initializeAppearance: false, openInitialSession: false)
         await until("this Mac's library listed") { app.sessions.count == 1 }
-        app.reloadClient()
-        await until("the failure is reported") { app.errorMessage != nil }
+        var swapped: Bool?
+        app.reloadClient { swapped = $0 }
+        await until("the failure is reported") { app.errorMessage != nil && swapped != nil }
+        expect(swapped == false, "a failed swap reports that the old client still serves")
         expect(app.sessions.map(\.date) == ["2026-07-04"],
                "a refused client leaves the old library serving the window")
         expect(app.errorMessage?.isEmpty == false, "and the failure is visible")

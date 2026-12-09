@@ -237,11 +237,20 @@ enum HomeServerWiring {
     static func installOnce(app: AppState) {
         let settings = HomeServerSettings.shared
         app.isHomeServer = settings.target != nil
+        // The mode flag and the Immich / phone-server handoff follow the client
+        // swap, never lead it: a refused or failed swap leaves the old client
+        // serving, so the switch is put back and nothing is handed over.
         settings.onChange = { [weak app] in
             guard let app else { return }
-            app.isHomeServer = settings.target != nil
-            app.reloadClient()
-            RemoteCullWiring.setHomeServerMode(app.isHomeServer)
+            let wantsServer = settings.target != nil
+            app.reloadClient { swapped in
+                if swapped {
+                    app.isHomeServer = wantsServer
+                    RemoteCullWiring.setHomeServerMode(wantsServer)
+                } else if wantsServer != app.isHomeServer {
+                    settings.restoreEnabled(app.isHomeServer)
+                }
+            }
         }
         settings.probe = { server, token in
             do {

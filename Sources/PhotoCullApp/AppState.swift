@@ -618,25 +618,37 @@ final class AppState: ObservableObject {
     /// does, minus the config file: the writes already queued land in the
     /// library they were written against first, and a client that cannot be
     /// built leaves the old one serving the window.
-    func reloadClient() {
+    /// `completion` says whether the new client is now the one serving the
+    /// window; on `false` (refused or failed) the old client keeps serving, so
+    /// the caller must not act on the switch.
+    func reloadClient(completion: ((Bool) -> Void)? = nil) {
         guard bulkOperation == nil else {
             toastMessage("Wait for the file operation to finish")
+            completion?(false)
             return
         }
-        guard !cropMode else { toastMessage("Commit or cancel the crop draft first"); return }
-        guard modal != .removeEmptySessions else { return }
-        guard let makeClient else { return }
+        guard !cropMode else {
+            toastMessage("Commit or cancel the crop draft first")
+            completion?(false)
+            return
+        }
+        guard modal != .removeEmptySessions, let makeClient else { completion?(false); return }
         let current = cfg
         Task {
             // The queue captured the old client, so its batches reach the library
             // they were made in; waiting here keeps the window from swapping
             // underneath a write that is still on its way.
             await flushPendingWrites(timeout: nil)
-            guard self.cfg == current, self.bulkOperation == nil, !self.cropMode else { return }
+            guard self.cfg == current, self.bulkOperation == nil, !self.cropMode else {
+                completion?(false)
+                return
+            }
             do {
                 self.swapClient(to: try makeClient(current), cfg: current)
+                completion?(true)
             } catch {
                 self.fail("Could not open the library: \(error.localizedDescription)")
+                completion?(false)
             }
         }
     }
