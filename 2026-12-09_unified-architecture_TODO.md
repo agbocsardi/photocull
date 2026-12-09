@@ -19,7 +19,7 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [ ] Add `PhotoCullTests` coverage for `LibraryStore` (WAL concurrency, LWW merge, disk reconcile, one-time sidecar import, crash/recovering guard) and verify macOS + Linux builds
 
 ## Slice 2 — `photocull-serve` + HTTP API v2
-- [ ] Add EXIF summary extraction to `image-core` / `PhotoCullCore` (using `kamadak-exif`) so Linux servers populate `photos.exif_json`
+- [x] Add EXIF summary extraction to `image-core` / `PhotoCullCore` (using `kamadak-exif`) so Linux servers populate `photos.exif_json`
 - [ ] Migrate `CoreCullBackend`, `CoreSyncReceiver`, and `CoreFinalizer` to `LibraryStore` (session IDs instead of bare date keys; monotonic `rev`; `recovering` 409 guard)
 - [ ] Add API v2 routes to `CullServer`:
   - `GET /api/sessions/{id}/photos/{stem}/original` (verified full-res JPG, ETag/304/immutable)
@@ -54,3 +54,9 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [ ] Delete legacy code: `SyncStore.swift`, `SyncLedger.swift`, `SyncClient.swift`, `DecisionSync.swift`, `ServerSync.swift`, `ImmichArchive.swift`, `ImmichUpload.swift`, `SessionStore.swift`, and obsolete `2026-11-20_remote-cull_TODO.md`
 - [ ] Update `README.md`, `docs/CORE-SPEC.md`, `docs/HOME-SERVER.md`, and `docs/REMOTE-CULL.md`
 - [ ] Run full verification: `scripts/check-all.sh --with-fixture-startup`, pinned Linux Docker build, and real-data isolation check
+
+## Log
+
+### 2026-12-09
+- Merged Slice 0 (edit-upload removal), Slice 1a (vendored SQLite 3.55.0 + `SQLiteDatabase` wrapper) and the image-core EXIF summary (`pc_exif_json`), each after an adversarial review. Review fixes: a failed server edit render no longer keeps a stale `-edit.jpg` for Immich; EXIF orientation now matches the probe's oriented size, and CR3 reports `is_raw`; SQLite sets `busy_timeout` before WAL, checks that WAL took effect, and rejects multi-statement `prepare`.
+- Next: `LibraryStore` schema and state transitions, then disk reconcile and the `.photocull.json` import.
