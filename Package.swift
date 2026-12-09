@@ -28,8 +28,14 @@ let imageCoreDirectory = Context.packageDirectory + "/.build/image-core/lib"
 let imageCoreLinuxLibraries: [LinkerSetting] = [
     .linkedLibrary("pthread"), .linkedLibrary("dl"), .linkedLibrary("m"),
 ]
+// What SQLite's amalgamation needs on Linux: pthread for its mutexes, dl and m
+// for the rest. macOS gets them from libSystem.
+let sqliteLinuxLibraries: [LinkerSetting] = [
+    .linkedLibrary("pthread"), .linkedLibrary("dl"), .linkedLibrary("m"),
+]
 #else
 let imageCoreLinuxLibraries: [LinkerSetting] = []
+let sqliteLinuxLibraries: [LinkerSetting] = []
 #endif
 
 let package = Package(
@@ -65,12 +71,34 @@ let package = Package(
                     .unsafeFlags(["-L", imageCoreDirectory]),
                     .linkedLibrary("photocull_image"),
                 ] + imageCoreLinuxLibraries),
+        // The official SQLite amalgamation, vendored (docs/ARCHITECTURE.md §2.2,
+        // Sources/CSQLite/README.md). Every platform links this copy, so macOS,
+        // the Linux tests and the static Docker image share one SQLite and the
+        // server needs no system libsqlite3. The module name avoids Apple's
+        // system `SQLite3` module, which would link the OS library instead.
+        .target(name: "CSQLite",
+                cSettings: [
+                    .define("SQLITE_THREADSAFE", to: "1"),
+                    .define("SQLITE_DEFAULT_WAL_SYNCHRONOUS", to: "1"),
+                    .define("SQLITE_DQS", to: "0"),
+                    .define("SQLITE_OMIT_DEPRECATED"),
+                    .define("SQLITE_OMIT_LOAD_EXTENSION"),
+                    .define("SQLITE_DEFAULT_FOREIGN_KEYS", to: "1"),
+                    .define("SQLITE_ENABLE_API_ARMOR"),
+                    // The amalgamation redefines MIN/MAX, which clang reports as
+                    // ambiguous against sys/param.h's own macros (39 notes per
+                    // build). The file is vendored unmodified, so the noise is
+                    // suppressed here rather than patched there.
+                    .unsafeFlags(["-Wno-ambiguous-macro"]),
+                ],
+                linkerSettings: sqliteLinuxLibraries),
         // Swift wrapper over the C ABI: Data in, Data out, typed errors.
         .target(name: "PhotoCullImage", dependencies: ["CPhotoCullImage"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         .target(name: "PhotoCullCore",
                 dependencies: [
                     "PhotoCullImage",
+                    "CSQLite",
                     .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
                 ],
                 swiftSettings: [.swiftLanguageMode(.v5)]),

@@ -10,8 +10,8 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [x] Verify macOS (`scripts/test.sh`, `PhotoCull` build) and pinned `swift:6.2-noble` Linux `photocull-serve` build
 
 ## Slice 1 — `CSQLite` + `LibraryStore` in `PhotoCullCore`
-- [ ] Add `Sources/CSQLite` target with vendored SQLite amalgamation (`sqlite3.c` / `sqlite3.h`, WAL + FTS off / minimal flags) so macOS and static Linux Docker builds share the exact same SQLite with zero system deps
-- [ ] Add thin, typed Swift SQLite wrapper (prepared statements, transactions, `busy_timeout`, WAL pragma, foreign keys)
+- [x] Add `Sources/CSQLite` target with vendored SQLite amalgamation (`sqlite3.c` / `sqlite3.h`, WAL + FTS off / minimal flags) so macOS and static Linux Docker builds share the exact same SQLite with zero system deps
+- [x] Add thin, typed Swift SQLite wrapper (prepared statements, transactions, `busy_timeout`, WAL pragma, foreign keys)
 - [ ] Implement `LibraryStore` schema (`sessions`, `photos`, `decisions`, `immich_queue`, schema versioning/migrations) under `<root>/.photocull/state.db`
 - [ ] Implement disk reconciliation (`inbox/` ↔ `photos` table) preserving decisions when files change/disappear and invalidating previews/EXIF on `(size, mtime)` change
 - [ ] Implement one-time `.photocull.json` auto-import (including pre-stamp decisions) when opening an inbox folder not yet tracked in `state.db`

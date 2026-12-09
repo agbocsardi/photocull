@@ -30,6 +30,8 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("EndToEnd", suiteEndToEnd))
     #endif
     runners.append(("PairRepair", suitePairRepair))
+    // Vendored SQLite: C-only, so it runs identically on macOS and Linux.
+    runners.append(("SQLite", suiteSQLite))
     return runners
 }()
 
