@@ -115,7 +115,10 @@ let package = Package(
         // `ImmichUploader` both hosts run (docs/ARCHITECTURE.md §5), which is why
         // it depends on the Immich client.
         .target(name: "PhotoCullHost",
-                dependencies: ["PhotoCullCore", "PhotoCullServer", "PhotoCullImmich"],
+                dependencies: ["PhotoCullCore", "PhotoCullServer", "PhotoCullImmich",
+                               // The uploaded 2048 px previews are rendered with
+                               // the same image-core call the host uses (§3.2).
+                               "PhotoCullImage"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         // Immich's upload API for the later server-side Finalize hand-off:
         // ping and one streamed multipart upload. Deliberately free of

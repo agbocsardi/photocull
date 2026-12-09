@@ -106,7 +106,9 @@ private final class RemoteTestServer: @unchecked Sendable {
     init(cfg: PCConfig) { self.cfg = cfg }
 
     /// Starts (or restarts) the listener. `backend` overrides the library one
-    /// for the health-mismatch check; a library host also gets a finalizer.
+    /// for the health-mismatch check; a library host also gets a finalizer and the
+    /// v2 upload routes (`docs/ARCHITECTURE.md` §3.2), so the Mac's spool
+    /// uploader has somewhere to send previews and originals.
     func start(port: Int = 0, backend: (any CullBackend)? = nil) async throws {
         if let backend {
             try await server.start(host: "127.0.0.1", port: port, token: token,
@@ -115,6 +117,7 @@ private final class RemoteTestServer: @unchecked Sendable {
             try await server.start(host: "127.0.0.1", port: port, token: token,
                                    backend: LibraryCullBackend(cfg: cfg, hostName: "remote-test",
                                                                events: bus),
+                                   upload: CoreUploadReceiver(cfg: cfg, events: bus),
                                    finalize: CoreFinalizer(cfg: cfg, events: bus),
                                    events: bus)
         }
@@ -163,18 +166,116 @@ private func firstSessionID(_ client: RemoteLibraryClient) async throws -> Strin
     return summary.session.id
 }
 
+// MARK: - Slice 4c helpers
+
+/// The bytes of a fake card's RAW: any bytes will do, the extension is what makes
+/// it a RAW to the client's configured sets.
+private let rawBytes = Data(repeating: 0x52, count: 512)
+
+/// A fake card: two stems with a JPG and a RAW, one stem with a JPG only.
+private func writeTestCard(_ root: URL) throws -> URL {
+    let card = root.appendingPathComponent("card/DCIM/100TEST")
+    for (stem, raw) in [("DSCF1001", true), ("DSCF1002", true), ("DSCF1003", false)] {
+        try writeFile(card.appendingPathComponent("\(stem).JPG"), tinyJPEG)
+        if raw { try writeFile(card.appendingPathComponent("\(stem).RAF"), rawBytes) }
+    }
+    return card
+}
+
+private func spoolFile(_ store: RemoteClientStore, _ sessionID: String, _ name: String) -> URL {
+    store.spoolURL.appendingPathComponent(sessionID).appendingPathComponent(name)
+}
+
+/// The manifest the client declares, built from the same spool rows, so a test
+/// can declare a session before the uploader does.
+private func spoolManifest(_ store: RemoteClientStore, sessionID: String,
+                          date: String) throws -> UploadManifestBody {
+    let files = try store.spoolFiles(sessionID: sessionID)
+    var stems: [String] = []
+    for file in files where !stems.contains(file.stem) { stems.append(file.stem) }
+    let photos = stems.sorted().map { stem -> UploadPhotoBody in
+        let rows = files.filter { $0.stem == stem }
+        func declared(_ kind: RemoteSpoolFileKind) -> UploadFileBody? {
+            guard let row = rows.first(where: { $0.kind == kind }) else { return nil }
+            return UploadFileBody(name: row.name, size: row.size, sha256: row.sha256,
+                                  mtimeNS: row.mtimeNS)
+        }
+        return UploadPhotoBody(stem: stem, jpg: declared(.jpg), raw: declared(.raw))
+    }
+    return UploadManifestBody(id: sessionID, date: date, photos: photos)
+}
+
+/// Polls until `predicate` holds or `timeout` passes.
+private func waitUntil(_ label: String, timeout: Double = 40,
+                       _ predicate: @escaping @Sendable () async -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await predicate() { return true }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+    return false
+}
+
+/// A client whose host is not running: the ingest side of every 4c test. Port 9
+/// is never listening (binding it needs root), so every request it makes fails
+/// with a connection error — which is exactly "the card was copied offline".
+private func makeOfflineClient(_ cfg: PCConfig,
+                              _ store: RemoteClientStore) throws -> RemoteLibraryClient {
+    try RemoteLibraryClient(server: "http://127.0.0.1:9", token: "offline", mode: .dev,
+                            configuration: cfg, store: store)
+}
+
+/// A temp library, a temp `client.db` and a real (not yet started) server. The
+/// body ingests through `makeOfflineClient`, then starts the server and uploads
+/// through a client built from it — the sequence a Mac that was away and came
+/// home goes through.
+private func withSpool(
+    _ tag: String,
+    _ body: @escaping @Sendable (URL, PCConfig, RemoteTestServer,
+                                 RemoteClientStore) async throws -> Void
+) async throws {
+    let (root, cfg) = try tempLibrary(tag)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let server = RemoteTestServer(cfg: cfg)
+    let (store, storeRoot) = try makeClientStore(tag)
+    defer { store.close() }
+    defer { try? FileManager.default.removeItem(at: storeRoot) }
+    do {
+        try await body(root, cfg, server, store)
+    } catch {
+        await server.stop()
+        throw error
+    }
+    await server.stop()
+}
+
 /// Minimal HTTP for the few assertions that read the server directly.
 private struct Loopback {
     let base: String
     let token: String
 
-    func get(_ path: String) async throws -> (status: Int, data: Data) {
+    func send(_ method: String, _ path: String, body: Data? = nil)
+        async throws -> (status: Int, data: Data) {
         guard let url = URL(string: base + path) else { throw TestFailure("bad URL \(path)") }
         var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw TestFailure("not HTTP") }
         return (http.statusCode, data)
+    }
+
+    func get(_ path: String) async throws -> (status: Int, data: Data) {
+        try await send("GET", path)
+    }
+
+    func post(_ path: String, body: Data) async throws -> (status: Int, data: Data) {
+        try await send("POST", path, body: body)
+    }
+
+    func put(_ path: String, body: Data) async throws -> (status: Int, data: Data) {
+        try await send("PUT", path, body: body)
     }
 
     func detail(_ id: String) async throws -> SessionDetail {
@@ -712,23 +813,351 @@ func suiteRemoteLibraryClient() throws {
         }
     }
 
-    // MARK: ingest
+    // MARK: - Slice 4c: the offline spool and its uploader
+    //
+    // Every test starts the same way: a client whose host is not running copies a
+    // fake card into the spool (the Mac on a trip), and a client built once the
+    // host is up uploads it. The card yields five files in one spool session named
+    // `<date>-<8 hex>`: two stems with a JPG and a RAW, and one JPG alone.
 
-    asyncBlock("ingest refuses in Home Server mode") {
-        try await withLibrary("ingest") { _, cfg, server in
-            let (store, storeRoot) = try makeClientStore("ingest")
-            defer { try? FileManager.default.removeItem(at: storeRoot) }
-            defer { store.close() }
+    asyncBlock("offline ingest spools the card and the shoot is cullable") {
+        try await withSpool("spool-view") { root, cfg, _, store in
+            let client = try makeOfflineClient(cfg, store)
+            let card = try writeTestCard(root)
+            let progress = LockedBox<[IngestProgress]>([])
+            let result = try await client.ingest(source: card, progress: { value in
+                progress.update { $0.append(value) }
+            })
+            checkEqual(result.copied, 5, "the card's five files are copied")
+            checkEqual(result.folders.count, 1, "one capture date, one spool session")
+            checkEqual(progress.snapshot().last?.done ?? false, true, "progress ends done")
+            guard let id = result.folders.first else { throw TestFailure("no session id") }
+            let suffix = String(id.suffix(8))
+            checkEqual(suffix.count, 8, "the id ends in 8 hex digits")
+            check(suffix.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) },
+                  "the id suffix is lowercase hex (got \(id))")
+            checkEqual(id, "\(id.dropLast(9))-\(suffix)", "the id is <date>-<8 hex>")
+            let date = String(id.dropLast(9))
+
+            // The card is copied and the staging folder is gone: the card can be
+            // ejected.
+            let spoolNames = (try? FileManager.default
+                .contentsOfDirectory(atPath: store.spoolURL.path)) ?? []
+            checkEqual(spoolNames.sorted(), [id], "the spool holds exactly the session folder")
+            checkEqual(try store.spoolFiles(sessionID: id).count, 5, "five spool files recorded")
+
+            let sessions = try await client.sessions()
+            checkEqual(sessions.count, 1, "the spool session is listed with the host away")
+            guard let summary = sessions.first else { return }
+            checkEqual(summary.session.id, id, "the row is the spool session")
+            checkEqual(summary.session.date, date, "the row carries the capture date")
+            checkEqual(summary.session.folderName, id, "a spool session's folder is its id")
+            checkEqual(summary.session.status, .open, "a spool session is open")
+            checkEqual(summary.session.rev, 0, "a spool session has no host revision yet")
+            checkEqual(summary.counts.total, 3, "three photos")
+            checkEqual(summary.counts.undecided, 3, "nothing is decided yet")
+            checkEqual(summary.upload.required, 5, "five files must arrive")
+            checkEqual(summary.upload.verified, 0, "none is verified yet")
+
+            let snapshot = try await client.session(id: id)
+            checkEqual(snapshot.photos.map(\.stem), ["DSCF1001", "DSCF1002", "DSCF1003"],
+                       "the spool's stems, ascending")
+            checkEqual(snapshot.photos.first?.jpgState, .complete,
+                       "a spool JPG is here, whatever the host has")
+            checkEqual(snapshot.photos.first?.rawState, .complete, "a spool RAW is here too")
+            checkEqual(snapshot.photos.last?.rawState, .missing,
+                       "the JPG-only stem has no RAW slot")
+            for stem in ["DSCF1001", "DSCF1002", "DSCF1003"] {
+                checkEqual(snapshot.assets[stem]?.url.path,
+                           store.spoolURL.appendingPathComponent(id)
+                               .appendingPathComponent("\(stem).JPG").path,
+                           "\(stem) is displayed straight from the spool")
+            }
+
+            // A reject made without a connection is queued, shown at once, and
+            // not sent anywhere.
+            checkEqual(((try? store.spoolSessions()) ?? []).first?.registered ?? true, false,
+                       "nothing was declared on the stopped host")
+            let updated = try await client.apply(
+                changes: [change("DSCF1002", .decision, .decision(.reject),
+                                 at: RemoteClientStore.nowMilliseconds())],
+                sessionID: id)
+            checkEqual(decision("DSCF1002", in: updated), .reject,
+                       "the offline reject shows on the spool snapshot")
+            checkEqual(updated.counts.reject, 1, "the overlay's counts follow it")
+            checkEqual(updated.counts.keep, 0, "nothing is a keeper")
+            checkEqual(try store.pendingChanges(sessionID: id).count, 1,
+                       "the reject is queued, not sent")
+            let listed = try await client.sessions()
+            checkEqual(listed.first?.counts.reject, 1, "the sidebar row shows it too")
+        }
+    }
+
+    asyncBlock("the uploader sends previews, JPGs and only non-rejected RAWs, then evicts") {
+        try await withSpool("spool-upload") { root, cfg, server, store in
+            let offline = try makeOfflineClient(cfg, store)
+            let card = try writeTestCard(root)
+            let result = try await offline.ingest(source: card, progress: { _ in })
+            guard let id = result.folders.first else { throw TestFailure("no session id") }
+            // The reject the owner made offline: its RAW must never be sent.
+            _ = try await offline.apply(
+                changes: [change("DSCF1002", .decision, .decision(.reject),
+                                 at: RemoteClientStore.nowMilliseconds())],
+                sessionID: id)
+
+            try await server.start()
             let client = try makeClient(server, cfg, store)
+            client.kickUploader()
+            let drained = await waitUntil("the uploader drained the session") {
+                guard let row = (try? client.spoolStatus())?.first else { return false }
+                return row.evicted == 4
+            }
+            check(drained, "every file but the rejected RAW is verified")
+            guard let row = (try? client.spoolStatus())?.first else {
+                throw TestFailure("no spool status")
+            }
+            checkEqual(row.registered, true, "the session was declared on the host")
+            checkEqual(row.files, 5, "five files were copied")
+            // A verified file is evicted in the same step, so `uploaded` is only a
+            // state a file passes through.
+            checkEqual(row.evicted, 4, "four were verified and evicted")
+            checkEqual(row.uploaded, 0, "none is stranded in `uploaded`")
+            checkEqual(row.pausedError, nil, "the session is healthy")
+            checkEqual(try store.pendingChanges(sessionID: id).count, 0,
+                       "the offline reject was flushed to the host")
+
+            // Previews: uploaded, and kept locally in the cache a fetched one would
+            // use, so the Mac never downloads its own preview back.
+            for stem in ["DSCF1001", "DSCF1002", "DSCF1003"] {
+                let file = store.cacheDirectory(for: .preview)
+                    .appendingPathComponent(id).appendingPathComponent("\(stem).jpg")
+                check(FileManager.default.fileExists(atPath: file.path),
+                      "\(stem)'s rendered preview is in the cache")
+                check(((try? store.cacheEntry(kind: .preview, sessionID: id, stem: stem))
+                        ?? nil) != nil, "\(stem)'s preview is indexed")
+            }
+
+            // JPGs: verified, moved into the bounded originals cache, evicted.
+            for stem in ["DSCF1001", "DSCF1002", "DSCF1003"] {
+                let cached = store.cacheDirectory(for: .original)
+                    .appendingPathComponent(id).appendingPathComponent("\(stem).jpg")
+                checkEqual((try? Data(contentsOf: cached)) ?? Data(), tinyJPEG,
+                           "\(stem)'s verified JPG moved into the originals cache")
+                check(!FileManager.default.fileExists(atPath: spoolFile(store, id, "\(stem).JPG").path),
+                      "\(stem).JPG left the spool")
+            }
+            // RAWs: the wanted one is verified and deleted, the rejected one stays.
+            check(!FileManager.default.fileExists(atPath: spoolFile(store, id, "DSCF1001.RAF").path),
+                  "the verified RAW was deleted from the spool")
+            check(FileManager.default.fileExists(atPath: spoolFile(store, id, "DSCF1002.RAF").path),
+                  "the rejected RAW stays in the spool")
+
+            let loop = Loopback(base: server.url, token: server.token)
+            let wire = try JSONDecoder().decode(
+                UploadSessionResponse.self,
+                from: try await loop.get("/api/uploads/sessions/\(id)").data)
+            checkEqual(wire.previews, ["DSCF1001", "DSCF1002", "DSCF1003"],
+                       "the host serves a preview per stem")
+            let detail = try await loop.detail(id)
+            checkEqual(detail.photos.first { $0.stem == "DSCF1002" }?.decision, .reject,
+                       "the offline reject reached the host before the RAWs")
+            checkEqual(detail.photos.first { $0.stem == "DSCF1001" }?.rawState, "complete",
+                       "the wanted RAW landed")
+            checkEqual(detail.photos.first { $0.stem == "DSCF1002" }?.rawState, "missing",
+                       "the rejected RAW was never sent")
+
+            // Listed once, not twice: the host's row wins over the spool's.
+            checkEqual(try await client.sessions().count, 1, "the session is listed once")
+            checkEqual(((try? store.spoolSessions()) ?? []).count, 1, "the spool row stays")
+
+            // Away from the host, an evicted JPG still displays at 1:1.
+            await server.stop()
+            let away = try await client.session(id: id)
+            checkEqual(away.assets["DSCF1001"]?.url.path,
+                       store.cacheDirectory(for: .original)
+                           .appendingPathComponent(id).appendingPathComponent("DSCF1001.jpg").path,
+                       "an evicted JPG is served from the originals cache")
+            checkEqual(away.assets["DSCF1002"]?.url.path,
+                       store.spoolURL.appendingPathComponent(id)
+                           .appendingPathComponent("DSCF1002.RAF").path,
+                       "the rejected RAW is still displayed from the spool")
+        }
+    }
+
+    asyncBlock("a file the host already holds half of finishes from its offset") {
+        try await withSpool("spool-resume") { root, cfg, server, store in
+            let offline = try makeOfflineClient(cfg, store)
+            let card = try writeTestCard(root)
+            let result = try await offline.ingest(source: card, progress: { _ in })
+            guard let id = result.folders.first else { throw TestFailure("no session id") }
+            let date = String(id.dropLast(9))
+            try await server.start()
+
+            // Declare the session the way the uploader will, then stage the first
+            // half of one RAW by hand: a resend from 0 is a 409 on the host.
+            let loop = Loopback(base: server.url, token: server.token)
+            let manifest = try spoolManifest(store, sessionID: id, date: date)
+            let declared = try await loop.post("/api/uploads/sessions",
+                                               body: try JSONEncoder().encode(manifest))
+            checkEqual(declared.status, 200, "the test declared the session")
+            let firstHalf = try await loop.put(
+                "/api/uploads/sessions/\(id)/files/DSCF1001.RAF?offset=0",
+                body: rawBytes.prefix(256))
+            checkEqual(firstHalf.status, 200, "half the RAW is staged on the host")
+            let staged = try JSONDecoder().decode(UploadFileStatusResponse.self,
+                                                  from: firstHalf.data)
+            checkEqual(staged.received, 256, "the host holds 256 bytes")
+
+            // The client that uploads is built now, so nothing races the staged
+            // bytes: the ingest side stays permanently offline.
+            let client = try makeClient(server, cfg, store)
+            client.kickUploader()
+            let drained = await waitUntil("the resumed upload completes") {
+                guard let row = (try? client.spoolStatus())?.first else { return false }
+                // Nothing is rejected here, so all five files are wanted.
+                return row.evicted == 5
+            }
+            check(drained, "the upload finished from the staged offset")
+            checkEqual((try? client.spoolStatus())?.first?.pausedError ?? "", "",
+                       "a resume is not a failure")
+            let landed = root.appendingPathComponent("inbox/\(id)/DSCF1001.RAF")
+            checkEqual((try? Data(contentsOf: landed)) ?? Data(), rawBytes,
+                       "the landed RAW is the whole card file")
+            check(!FileManager.default.fileExists(atPath: spoolFile(store, id, "DSCF1001.RAF").path),
+                  "the resumed RAW is evicted from the spool")
+        }
+    }
+
+    asyncBlock("a spool file changed after ingest pauses the session with nothing sent") {
+        try await withSpool("spool-tamper") { root, cfg, server, store in
+            let offline = try makeOfflineClient(cfg, store)
+            let card = try writeTestCard(root)
+            let result = try await offline.ingest(source: card, progress: { _ in })
+            guard let id = result.folders.first else { throw TestFailure("no session id") }
+            // Tamper on the Mac: one byte more, so the row's size no longer fits.
+            try (tinyJPEG + Data([0x00])).write(to: spoolFile(store, id, "DSCF1001.JPG"))
+
+            try await server.start()
+            let client = try makeClient(server, cfg, store)
+            client.kickUploader()
+            let paused = await waitUntil("the session pauses on the tampered file") {
+                (try? client.spoolStatus())?.first?.pausedError != nil
+            }
+            check(paused, "the session is paused")
+            guard let row = (try? client.spoolStatus())?.first else {
+                throw TestFailure("no spool status")
+            }
+            check(row.pausedError?.contains("re-ingest") == true,
+                  "the reason asks for a re-ingest (got \(row.pausedError ?? "nil"))")
+            checkEqual(row.registered, false, "a tampered shoot is never declared")
+            checkEqual(row.uploaded + row.evicted, 0, "nothing was sent")
+            let loop = Loopback(base: server.url, token: server.token)
+            let listed = try JSONDecoder().decode(
+                SessionsResponse.self, from: try await loop.get("/api/sessions").data)
+            checkEqual(listed.sessions.count, 0, "the host never heard of the session")
+            check(FileManager.default.fileExists(atPath: spoolFile(store, id, "DSCF1003.JPG").path),
+                  "every spool file is still there")
+        }
+    }
+
+    asyncBlock("finalize drops the spool, its rows and its caches") {
+        try await withSpool("spool-finalize") { root, cfg, server, store in
+            let offline = try makeOfflineClient(cfg, store)
+            let card = try writeTestCard(root)
+            let result = try await offline.ingest(source: card, progress: { _ in })
+            guard let id = result.folders.first else { throw TestFailure("no session id") }
+            // Every photo decided before the host is reachable: the reject has to
+            // reach it ahead of the RAWs, and Finalize refuses anything undecided.
+            let now = RemoteClientStore.nowMilliseconds()
+            for (stem, value) in [("DSCF1001", Decision.keep), ("DSCF1002", .reject),
+                                  ("DSCF1003", .keep)] {
+                _ = try await offline.apply(
+                    changes: [change(stem, .decision, .decision(value), at: now)], sessionID: id)
+            }
+            try await server.start()
+            let client = try makeClient(server, cfg, store)
+            client.kickUploader()
+            let drained = await waitUntil("the uploader drained the session") {
+                guard let row = (try? client.spoolStatus())?.first else { return false }
+                return row.evicted == 4
+            }
+            check(drained, "everything but the rejected RAW is verified")
+            check(FileManager.default.fileExists(
+                    atPath: store.cacheDirectory(for: .preview)
+                        .appendingPathComponent(id).appendingPathComponent("DSCF1001.jpg").path),
+                  "a preview is cached before finalizing")
+
+            let summaries = try await client.finalizeSummary(sessionIDs: [id])
+            guard let summary = summaries.first else { throw TestFailure("no finalize summary") }
+            checkEqual(summary.stats.keep, 2, "the sheet counts the keepers")
+            checkEqual(summary.stats.reject, 1, "the sheet counts the reject")
+            // The host never received the rejected RAW, so it counts no RAW for it.
+            checkEqual(summary.stats.rejectRAW, 0, "the host holds no RAW for the reject")
+            let outcome = try await client.finalize(LibraryFinalizeRequest(
+                sessionIDs: [id], exportJPGs: false, cropMode: .original,
+                expectations: [summary.session.folderName: summary.consent]))
+            checkEqual(outcome.failure, nil, "the finalize reported no failure")
+            checkEqual(outcome.finalized.first?.status, .finalized, "the session finalized")
+            checkEqual(outcome.result.archived, 2, "two keepers archived")
+            checkEqual(outcome.result.trashed, 1, "one reject trashed")
+            check(FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent("archive/\(id)/DSCF1001.JPG").path),
+                  "the keeper is archived at the host")
+
+            check(!FileManager.default.fileExists(
+                    atPath: store.spoolURL.appendingPathComponent(id).path),
+                  "the spool folder is gone")
+            checkEqual(((try? store.spoolSessions()) ?? []).count, 0, "the spool row is gone")
+            checkEqual(try store.pendingChanges().count, 0, "the outbox is empty")
+            check(((try? store.cacheEntry(kind: .preview, sessionID: id, stem: "DSCF1001"))
+                    ?? nil) == nil, "the finalized session's preview row is gone")
+            check(((try? store.cacheEntry(kind: .original, sessionID: id, stem: "DSCF1001"))
+                    ?? nil) == nil, "the finalized session's original row is gone")
+            checkEqual(try await client.sessions().count, 0, "the session left the sidebar")
+        }
+    }
+
+    asyncBlock("a row cannot name a path outside the client root") {
+        // Every unlink and move this client makes is built from a row's
+        // `rel_path`, and the store refuses a path that is absolute or contains
+        // `..` — so a stray row can never reach outside `spool/` or `cache/`.
+        let (store, storeRoot) = try makeClientStore("spool-escape")
+        defer { store.close() }
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+        for path in ["../outside.jpg", "/etc/passwd", "a/../../b.jpg"] {
             do {
-                _ = try await client.ingest(source: nil, progress: { _ in })
-                check(false, "ingest throws")
-            } catch let error as RemoteLibraryError {
-                checkEqual(error, .ingestUnsupported, "ingest throws the Slice 4c error")
-                check((error.errorDescription ?? "").contains("Slice 4c"),
-                      "the error says where ingest is")
+                _ = try store.createSpoolSession(
+                    id: "escape", date: "2026-05-01",
+                    files: [RemoteSpoolFileInput(stem: "A", kind: .jpg, name: "A.JPG",
+                                                 relPath: path, size: 1, mtimeNS: 1,
+                                                 sha256: String(repeating: "a", count: 64))])
+                check(false, "the store refuses the spool path \(path)")
+            } catch let error as RemoteClientStoreError {
+                if case .invalidValue = error {
+                    check(true, "the store refuses the spool path \(path)")
+                } else {
+                    check(false, "the store refuses the spool path \(path) (got \(error))")
+                }
             }
         }
+        for path in ["../outside.jpg", "/etc/passwd"] {
+            do {
+                try store.recordCacheEntry(kind: .original, sessionID: "escape", stem: "A",
+                                           relPath: path, size: 1, mtimeNS: 1,
+                                           sha256: String(repeating: "0", count: 64), etag: "")
+                check(false, "the store refuses the cache path \(path)")
+            } catch let error as RemoteClientStoreError {
+                if case .invalidValue = error {
+                    check(true, "the store refuses the cache path \(path)")
+                } else {
+                    check(false, "the store refuses the cache path \(path) (got \(error))")
+                }
+            }
+        }
+        check(!FileManager.default.fileExists(
+                atPath: storeRoot.deletingLastPathComponent()
+                    .appendingPathComponent("outside.jpg").path),
+              "nothing was ever written outside the client root")
     }
 }
 #endif
