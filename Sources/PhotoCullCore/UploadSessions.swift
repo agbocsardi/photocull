@@ -35,7 +35,22 @@ import Glibc
 //   • A file is never placed over an existing name, and a file is never
 //     recorded `complete` unless its bytes are on disk with the declared hash.
 //     A destination that already holds those exact bytes (an earlier request
-//     died between its move and its commit) is adopted, not rewritten.
+//     died between its move and its commit) is adopted, not rewritten — and
+//     stamped with the declared mtime, so the row and the file agree.
+//   • One request writes one declared file at a time, guarded by a per-file
+//     flock in staging that is held from `beginWrite` through the commit and
+//     is never unlinked (so every request contends on the same inode). The
+//     lock is not the staging inode: it survives the move that frees `.part`.
+//   • A file the store records `complete` is never unlinked here. A commit
+//     that the store refuses takes the landed bytes back out only when the
+//     slot is still not complete.
+//   • A declaration never supplies the hash of a file that is already on disk:
+//     the bytes are read and hashed first, and other bytes are a conflict. A
+//     slot is never reported complete on an unverified hash, because the
+//     client may then evict its only verified copy.
+//   • Every step is ordered write → fsync → verify → mtime → fsync → rename →
+//     fsync of the destination directory, and a directory this file creates is
+//     flushed in its parent.
 //   • `status` reads progress from the staged bytes instead of a stored
 //     counter, so a crashed request cannot leave a stale `received` behind.
 //
@@ -184,6 +199,22 @@ public enum LibraryUploads {
             .appendingPathComponent(folderName, isDirectory: true)
     }
 
+    /// `<root>/inbox/<session-folder>`, pinned. Any directory that has to be
+    /// created is flushed in its parent (`ensureChildDirectory`), because a new
+    /// directory entry is durable only once its parent is synced.
+    static func pinnedInboxFolder(in store: LibraryStore, folderName: String) throws -> FinalizeDirectory {
+        let root = try FinalizeDirectory(store.rootURL)
+        let inbox = try root.ensureChildDirectory("inbox")
+        return try inbox.ensureChildDirectory(folderName)
+    }
+
+    /// `<root>/.photocull/staging/`, pinned and created the same durable way.
+    static func pinnedStaging(in store: LibraryStore) throws -> FinalizeDirectory {
+        let root = try FinalizeDirectory(store.rootURL)
+        let photocull = try root.ensureChildDirectory(".photocull")
+        return try photocull.ensureChildDirectory("staging")
+    }
+
     // MARK: Declare / resume
 
     /// Creates (or resumes) an upload session and declares its files.
@@ -194,10 +225,17 @@ public enum LibraryUploads {
     /// declaration that would change a file already declared — or describe a
     /// complete one differently — throws `UploadError.conflict` and writes
     /// nothing.
+    ///
+    /// `jpgExtensions`/`rawExtensions` are the configured sets `FilePairs` and
+    /// `InboxReconcile` classify a folder with (uppercased, without the dot): a
+    /// name in the wrong set would be recorded `complete` here and paired
+    /// differently on the next scan, so it is refused instead.
     @discardableResult
     public static func declare(_ manifest: UploadManifest, in store: LibraryStore,
+                               jpgExtensions: Set<String>, rawExtensions: Set<String>,
                                now: Int64 = LibraryStore.nowMilliseconds()) throws -> UploadSessionStatus {
-        let manifest = try validated(manifest)
+        let manifest = try validated(manifest, jpgExtensions: jpgExtensions,
+                                    rawExtensions: rawExtensions)
 
         let session: SessionRecord
         if let existing = try store.session(id: manifest.id) {
@@ -214,20 +252,28 @@ public enum LibraryUploads {
         }
 
         // The session is the truth; the folder is what makes the files land.
-        let folder = inboxFolder(in: store, folderName: session.folderName)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try pinnedInboxFolder(in: store, folderName: session.folderName)
 
         try store.updatePhotos(sessionID: session.id) { rows in
             var upserts: [PhotoRecord] = []
             for photo in manifest.photos {
                 var row = rows[photo.stem] ?? PhotoRecord(sessionID: session.id, stem: photo.stem)
-                try declare(.jpg, photo.jpg, in: &row)
-                try declare(.raw, photo.raw, in: &row)
+                try declare(.jpg, photo.jpg, in: &row, folder: folder)
+                try declare(.raw, photo.raw, in: &row, folder: folder)
                 upserts.append(row)
             }
             return (upserts, [])
         }
         return try status(sessionID: session.id, in: store)
+    }
+
+    /// `declare` with the running configuration's extension sets.
+    @discardableResult
+    public static func declare(_ manifest: UploadManifest, in store: LibraryStore,
+                               config: PCConfig,
+                               now: Int64 = LibraryStore.nowMilliseconds()) throws -> UploadSessionStatus {
+        try declare(manifest, in: store, jpgExtensions: config.jpgExtSet,
+                    rawExtensions: config.rawExtSet, now: now)
     }
 
     /// The session a declaration continues: it must be dated like the manifest
@@ -294,6 +340,9 @@ public enum LibraryUploads {
     /// Refuses a session that is not `open`, a name the manifest did not
     /// declare, a completed file (write-once), an offset that disagrees with
     /// the staged bytes, and a file another request is already appending to.
+    ///
+    /// The request holds the file's staging lock until the writer closes, so no
+    /// second request can be between its move and its commit on this name.
     public static func beginWrite(sessionID: String, name: String, offset: Int64,
                                   in store: LibraryStore) throws -> UploadWriter {
         _ = try store.requireWritable(sessionID: sessionID)
@@ -304,57 +353,98 @@ public enum LibraryUploads {
             throw UploadError.exceedsDeclaredSize(name: name, declared: declared.file.size,
                                                  attempted: offset)
         }
-        guard declared.state != .complete else {
-            throw UploadError.conflict("\(name) is already complete and is write-once")
-        }
 
-        let stagingURL = stagingDirectory(in: store)
-        try FileManager.default.createDirectory(at: stagingURL, withIntermediateDirectories: true)
-        let staging = try FinalizeDirectory(stagingURL)
+        let staging = try pinnedStaging(in: store)
         let partName = Self.partName(sessionID: sessionID, name: name)
-        let fd = openat(staging.fd, partName,
-                        O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
-        guard fd >= 0 else {
-            throw UploadError.storage("cannot open the staging file for \(name)")
-        }
+        // The lock file is not the `.part` file and is never unlinked: the move
+        // into the inbox frees the `.part` name, and a retry that starts then
+        // must contend on the same inode instead of locking a new one.
+        let lockFD = try acquireFileLock(in: staging, part: partName, name: name)
         do {
-            // One writer per staged file: a second request in flight would
-            // interleave bytes at the same offset and destroy the hash.
+            // Read again under the lock: a request that finished while this one
+            // was waiting has committed (or been refused) already.
+            guard let latest = try declaredFile(sessionID: sessionID, name: name, in: store) else {
+                throw UploadError.unknownFile(name)
+            }
+            guard latest.state != .complete else {
+                throw UploadError.conflict("\(name) is already complete and is write-once")
+            }
+            guard latest.file == declared.file, latest.stem == declared.stem else {
+                throw UploadError.conflict("the declaration of \(name) changed; retry")
+            }
+            let fd = openat(staging.fd, partName,
+                            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+            guard fd >= 0 else {
+                throw UploadError.storage("cannot open the staging file for \(name)")
+            }
+            do {
+                var openStat = stat(), pathStat = stat()
+                guard fstat(fd, &openStat) == 0, isRegularFile(openStat) else {
+                    throw UploadError.storage("the staging file for \(name) is not a regular file")
+                }
+                // The name must still be the file we opened: a swapped staging
+                // file would otherwise be appended to, hashed and renamed.
+                guard fstatat(staging.fd, partName, &pathStat, AT_SYMLINK_NOFOLLOW) == 0,
+                      FinalizeIdentity(openStat).sameObject(FinalizeIdentity(pathStat)) else {
+                    throw UploadError.conflict("the staging file for \(name) changed; retry")
+                }
+                let held = Int64(openStat.st_size)
+                guard held <= declared.file.size else {
+                    throw UploadError.conflict(
+                        "\(name) holds \(held) staged bytes, more than its declared \(declared.file.size)")
+                }
+                guard held == offset else {
+                    throw UploadError.offsetMismatch(name: name, expected: offset, held: held)
+                }
+                guard lseek(fd, off_t(held), SEEK_SET) >= 0 else {
+                    throw UploadError.storage("cannot seek the staging file for \(name)")
+                }
+                return UploadWriter(store: store, sessionID: sessionID, stem: latest.stem,
+                                    slot: latest.slot, file: latest.file, partName: partName,
+                                    staging: staging, fd: fd, lockFD: lockFD, received: held)
+            } catch {
+                close(fd)
+                throw error
+            }
+        } catch {
+            _ = directoryFlock(lockFD, LOCK_UN)
+            close(lockFD)
+            throw error
+        }
+    }
+
+    /// Takes the declared file's stable flock in `staging` and returns its
+    /// descriptor; the caller holds it until the request ends.
+    private static func acquireFileLock(in staging: FinalizeDirectory, part: String,
+                                       name: String) throws -> Int32 {
+        let lockName = (part as NSString).deletingPathExtension + ".lock"
+        for _ in 0..<2 {
+            let fd = openat(staging.fd, lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                throw UploadError.storage("cannot open the lock file of \(name)")
+            }
             guard directoryFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
                 let code = errno
+                close(fd)
                 guard code == EWOULDBLOCK || code == EAGAIN else {
-                    throw UploadError.storage("cannot lock the staging file for \(name)")
+                    throw UploadError.storage("cannot lock \(name)")
                 }
                 throw UploadError.conflict("\(name) is already being written")
             }
-            var openStat = stat(), pathStat = stat()
-            guard fstat(fd, &openStat) == 0, isRegularFile(openStat) else {
-                throw UploadError.storage("the staging file for \(name) is not a regular file")
+            var opened = stat(), onDisk = stat()
+            guard fstat(fd, &opened) == 0, isRegularFile(opened) else {
+                _ = directoryFlock(fd, LOCK_UN)
+                close(fd)
+                throw UploadError.storage("the lock file of \(name) is not a regular file")
             }
-            // The name must still be the file we opened: a swapped staging file
-            // would otherwise be appended to, hashed and renamed.
-            guard fstatat(staging.fd, partName, &pathStat, AT_SYMLINK_NOFOLLOW) == 0,
-                  FinalizeIdentity(openStat).sameObject(FinalizeIdentity(pathStat)) else {
-                throw UploadError.conflict("the staging file for \(name) changed; retry")
+            if fstatat(staging.fd, lockName, &onDisk, AT_SYMLINK_NOFOLLOW) == 0,
+               FinalizeIdentity(opened).sameObject(FinalizeIdentity(onDisk)) {
+                return fd
             }
-            let held = Int64(openStat.st_size)
-            guard held <= declared.file.size else {
-                throw UploadError.conflict(
-                    "\(name) holds \(held) staged bytes, more than its declared \(declared.file.size)")
-            }
-            guard held == offset else {
-                throw UploadError.offsetMismatch(name: name, expected: offset, held: held)
-            }
-            guard lseek(fd, off_t(held), SEEK_SET) >= 0 else {
-                throw UploadError.storage("cannot seek the staging file for \(name)")
-            }
-            return UploadWriter(store: store, sessionID: sessionID, stem: declared.stem,
-                                slot: declared.slot, file: declared.file, partName: partName,
-                                staging: staging, fd: fd, received: held)
-        } catch {
+            _ = directoryFlock(fd, LOCK_UN)
             close(fd)
-            throw error
         }
+        throw UploadError.conflict("the lock of \(name) changed; retry")
     }
 
     /// The staging file shared by every request writing one declared file.
@@ -396,8 +486,15 @@ public enum LibraryUploads {
     /// manifest's file; a matching declaration is a no-op (so a retried
     /// request writes nothing and bumps no `rev`); anything else is a conflict,
     /// because a declared file — and a complete one above all — is immutable.
+    ///
+    /// A hash is recorded for a file a scan already found `complete` (it cannot
+    /// know the hash) only once the bytes in `folder` have been read and hashed:
+    /// the client evicts its spool copy on a reported hash, so a hash the disk
+    /// does not have would lose the only verified copy. Other bytes are a
+    /// conflict, which leaves the slot exactly as it was. (That read happens
+    /// inside the store's transaction, once per discovered file.)
     private static func declare(_ slot: UploadSlot, _ file: UploadFile?,
-                                in row: inout PhotoRecord) throws {
+                                in row: inout PhotoRecord, folder: FinalizeDirectory) throws {
         let stored = row[slot]
         guard let file else {
             guard stored.name == nil else {
@@ -420,12 +517,15 @@ public enum LibraryUploads {
                 "\(file.name) is declared with other bytes (size \(stored.size ?? -1), not \(file.size))")
         }
         if stored.state == .complete {
-            // Already on disk from an earlier upload or a reconcile. The
-            // declaration only supplies the hash the scan cannot know, unless
-            // the row already holds a different one for these bytes.
-            guard stored.sha256 == nil || stored.sha256 == file.sha256 else {
-                throw UploadError.conflict(
-                    "\(file.name) is on record with another SHA-256")
+            if let recorded = stored.sha256 {
+                guard recorded == file.sha256 else {
+                    throw UploadError.conflict("\(file.name) is on record with another SHA-256")
+                }
+            } else {
+                guard try hashesTo(file, in: folder) else {
+                    throw UploadError.conflict(
+                        "\(file.name) is on disk with other bytes than the declared SHA-256")
+                }
             }
             row[slot] = SlotValue(name: name, size: file.size, sha256: file.sha256,
                                   mtimeNS: file.mtimeNS, state: .complete, received: file.size)
@@ -437,19 +537,41 @@ public enum LibraryUploads {
         }
     }
 
+    /// True when `folder/name` is a regular non-symlink file of the declared size
+    /// whose bytes hash to the declared SHA-256. An unreadable or vanished file
+    /// is not a match: a hash is only recorded from bytes that were read.
+    private static func hashesTo(_ file: UploadFile, in folder: FinalizeDirectory) throws -> Bool {
+        var before = stat()
+        guard fstatat(folder.fd, file.name, &before, AT_SYMLINK_NOFOLLOW) == 0,
+              isRegularFile(before), Int64(before.st_size) == file.size else { return false }
+        let fd = openat(folder.fd, file.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, isRegularFile(opened),
+              FinalizeIdentity(before).sameObject(FinalizeIdentity(opened)) else { return false }
+        return (try? SyncHash.hex(fd: fd)) == file.sha256
+    }
+
     // MARK: Manifest validation
 
     /// Normalizes the manifest (uppercased stems) and rejects anything the flow
     /// could not carry out: an id that is not a folder name, a date that is not
-    /// a date bucket, a file name that does not belong to its stem, a duplicate
-    /// stem or name, a size or mtime that cannot be staged or applied.
-    private static func validated(_ manifest: UploadManifest) throws -> UploadManifest {
+    /// a date bucket, a file name that does not belong to its stem or to its
+    /// slot's extension set, a duplicate stem or name, a size or mtime that
+    /// cannot be staged or applied.
+    private static func validated(_ manifest: UploadManifest, jpgExtensions: Set<String>,
+                                  rawExtensions: Set<String>) throws -> UploadManifest {
         guard isPlainComponent(manifest.id) else {
             throw UploadError.invalidDeclaration("session id \(manifest.id) is not a folder name")
         }
         guard manifest.date == "undated" || LibraryStore.date(forInboxFolder: manifest.date) == manifest.date else {
             throw UploadError.invalidDeclaration("date \(manifest.date) is not YYYY-MM-DD or undated")
         }
+        // Uppercased, like `PCConfig.jpgExtSet`/`rawExtSet`, which `FilePairs`
+        // and `InboxReconcile` pair a folder with.
+        let jpg = Set(jpgExtensions.map { $0.uppercased() })
+        let raw = Set(rawExtensions.map { $0.uppercased() })
 
         var stems = Set<String>()
         var names = Set<String>()
@@ -466,8 +588,10 @@ public enum LibraryUploads {
             guard photo.jpg != nil || photo.raw != nil else {
                 throw UploadError.invalidDeclaration("stem \(stem) declares no file")
             }
-            for file in [photo.jpg, photo.raw].compactMap({ $0 }) {
-                try validate(file, stem: stem)
+            for (slot, file) in [(UploadSlot.jpg, photo.jpg), (.raw, photo.raw)] {
+                guard let file else { continue }
+                try validate(file, slot: slot, stem: stem,
+                             extensions: slot == .jpg ? jpg : raw)
                 guard names.insert(file.name).inserted else {
                     throw UploadError.invalidDeclaration("file \(file.name) is declared twice")
                 }
@@ -477,7 +601,8 @@ public enum LibraryUploads {
         return UploadManifest(id: manifest.id, date: manifest.date, photos: photos)
     }
 
-    private static func validate(_ file: UploadFile, stem: String) throws {
+    private static func validate(_ file: UploadFile, slot: UploadSlot, stem: String,
+                                 extensions: Set<String>) throws {
         guard isPlainComponent(file.name) else {
             throw UploadError.invalidDeclaration("file name \(file.name) is not a plain file name")
         }
@@ -485,6 +610,14 @@ public enum LibraryUploads {
         guard nameStem == stem else {
             throw UploadError.invalidDeclaration(
                 "file \(file.name) belongs to stem \(nameStem), not \(stem)")
+        }
+        // The same classification `FilePairs.scan` makes: a name whose extension
+        // is in the other set would be recorded complete here and then paired as
+        // a different photo (or dropped) on the next scan.
+        let nameExtension = (file.name as NSString).pathExtension.uppercased()
+        guard extensions.contains(nameExtension) else {
+            throw UploadError.invalidDeclaration(
+                "\(file.name) is declared as the \(slot.rawValue) of \(stem), but \(nameExtension) is not one of its extensions")
         }
         guard file.size >= 0 else {
             throw UploadError.invalidDeclaration("\(file.name) has a negative size")
@@ -565,12 +698,15 @@ public final class UploadWriter {
     private let file: UploadFile
     private let partName: String
     private let staging: FinalizeDirectory
+    /// The declared file's stable flock in staging; held for the whole request
+    /// and released last, after the commit.
+    private var lockFD: Int32
     private var fd: Int32
     private var received: Int64
 
     init(store: LibraryStore, sessionID: String, stem: String, slot: UploadSlot,
          file: UploadFile, partName: String, staging: FinalizeDirectory,
-         fd: Int32, received: Int64) {
+         fd: Int32, lockFD: Int32, received: Int64) {
         self.store = store
         self.sessionID = sessionID
         self.stem = stem
@@ -579,6 +715,7 @@ public final class UploadWriter {
         self.partName = partName
         self.staging = staging
         self.fd = fd
+        self.lockFD = lockFD
         self.received = received
     }
 
@@ -593,16 +730,26 @@ public final class UploadWriter {
     /// Stops this request, keeping the staged bytes for a later resume.
     public func cancel() { closeStaging() }
 
+    /// `received + incoming` bytes, or nil when that sum would overflow `Int64`.
+    /// A body that cannot be accounted for is refused (`exceedsDeclaredSize`)
+    /// instead of trapping the host.
+    package static func appendedSize(received: Int64, incoming: Int) -> Int64? {
+        guard incoming >= 0 else { return nil }
+        let (sum, overflowed) = received.addingReportingOverflow(Int64(incoming))
+        return overflowed ? nil : sum
+    }
+
     /// Appends one body chunk. More bytes than the manifest declares are
     /// refused and nothing is written.
     public func write(_ bytes: UnsafeRawBufferPointer) throws {
         guard fd >= 0 else { throw UploadError.storage("the upload of \(file.name) is closed") }
-        guard received + Int64(bytes.count) <= file.size else {
+        let attempted = Self.appendedSize(received: received, incoming: bytes.count)
+        guard let total = attempted, total <= file.size else {
             throw UploadError.exceedsDeclaredSize(name: file.name, declared: file.size,
-                                                 attempted: received + Int64(bytes.count))
+                                                 attempted: attempted ?? Int64.max)
         }
         try PosixIO.writeAll(fd: fd, bytes: bytes, action: "staging \(partName)")
-        received += Int64(bytes.count)
+        received = total
     }
 
     public func write(_ data: Data) throws {
@@ -612,12 +759,13 @@ public final class UploadWriter {
     /// Ends this request.
     ///
     /// A short file stays staged and is reported `partial` + `received`. A
-    /// complete one is flushed, hashed, stamped with the declared mtime, moved
-    /// into the session folder without overwriting anything, and only then
-    /// recorded `complete` in one transaction (which bumps `rev`). A hash
-    /// mismatch discards the staged bytes. A file of that name that already
-    /// holds the declared bytes (an earlier request died between its move and
-    /// this commit) is adopted instead of rewritten.
+    /// complete one is flushed, hashed, stamped with the declared mtime, flushed
+    /// again and moved into the session folder without overwriting anything;
+    /// the folder is synced and the file only then recorded `complete` in one
+    /// transaction (which bumps `rev`). A hash mismatch discards the staged
+    /// bytes. A file of that name that already holds the declared bytes (an
+    /// earlier request died between its move and this commit) is adopted, and
+    /// stamped with the declared mtime, instead of rewritten.
     @discardableResult
     public func finish() throws -> UploadFileStatus {
         guard fd >= 0 else { throw UploadError.storage("the upload of \(file.name) is closed") }
@@ -634,7 +782,10 @@ public final class UploadWriter {
             try? staging.unlink(partName)
             throw UploadError.hashMismatch(name: file.name, expected: file.sha256, actual: hash)
         }
-        try applyDeclaredMTime()
+        try applyDeclaredMTime(fd: fd)
+        // The mtime is metadata: flush it too, so the landed file cannot come
+        // back with a stamp the row does not have.
+        try PosixIO.fsyncFD(fd, action: "staging \(partName)")
 
         // Re-read right before the move: a declaration this request no longer
         // matches (or a file that completed elsewhere) must not land bytes.
@@ -666,10 +817,17 @@ public final class UploadWriter {
             // but an earlier request may have moved these very bytes and died
             // before the commit below: then the destination is the file, and
             // the staged copy is a duplicate.
-            guard try existingMatches(inbox) else {
+            guard let adopted = try openExistingMatch(inbox) else {
                 throw UploadError.conflict(
                     "\(file.name) already exists in the session folder with other bytes and is never overwritten")
             }
+            defer { close(adopted) }
+            // The row records the declared mtime, so the adopted file must carry
+            // it too: otherwise the next reconcile sees a change and drops the
+            // hash it just recorded.
+            try applyDeclaredMTime(fd: adopted)
+            try PosixIO.fsyncFD(adopted, action: "adopted \(file.name)")
+            try PosixIO.fsyncFD(inbox.fd, action: "directory \(session.folderName)")
             try? staging.unlink(partName)
             return try commitComplete(inbox: inbox, movedHere: false, staged: openStat)
         }
@@ -680,9 +838,11 @@ public final class UploadWriter {
     // MARK: Steps
 
     /// Records the landed file `complete` in one transaction (which bumps
-    /// `rev`). When this request moved the bytes itself (`movedHere`), a refusal from
-    /// the store takes them back out, so a failed request never leaves a file
-    /// the database does not know about.
+    /// `rev`). A refusal from the store leaves the file alone whenever the slot
+    /// is `complete` — a file the store records complete is never unlinked here
+    /// — and takes the bytes this request moved back out only when the slot is
+    /// still not complete (`movedHere`). The per-file flock is held across all
+    /// of this, so no other request can be mid-commit on the same name.
     private func commitComplete(inbox: FinalizeDirectory, movedHere: Bool,
                                staged: stat) throws -> UploadFileStatus {
         do {
@@ -705,9 +865,22 @@ public final class UploadWriter {
                 return ([row], [])
             }
         } catch {
-            // The store refused the file it now holds (the session started
-            // finalizing, say). Take our bytes back out while the name still
-            // holds the very file we moved.
+            // What the store now says decides whether the bytes may be taken
+            // back out: a committed slot owns its file, so a completed one is
+            // left alone (and is reported as this request's success when it
+            // recorded these very bytes), while a slot that is still missing or
+            // partial (the session started finalizing, say) lets the bytes this
+            // request moved go again.
+            let completed = (try? store.photos(sessionID: sessionID))?
+                .first { $0.stem == stem }?[slot]
+            if let completed, completed.state == .complete {
+                if completed.name == file.name, completed.size == file.size,
+                   completed.sha256 == file.sha256 {
+                    return UploadFileStatus(slot: slot, name: file.name, size: file.size,
+                                            state: .complete, received: file.size)
+                }
+                throw error
+            }
             if movedHere {
                 var landed = stat()
                 if fstatat(inbox.fd, file.name, &landed, AT_SYMLINK_NOFOLLOW) == 0,
@@ -721,25 +894,30 @@ public final class UploadWriter {
                                 state: .complete, received: file.size)
     }
 
-    /// True when the session folder already holds this exact file: a regular
-    /// file of the declared size whose SHA-256 is the declared one.
-    private func existingMatches(_ inbox: FinalizeDirectory) throws -> Bool {
+    /// The open session-folder file of this name when it already holds the
+    /// declared bytes (a regular file of the declared size whose SHA-256 is the
+    /// declared one), or nil. The caller closes the descriptor; `finish` stamps
+    /// the declared mtime through it.
+    private func openExistingMatch(_ inbox: FinalizeDirectory) throws -> Int32? {
         var before = stat()
         guard fstatat(inbox.fd, file.name, &before, AT_SYMLINK_NOFOLLOW) == 0,
-              isRegularFile(before), Int64(before.st_size) == file.size else { return false }
+              isRegularFile(before), Int64(before.st_size) == file.size else { return nil }
         let destination = openat(inbox.fd, file.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard destination >= 0 else { return false }
-        defer { close(destination) }
+        guard destination >= 0 else { return nil }
         var opened = stat()
         guard fstat(destination, &opened) == 0, isRegularFile(opened),
-              FinalizeIdentity(before).sameObject(FinalizeIdentity(opened)) else { return false }
-        return try SyncHash.hex(fd: destination) == file.sha256
+              FinalizeIdentity(before).sameObject(FinalizeIdentity(opened)),
+              try SyncHash.hex(fd: destination) == file.sha256 else {
+            close(destination)
+            return nil
+        }
+        return destination
     }
 
-    /// Applies the manifest's mtime to the staged file, so the landed file is
-    /// `(size, mtime)`-identical to the client's spool copy and a later
+    /// Applies the manifest's mtime to a file, so the landed (or adopted) file
+    /// is `(size, mtime)`-identical to the client's spool copy and a later
     /// reconcile sees nothing changed.
-    private func applyDeclaredMTime() throws {
+    private func applyDeclaredMTime(fd: Int32) throws {
         let seconds = file.mtimeNS / 1_000_000_000
         let nanos = file.mtimeNS % 1_000_000_000
         let stamp = timespec(tv_sec: time_t(seconds), tv_nsec: Int(nanos))
@@ -750,16 +928,19 @@ public final class UploadWriter {
     }
 
     private func ensureInboxFolder(session: SessionRecord) throws -> FinalizeDirectory {
-        let url = LibraryUploads.inboxFolder(in: store, folderName: session.folderName)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return try FinalizeDirectory(url)
+        try LibraryUploads.pinnedInboxFolder(in: store, folderName: session.folderName)
     }
 
     private func closeStaging() {
-        guard fd >= 0 else { return }
-        _ = directoryFlock(fd, LOCK_UN)
-        close(fd)
-        fd = -1
+        if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
+        if lockFD >= 0 {
+            _ = directoryFlock(lockFD, LOCK_UN)
+            close(lockFD)
+            lockFD = -1
+        }
     }
 }
 

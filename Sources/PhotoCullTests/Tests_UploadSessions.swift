@@ -47,9 +47,37 @@ private func row(_ store: LibraryStore, _ sessionID: String, _ stem: String) thr
     try store.photos(sessionID: sessionID).first { $0.stem == stem }
 }
 
+/// The extension sets every declaration here validates its slot names against
+/// (the JPG/RAW classification `FilePairs.scan` and `InboxReconcile` use).
+private let uploadJPG: Set<String> = ["JPG", "JPEG"]
+private let uploadRAW: Set<String> = ["RAF", "RW2"]
+
+/// `LibraryUploads.declare` with those sets, so the cases below stay about the
+/// upload flow instead of repeating them on every call.
+@discardableResult
+private func declareUpload(_ manifest: UploadManifest, in store: LibraryStore,
+                           jpgExtensions: Set<String> = uploadJPG,
+                           rawExtensions: Set<String> = uploadRAW,
+                           now: Int64 = LibraryStore.nowMilliseconds()) throws -> UploadSessionStatus {
+    try LibraryUploads.declare(manifest, in: store, jpgExtensions: jpgExtensions,
+                               rawExtensions: rawExtensions, now: now)
+}
+
+/// The staging directory of the library's uploads.
+private func stagingDirectory(_ store: LibraryStore) -> URL {
+    LibraryUploads.stagingDirectory(in: store)
+}
+
+/// Names of the staged payload files. Per-file lock files are never unlinked
+/// (concurrent retries must contend on the same inode), so they are excluded.
 private func stagingEntries(_ store: LibraryStore) -> [String] {
-    (try? FileManager.default.contentsOfDirectory(
-        atPath: LibraryUploads.stagingDirectory(in: store).path)) ?? []
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: stagingDirectory(store).path)) ?? []
+    return names.filter { !$0.hasSuffix(".lock") }
+}
+
+/// Every entry in staging, lock files included.
+private func stagingAllEntries(_ store: LibraryStore) -> [String] {
+    (try? FileManager.default.contentsOfDirectory(atPath: stagingDirectory(store).path)) ?? []
 }
 
 private func expectUploadError<T>(_ label: String, _ body: () throws -> T,
@@ -89,6 +117,8 @@ func suiteUploadSessions() throws {
     let jpegMTime: Int64 = 1_776_000_000_123_456_789
     let rawMTime: Int64 = 1_776_000_000_987_654_321
     let stem = "DSCF9001"
+    let jpgExtensions: Set<String> = ["JPG"]
+    let rawExtensions: Set<String> = ["RAF"]
 
     func pair(stem: String = stem, jpeg: Data = jpegBytes, raw: Data = rawBytes,
               jpegMTime: Int64 = jpegMTime, rawMTime: Int64 = rawMTime) -> UploadPhoto {
@@ -105,7 +135,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let declared = try LibraryUploads.declare(
+        let declared = try declareUpload(
             manifest("s-1", "2026-05-04", [pair()]), in: store, now: 7_000)
         let id = declared.session.id
         checkEqual(id, "s-1", "the client-generated id is the session id")
@@ -138,17 +168,17 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let first = try LibraryUploads.declare(manifest("s-2", "2026-05-04", [pair()]),
-                                               in: store, now: 1_000)
-        let second = try LibraryUploads.declare(manifest("s-2", "2026-05-04", [pair()]),
-                                                in: store, now: 2_000)
+        let first = try declareUpload(manifest("s-2", "2026-05-04", [pair()]),
+                                      in: store, now: 1_000)
+        let second = try declareUpload(manifest("s-2", "2026-05-04", [pair()]),
+                                       in: store, now: 2_000)
         checkEqual(second.session.rev, first.session.rev, "a re-declare does not bump rev")
         checkEqual(second.session.createdAt, 1_000, "a re-declare keeps the original creation time")
         checkEqual(second.photos, first.photos, "a re-declare keeps the same upload state")
         checkEqual(try store.sessions().count, 1, "a re-declare does not create a second session")
 
         // A declaration may add a file it had not mentioned before.
-        let extended = try LibraryUploads.declare(
+        let extended = try declareUpload(
             manifest("s-2", "2026-05-04", [
                 UploadPhoto(stem: "DSCF9002", jpg: file("DSCF9002.JPG", jpegBytes,
                                                         mtimeNS: jpegMTime)),
@@ -168,20 +198,20 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-3", "2026-05-04", [pair()]), in: store)
+        try declareUpload(manifest("s-3", "2026-05-04", [pair()]), in: store)
 
         expectUploadError("another SHA-256 for a declared file is a conflict") {
-            try LibraryUploads.declare(manifest("s-3", "2026-05-04", [pair(jpeg: bytes(4_000, seed: 8))]),
-                                       in: store)
+            try declareUpload(manifest("s-3", "2026-05-04", [pair(jpeg: bytes(4_000, seed: 8))]),
+                              in: store)
         } matches: { isConflict($0) }
 
         expectUploadError("another size for a declared file is a conflict") {
-            try LibraryUploads.declare(manifest("s-3", "2026-05-04", [pair(jpeg: bytes(4_001, seed: 7))]),
-                                       in: store)
+            try declareUpload(manifest("s-3", "2026-05-04", [pair(jpeg: bytes(4_001, seed: 7))]),
+                              in: store)
         } matches: { isConflict($0) }
 
         expectUploadError("another mtime for a declared file is a conflict") {
-            try LibraryUploads.declare(manifest("s-3", "2026-05-04", [
+            try declareUpload(manifest("s-3", "2026-05-04", [
                 UploadPhoto(stem: stem,
                             jpg: file("DSCF9001.JPG", jpegBytes, mtimeNS: jpegMTime + 1),
                             raw: file("DSCF9001.RAF", rawBytes, mtimeNS: rawMTime)),
@@ -189,13 +219,13 @@ func suiteUploadSessions() throws {
         } matches: { isConflict($0) }
 
         expectUploadError("dropping a declared file is a conflict") {
-            try LibraryUploads.declare(manifest("s-3", "2026-05-04", [
+            try declareUpload(manifest("s-3", "2026-05-04", [
                 UploadPhoto(stem: stem, jpg: file("DSCF9001.JPG", jpegBytes, mtimeNS: jpegMTime)),
             ]), in: store)
         } matches: { isConflict($0) }
 
         expectUploadError("another date for an existing session is a conflict") {
-            try LibraryUploads.declare(manifest("s-3", "2026-05-05", [pair()]), in: store)
+            try declareUpload(manifest("s-3", "2026-05-05", [pair()]), in: store)
         } matches: { isConflict($0) }
 
         checkEqual(try store.photos(sessionID: "s-3").count, 1,
@@ -212,7 +242,7 @@ func suiteUploadSessions() throws {
         defer { store.close() }
 
         func refuses(_ label: String, _ manifest: UploadManifest) {
-            expectUploadError(label) { try LibraryUploads.declare(manifest, in: store) } matches: {
+            expectUploadError(label) { try declareUpload(manifest, in: store) } matches: {
                 if case .invalidDeclaration = $0 { return true }
                 return false
             }
@@ -241,15 +271,30 @@ func suiteUploadSessions() throws {
                 manifest("s-v6", [UploadPhoto(stem: "X")]))
         refuses("the same stem twice is refused",
                 manifest("s-v7", [pair(stem: "DSCF1"), pair(stem: "dscf1")]))
+        refuses("a RAW name declared as the JPG of its stem is refused",
+                manifest("s-v8", [UploadPhoto(stem: "X", jpg: UploadFile(
+                    name: "X.RAF", size: 1, sha256: sha(Data([1])), mtimeNS: 0))]))
+        refuses("a name outside the RAW extensions declared as the RAW is refused",
+                manifest("s-v10", [UploadPhoto(stem: "X", raw: UploadFile(
+                    name: "X.TXT", size: 1, sha256: sha(Data([1])), mtimeNS: 0))]))
+        refuses("a JPG name declared as the RAW of its stem is refused",
+                manifest("s-v11", [UploadPhoto(stem: "X", raw: UploadFile(
+                    name: "X.JPG", size: 1, sha256: sha(Data([1])), mtimeNS: 0))]))
+        refuses("a name outside the JPG extensions declared as the JPG is refused",
+                manifest("s-v12", [UploadPhoto(stem: "X", jpg: UploadFile(
+                    name: "X.RW2", size: 1, sha256: sha(Data([1])), mtimeNS: 0))]))
         checkEqual(try store.sessions().count, 0, "no refused manifest creates a session")
 
         // `undated` is a valid bucket, and a one-file photo is enough.
-        let undated = try LibraryUploads.declare(
+        let undated = try declareUpload(
             manifest("s-v9", "undated", [
-                UploadPhoto(stem: "DSCF1", jpg: file("DSCF1.JPG", jpegBytes, mtimeNS: 0)),
+                UploadPhoto(stem: "DSCF1", jpg: file("DSCF1.JPEG", jpegBytes, mtimeNS: 0)),
             ]), in: store)
         checkEqual(undated.session.date, "undated", "undated is accepted as a date bucket")
         checkEqual(undated.photos.first?.raw, nil, "a JPG-only photo declares no RAW")
+        checkEqual(undated.photos.first?.jpg?.name, "DSCF1.JPEG",
+                   "any extension of the configured JPG set is accepted")
+        checkEqual(undated.photos.first?.jpg?.state, .missing, "a declared JPG starts missing")
     }
 
     // MARK: status reports missing / partial(+received) / complete
@@ -260,7 +305,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let declared = try LibraryUploads.declare(manifest("s-4", [pair()]), in: store)
+        let declared = try declareUpload(manifest("s-4", [pair()]), in: store)
         checkEqual(declared.photos.first?.jpg?.state, .missing, "nothing staged is missing")
 
         let writer = try LibraryUploads.beginWrite(sessionID: "s-4", name: "DSCF9001.JPG",
@@ -289,7 +334,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let declared = try LibraryUploads.declare(manifest("s-5", [pair()]), in: store)
+        let declared = try declareUpload(manifest("s-5", [pair()]), in: store)
         let before = declared.session.rev
 
         let writer = try LibraryUploads.beginWrite(sessionID: "s-5", name: "DSCF9001.JPG",
@@ -320,11 +365,11 @@ func suiteUploadSessions() throws {
         expectUploadError("a complete file cannot be written again") {
             try LibraryUploads.beginWrite(sessionID: "s-5", name: "DSCF9001.JPG", offset: 0, in: store)
         } matches: { isConflict($0) }
-        let redeclared = try LibraryUploads.declare(manifest("s-5", [pair()]), in: store)
+        let redeclared = try declareUpload(manifest("s-5", [pair()]), in: store)
         checkEqual(redeclared.session.rev, before + 1, "re-declaring a complete file bumps no rev")
         checkEqual(try Data(contentsOf: landed), jpegBytes, "the landed file is untouched")
         expectUploadError("a complete file cannot be re-declared with another hash") {
-            try LibraryUploads.declare(manifest("s-5", [
+            try declareUpload(manifest("s-5", [
                 UploadPhoto(stem: stem,
                             jpg: UploadFile(name: "DSCF9001.JPG", size: Int64(jpegBytes.count),
                                             sha256: sha(bytes(10, seed: 4)), mtimeNS: jpegMTime),
@@ -351,7 +396,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-6", [
+        try declareUpload(manifest("s-6", [
             UploadPhoto(stem: "A", jpg: file("A.JPG", jpegBytes, mtimeNS: 0)),
         ]), in: store)
         let size = Int64(jpegBytes.count)
@@ -409,7 +454,7 @@ func suiteUploadSessions() throws {
         let lie = UploadPhoto(stem: "H", jpg: UploadFile(
             name: "H.JPG", size: Int64(jpegBytes.count), sha256: sha(bytes(10, seed: 2)),
             mtimeNS: 0))
-        try LibraryUploads.declare(manifest("s-7", [lie]), in: store)
+        try declareUpload(manifest("s-7", [lie]), in: store)
 
         let writer = try LibraryUploads.beginWrite(sessionID: "s-7", name: "H.JPG",
                                                    offset: 0, in: store)
@@ -430,7 +475,7 @@ func suiteUploadSessions() throws {
 
         // With the real hash the retry starts from scratch and completes.
         let correct = UploadPhoto(stem: "H2", jpg: file("H2.JPG", jpegBytes, mtimeNS: 0))
-        try LibraryUploads.declare(manifest("s-7", [correct]), in: store)
+        try declareUpload(manifest("s-7", [correct]), in: store)
         let retry = try LibraryUploads.beginWrite(sessionID: "s-7", name: "H2.JPG",
                                                   offset: 0, in: store)
         try retry.write(jpegBytes)
@@ -445,7 +490,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-8", [
+        try declareUpload(manifest("s-8", [
             UploadPhoto(stem: "W", jpg: file("W.JPG", jpegBytes, mtimeNS: 0)),
         ]), in: store)
         let existing = sessionFolder(root, "s-8").appendingPathComponent("W.JPG")
@@ -480,15 +525,18 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-15", [
-            UploadPhoto(stem: "A", jpg: file("A.JPG", jpegBytes, mtimeNS: 0)),
+        try declareUpload(manifest("s-15", [
+            UploadPhoto(stem: "A", jpg: file("A.JPG", jpegBytes, mtimeNS: jpegMTime)),
         ]), in: store)
         let writer = try LibraryUploads.beginWrite(sessionID: "s-15", name: "A.JPG",
                                                    offset: 0, in: store)
         try writer.write(jpegBytes)
-        // What a request that died between its move and its commit leaves.
+        // What a request that died between its move and its commit leaves: the
+        // declared bytes under the final name, with a different (older) mtime.
         let landed = sessionFolder(root, "s-15").appendingPathComponent("A.JPG")
         try jpegBytes.write(to: landed)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)],
+                                              ofItemAtPath: landed.path)
 
         let done = try writer.finish()
         checkEqual(done.state, .complete, "a destination holding the declared bytes completes")
@@ -496,9 +544,22 @@ func suiteUploadSessions() throws {
                    "the adopted file is recorded complete")
         checkEqual(try Data(contentsOf: landed), jpegBytes, "the adopted file is left alone")
         checkEqual(stagingEntries(store), [], "the duplicate staged copy is discarded")
+        checkEqual(try SyncHash.stamp(fileAt: landed.path).mtimeNs, jpegMTime,
+                   "the adopted file carries the declared mtime, not its own")
+
+        // The row and the file now agree, so the next scan has nothing to do —
+        // above all it must not clear the hash that was just recorded.
+        let completedRev = try store.session(id: "s-15")?.rev ?? -1
+        let after = try InboxReconcile.reconcile(
+            store: store, sessionID: "s-15", folder: sessionFolder(root, "s-15"),
+            jpgExtensions: jpgExtensions, rawExtensions: rawExtensions)
+        checkEqual(after.changed, [], "the adopted file agrees with its row")
+        checkEqual(after.session.rev, completedRev, "adoption needs no reconciliation write")
+        checkEqual(try row(store, "s-15", "A")?.jpgSHA256, sha(jpegBytes),
+                   "the recorded hash survives the scan")
     }
 
-    // MARK: two writers cannot append to one staged file
+    // MARK: one writer per declared file, through a lock that is not the part file
 
     do {
         let root = try uploadRoot("lock")
@@ -506,7 +567,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-9", [
+        try declareUpload(manifest("s-9", [
             UploadPhoto(stem: "L", jpg: file("L.JPG", jpegBytes, mtimeNS: 0)),
         ]), in: store)
         let first = try LibraryUploads.beginWrite(sessionID: "s-9", name: "L.JPG",
@@ -514,11 +575,88 @@ func suiteUploadSessions() throws {
         expectUploadError("a second writer of the same file is a conflict") {
             try LibraryUploads.beginWrite(sessionID: "s-9", name: "L.JPG", offset: 0, in: store)
         } matches: { isConflict($0) }
+
+        // A completed move frees the `.part` name while the request is still
+        // committing. The lock must not live on that inode: a concurrent retry
+        // that locks a fresh `.part` would re-upload, adopt the first request's
+        // destination and complete the slot, after which the first commit would
+        // unlink the file the database calls complete.
+        for name in stagingAllEntries(store) where name.hasSuffix(".part") {
+            try FileManager.default.removeItem(
+                at: stagingDirectory(store).appendingPathComponent(name))
+        }
+        checkEqual(stagingEntries(store), [], "the staged bytes are gone, the name is free")
+        expectUploadError("a second writer is still refused after the part file is freed") {
+            try LibraryUploads.beginWrite(sessionID: "s-9", name: "L.JPG", offset: 0, in: store)
+        } matches: { isConflict($0) }
+
         first.cancel()
         let second = try LibraryUploads.beginWrite(sessionID: "s-9", name: "L.JPG",
                                                    offset: 0, in: store)
         try second.write(jpegBytes)
         checkEqual(try second.finish().state, .complete, "the released file can be written")
+        expectUploadError("a completed file refuses a new writer") {
+            try LibraryUploads.beginWrite(sessionID: "s-9", name: "L.JPG", offset: 0, in: store)
+        } matches: { isConflict($0) }
+    }
+
+    // MARK: a file the store records complete is never unlinked
+
+    do {
+        // Two connections, like two requests. The second one is what a request
+        // that adopted these very bytes and committed would leave behind.
+        let root = try uploadRoot("complete-not-unlinked")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        let other = try LibraryStore(root: root)
+        defer { other.close() }
+
+        try declareUpload(manifest("s-17", [
+            UploadPhoto(stem: "Q", jpg: file("Q.JPG", jpegBytes, mtimeNS: 0)),
+        ]), in: store)
+        let writer = try LibraryUploads.beginWrite(sessionID: "s-17", name: "Q.JPG",
+                                                  offset: 0, in: store)
+        try writer.write(jpegBytes)
+
+        // The state the racing writer used to leave: the declared bytes at the
+        // destination and the slot complete with the same hash.
+        let landed = sessionFolder(root, "s-17").appendingPathComponent("Q.JPG")
+        try jpegBytes.write(to: landed)
+        try other.updatePhotos(sessionID: "s-17") { rows in
+            guard var row = rows["Q"] else { return ([], []) }
+            row.jpgName = "Q.JPG"
+            row.jpgSize = Int64(jpegBytes.count)
+            row.jpgSHA256 = sha(jpegBytes)
+            row.jpgMTimeNS = 0
+            row.jpgState = .complete
+            row.jpgReceived = Int64(jpegBytes.count)
+            return ([row], [])
+        }
+
+        expectUploadError("a late writer cannot rewrite a completed slot") {
+            try writer.finish()
+        } matches: { isConflict($0) }
+        check(FileManager.default.fileExists(atPath: landed.path),
+              "a completed original is never unlinked")
+        checkEqual(try Data(contentsOf: landed), jpegBytes, "the completed original still holds its bytes")
+        checkEqual(try row(other, "s-17", "Q")?.jpgState, .complete,
+                   "the store still reports the file complete")
+    }
+
+    // MARK: a body that cannot be accounted for is refused, not trapped
+
+    do {
+        checkEqual(UploadWriter.appendedSize(received: 10, incoming: 5), 15,
+                   "an ordinary append is accounted for")
+        checkEqual(UploadWriter.appendedSize(received: 0, incoming: 0), 0,
+                   "an empty append leaves the count alone")
+        checkEqual(UploadWriter.appendedSize(received: Int64.max - 1, incoming: 1), Int64.max,
+                   "the largest representable append is still accepted")
+        checkEqual(UploadWriter.appendedSize(received: Int64.max, incoming: 1), nil,
+                   "an overflowing append is refused instead of trapping")
+        checkEqual(UploadWriter.appendedSize(received: 0, incoming: -1), nil,
+                   "a negative chunk is not accounted for")
     }
 
     // MARK: every operation is refused unless the session is open
@@ -529,11 +667,11 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-10", [pair()]), in: store)
+        try declareUpload(manifest("s-10", [pair()]), in: store)
         try store.beginFinalize(sessionID: "s-10")
 
         expectStoreError("a finalizing session refuses a declaration") {
-            try LibraryUploads.declare(manifest("s-10", [pair()]), in: store)
+            try declareUpload(manifest("s-10", [pair()]), in: store)
         } matches: { $0 == .sessionNotWritable(id: "s-10", status: .finalizing) }
         expectStoreError("a finalizing session refuses a write") {
             try LibraryUploads.beginWrite(sessionID: "s-10", name: "DSCF9001.JPG", offset: 0, in: store)
@@ -543,7 +681,7 @@ func suiteUploadSessions() throws {
 
         try store.finalize(sessionID: "s-10", immich: [], now: 9_000)
         expectStoreError("a finalized session refuses a declaration") {
-            try LibraryUploads.declare(manifest("s-10", [pair()]), in: store)
+            try declareUpload(manifest("s-10", [pair()]), in: store)
         } matches: { $0 == .sessionFinalized("s-10") }
         expectStoreError("a finalized session refuses a write") {
             try LibraryUploads.beginWrite(sessionID: "s-10", name: "DSCF9001.JPG", offset: 0, in: store)
@@ -556,10 +694,10 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        try LibraryUploads.declare(manifest("s-11", [pair()]), in: store)
+        try declareUpload(manifest("s-11", [pair()]), in: store)
         try store.markRecovering(sessionID: "s-11")
         expectStoreError("a recovering session refuses a declaration") {
-            try LibraryUploads.declare(manifest("s-11", [pair()]), in: store)
+            try declareUpload(manifest("s-11", [pair()]), in: store)
         } matches: { $0 == .sessionNotWritable(id: "s-11", status: .recovering) }
         expectStoreError("a recovering session refuses a write") {
             try LibraryUploads.beginWrite(sessionID: "s-11", name: "DSCF9001.JPG", offset: 0, in: store)
@@ -568,16 +706,13 @@ func suiteUploadSessions() throws {
 
     // MARK: InboxReconcile treats declared and partial slots as in-flight
 
-    let jpgExtensions: Set<String> = ["JPG"]
-    let rawExtensions: Set<String> = ["RAF"]
-
     do {
         let root = try uploadRoot("reconcile-declared")
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let declared = try LibraryUploads.declare(manifest("s-12", [pair()]), in: store)
+        let declared = try declareUpload(manifest("s-12", [pair()]), in: store)
         let rev = declared.session.rev
         let summary = try InboxReconcile.reconcile(
             store: store, sessionID: "s-12",
@@ -600,7 +735,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let declared = try LibraryUploads.declare(manifest("s-13", [pair()]), in: store)
+        let declared = try declareUpload(manifest("s-13", [pair()]), in: store)
         let writer = try LibraryUploads.beginWrite(sessionID: "s-13", name: "DSCF9001.JPG",
                                                    offset: 0, in: store)
         try writer.write(jpegBytes.prefix(2_000))
@@ -649,7 +784,7 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let declared = try LibraryUploads.declare(manifest("s-14", [
+        let declared = try declareUpload(manifest("s-14", [
             UploadPhoto(stem: "S", jpg: file("S.JPG", jpegBytes, mtimeNS: 0)),
         ]), in: store)
         // An older copy with the same name but other bytes.
@@ -685,8 +820,9 @@ func suiteUploadSessions() throws {
         let id = opened.session.id
         let onDisk = try row(store, id, stem)
         checkEqual(onDisk?.jpgState, .complete, "the scan discovers the file")
+        checkEqual(onDisk?.jpgSHA256, nil, "a scan records no hash: it does not read the bytes")
 
-        let declared = try LibraryUploads.declare(
+        let declared = try declareUpload(
             manifest(id, "2026-05-04", [
                 UploadPhoto(stem: stem, jpg: file("DSCF9001.JPG", jpegBytes,
                                                   mtimeNS: onDisk?.jpgMTimeNS ?? 0)),
@@ -699,7 +835,7 @@ func suiteUploadSessions() throws {
                    "declaring a matching on-disk file bumps rev once for the hash")
 
         // The same declaration again is now a no-op.
-        let again = try LibraryUploads.declare(
+        let again = try declareUpload(
             manifest(id, "2026-05-04", [
                 UploadPhoto(stem: stem, jpg: file("DSCF9001.JPG", jpegBytes,
                                                   mtimeNS: onDisk?.jpgMTimeNS ?? 0)),
@@ -708,12 +844,64 @@ func suiteUploadSessions() throws {
 
         // Different bytes for a complete file are a conflict (write-once).
         expectUploadError("a complete file cannot be re-declared with other bytes") {
-            try LibraryUploads.declare(
+            try declareUpload(
                 manifest(id, "2026-05-04", [
                     UploadPhoto(stem: stem, jpg: file("DSCF9001.JPG", bytes(10, seed: 3),
                                                       mtimeNS: onDisk?.jpgMTimeNS ?? 0)),
                 ]), in: store)
         } matches: { isConflict($0) }
+    }
+
+    // MARK: a declared hash must come from the bytes on disk
+
+    do {
+        // A scan finds a file and knows its `(size, mtime)` but never its hash.
+        // Accepting the manifest's hash for it without reading the file would
+        // let a client evict the only verified copy of those bytes.
+        let root = try uploadRoot("declare-discovered-hash")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = sessionFolder(root, "2026-05-04")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try jpegBytes.write(to: folder.appendingPathComponent("DSCF9001.JPG"))
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+
+        let opened = try store.openInboxFolder("2026-05-04", now: 1_000)
+        _ = try InboxReconcile.reconcile(
+            store: store, sessionID: opened.session.id,
+            folder: folder, jpgExtensions: jpgExtensions, rawExtensions: rawExtensions)
+        let id = opened.session.id
+        let onDisk = try row(store, id, stem)
+        checkEqual(onDisk?.jpgState, .complete, "the scan discovers the file")
+        checkEqual(onDisk?.jpgSHA256, nil, "the scan knows no hash")
+        let mtime = onDisk?.jpgMTimeNS
+
+        func declaration(_ sha256: String) -> UploadManifest {
+            manifest(id, "2026-05-04", [
+                UploadPhoto(stem: stem, jpg: UploadFile(
+                    name: "DSCF9001.JPG", size: Int64(jpegBytes.count),
+                    sha256: sha256, mtimeNS: mtime ?? 0)),
+            ])
+        }
+
+        // Same size and mtime, other bytes on disk: the hash is not taken from
+        // the manifest.
+        let beforeRev = try store.session(id: id)?.rev
+        expectUploadError("a hash the on-disk bytes do not have is a conflict") {
+            try declareUpload(declaration(sha(bytes(4_000, seed: 8))), in: store)
+        } matches: { isConflict($0) }
+        checkEqual(try row(store, id, stem)?.jpgSHA256, nil,
+                   "a mismatching declaration records no hash")
+        checkEqual(try row(store, id, stem)?.jpgState, .complete,
+                   "a mismatching declaration leaves the slot as it was")
+        checkEqual(try store.session(id: id)?.rev, beforeRev, "a refused declaration bumps no rev")
+
+        // The real hash of those bytes is accepted.
+        let declared = try declareUpload(declaration(sha(jpegBytes)), in: store)
+        checkEqual(declared.photos.first?.jpg?.state, .complete,
+                   "the hash read from disk is accepted")
+        checkEqual(try row(store, id, stem)?.jpgSHA256, sha(jpegBytes),
+                   "the recorded hash is the one the bytes on disk have")
     }
 
     // MARK: sessions on one calendar day never collide
@@ -724,10 +912,10 @@ func suiteUploadSessions() throws {
         let store = try LibraryStore(root: root)
         defer { store.close() }
 
-        let morning = try LibraryUploads.declare(manifest("trip-morning", "2026-05-04", [
+        let morning = try declareUpload(manifest("trip-morning", "2026-05-04", [
             UploadPhoto(stem: "A", jpg: file("A.JPG", jpegBytes, mtimeNS: 0)),
         ]), in: store)
-        let evening = try LibraryUploads.declare(manifest("trip-evening", "2026-05-04", [
+        let evening = try declareUpload(manifest("trip-evening", "2026-05-04", [
             UploadPhoto(stem: "A", jpg: file("A.JPG", rawBytes, mtimeNS: 0)),
         ]), in: store)
         check(morning.session.id != evening.session.id, "two uploads on one day are two sessions")
