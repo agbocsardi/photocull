@@ -220,29 +220,44 @@ struct FinalizeSheet: View {
                         .foregroundStyle(Palette.warning)
                 }
 
-                SheetGroup(title: app.cfg.finalize.exportJPGs
-                           ? "JPG Copies to \(PCConfig.abbreviateHome(app.cfg.paths.dump))"
-                           : "JPG Copies") {
-                    if app.cfg.finalize.exportJPGs {
-                        Picker("", selection: $app.cropExportMode) {
-                            Text("Apply Saved Crops")
-                                .help("Apply saved crops to JPG copies.")
-                                .tag(CropExportMode.applyCrop)
-                            Text("Full-Frame Copies")
-                                .help("Export JPG copies without applying crops.")
-                                .tag(CropExportMode.original)
-                        }
-                        .pickerStyle(.radioGroup)
-                        .labelsHidden()
-                        .font(Typo.callout)
-                        .help("Only exported copies are cropped.")
-                    } else {
-                        Label("JPG export is off in Settings. " +
-                              "Finalize archives keepers and moves rejects to the Trash.",
-                              systemImage: "tray")
+                if app.isHomeServer {
+                    // The server owns the files and renders its own edited
+                    // keepers, so the Mac's JPG copies and crop mode do not
+                    // apply (docs/ARCHITECTURE.md §4.2, “Finalize on Mac”).
+                    SheetGroup(title: "Home Server") {
+                        Label("This session finalizes on the Home Server, which archives keepers, "
+                              + "moves rejects to its Trash and renders the edited keepers itself. "
+                              + "JPG export and crop export mode do not apply in Home Server mode.",
+                              systemImage: "server.rack")
                             .font(Typo.callout)
                             .foregroundStyle(Palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    SheetGroup(title: app.cfg.finalize.exportJPGs
+                               ? "JPG Copies to \(PCConfig.abbreviateHome(app.cfg.paths.dump))"
+                               : "JPG Copies") {
+                        if app.cfg.finalize.exportJPGs {
+                            Picker("", selection: $app.cropExportMode) {
+                                Text("Apply Saved Crops")
+                                    .help("Apply saved crops to JPG copies.")
+                                    .tag(CropExportMode.applyCrop)
+                                Text("Full-Frame Copies")
+                                    .help("Export JPG copies without applying crops.")
+                                    .tag(CropExportMode.original)
+                            }
+                            .pickerStyle(.radioGroup)
+                            .labelsHidden()
+                            .font(Typo.callout)
+                            .help("Only exported copies are cropped.")
+                        } else {
+                            Label("JPG export is off in Settings. " +
+                                  "Finalize archives keepers and moves rejects to the Trash.",
+                                  systemImage: "tray")
+                                .font(Typo.callout)
+                                .foregroundStyle(Palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -251,7 +266,9 @@ struct FinalizeSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button("Finalize") { app.confirmFinalize() }
                 .keyboardShortcut(.defaultAction)
-                .help(app.cfg.finalize.exportJPGs
+                .help(app.isHomeServer
+                      ? "Finalize this session on the Home Server."
+                      : app.cfg.finalize.exportJPGs
                       ? "Move rejects to the Trash and keepers to the archive. Export JPG copies of keepers."
                       : "Move rejects to the Trash and keepers to the archive.")
         }

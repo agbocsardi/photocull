@@ -112,6 +112,11 @@ final class AppState: ObservableObject {
     /// Nil only when the client could not be built (a library root this mode may
     /// not open): the app then shows the failure instead of guessing at files.
     private(set) var client: LibraryClient?
+    /// Set by the entry point (and kept current by the Home Server switch):
+    /// this window culls a Home Server's library, so folder-level actions and
+    /// this Mac's JPG/crop exports do not apply — the server owns the folders and
+    /// renders its own edited keepers (docs/ARCHITECTURE.md §4.2).
+    var isHomeServer = false
     /// Folder name -> the store's opaque session id. The sidebar keeps the folder
     /// name as its key (it is what the owner sees), so this is the one
     /// translation the UI needs.
@@ -206,7 +211,9 @@ final class AppState: ObservableObject {
     var emptySessionDates: [String] { emptySessionCandidates.map(\.date) }
     /// Monotonic ID of the latest empty-session scan.
     private var emptySessionRequest = 0
-    var canRemoveEmptySessions: Bool { !fixtureMode && bulkOperation == nil && modal == nil && !cropMode }
+    var canRemoveEmptySessions: Bool {
+        !fixtureMode && !isHomeServer && bulkOperation == nil && modal == nil && !cropMode
+    }
     /// Applies the `[finalize]` default until the finalize sheet overrides it.
     enum BulkOperation: Equatable { case preparing(UUID), finalize(UUID), ingest(UUID), repair(UUID), emptyCleanup(UUID) }
     @Published private(set) var bulkOperation: BulkOperation?
@@ -580,7 +587,18 @@ final class AppState: ObservableObject {
             fail("Could not apply settings: \(error.localizedDescription)")
             return false
         }
-        if let nextClient { client = nextClient }
+        if let nextClient { swapClient(to: nextClient, cfg: applied) }
+        configDidApply?(applied)
+        toastMessage("Settings applied")
+        return true
+    }
+
+    /// Adopt a client for `applied`: the one swap Settings (a new library) and
+    /// the Home Server switch (a different kind of library) both do. The caller
+    /// has already built the client, so a refused root leaves the window and the
+    /// config on disk alone.
+    private func swapClient(to next: LibraryClient, cfg applied: PCConfig) {
+        client = next
         clearActiveSession()
         imageLoader.invalidate()
         thumbs.clear()
@@ -590,9 +608,49 @@ final class AppState: ObservableObject {
         streamTask?.cancel()
         startChangeStream()
         reloadLibrary(openFirst: true)
-        configDidApply?(applied)
-        toastMessage("Settings applied")
-        return true
+    }
+
+    // MARK: - Library mode
+
+    /// Rebuild the library client for the current config without saving
+    /// anything: the entry point calls this when Settings ▸ Home Server switches
+    /// between this Mac's library and a Home Server. Same swap `updateConfig`
+    /// does, minus the config file: the writes already queued land in the
+    /// library they were written against first, and a client that cannot be
+    /// built leaves the old one serving the window.
+    /// `completion` says whether the new client is now the one serving the
+    /// window; on `false` (refused or failed) the old client keeps serving, so
+    /// the caller must not act on the switch.
+    func reloadClient(completion: ((Bool) -> Void)? = nil) {
+        guard bulkOperation == nil else {
+            toastMessage("Wait for the file operation to finish")
+            completion?(false)
+            return
+        }
+        guard !cropMode else {
+            toastMessage("Commit or cancel the crop draft first")
+            completion?(false)
+            return
+        }
+        guard modal != .removeEmptySessions, let makeClient else { completion?(false); return }
+        let current = cfg
+        Task {
+            // The queue captured the old client, so its batches reach the library
+            // they were made in; waiting here keeps the window from swapping
+            // underneath a write that is still on its way.
+            await flushPendingWrites(timeout: nil)
+            guard self.cfg == current, self.bulkOperation == nil, !self.cropMode else {
+                completion?(false)
+                return
+            }
+            do {
+                self.swapClient(to: try makeClient(current), cfg: current)
+                completion?(true)
+            } catch {
+                self.fail("Could not open the library: \(error.localizedDescription)")
+                completion?(false)
+            }
+        }
     }
 
     // MARK: - Session loading
@@ -1272,6 +1330,12 @@ final class AppState: ObservableObject {
     func openInPreview() {
         guard permitsOrdinaryIO(), bulkOperation == nil else { return }
         guard let url = currentPair?.jpg else { return }
+        // A Home Server asset is a local cache or spool file that eviction may
+        // already have reclaimed: a missing file is a toast, never a wrong open.
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            toastMessage("\(url.lastPathComponent) is not on this Mac yet")
+            return
+        }
         let preview = URL(fileURLWithPath: "/System/Applications/Preview.app")
         if FileManager.default.fileExists(atPath: preview.path) {
             NSWorkspace.shared.open([url], withApplicationAt: preview,
@@ -1284,6 +1348,10 @@ final class AppState: ObservableObject {
     func revealInFinder() {
         guard permitsOrdinaryIO(), bulkOperation == nil else { return }
         guard let url = currentPair?.jpg else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            toastMessage("\(url.lastPathComponent) is not on this Mac yet")
+            return
+        }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
@@ -1530,6 +1598,12 @@ final class AppState: ObservableObject {
     /// every other file-changing action. The listing is exact — sessions with
     /// extra files are never offered — and removal re-verifies each folder.
     func beginRemoveEmptySessions(date: String? = nil) {
+        guard !isHomeServer else {
+            // The server owns its session folders; deleting one behind its back
+            // would leave its store describing a folder that no longer exists.
+            toastMessage("The Home Server owns its session folders")
+            return
+        }
         guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let dates = sessions.filter { $0.total == 0 && (date == nil || $0.date == date) }.map(\.date)
         let capturedConfig = cfg

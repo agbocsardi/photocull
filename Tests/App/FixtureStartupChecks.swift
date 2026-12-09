@@ -264,6 +264,20 @@ enum PairRepair {
         // Keep fixture generation virgin after test-side decisions, preserving every JPEG/marker.
         if fm.fileExists(atPath: sidecar.path) { try fm.removeItem(at: sidecar) }
         Calls.shared.reset()
+        // Home Server mode is never offered to a fixture run, and it never stores
+        // anything: no address, no token, no enabled flag (docs/ARCHITECTURE.md
+        // §4.2). Its init is the first access in this process.
+        LibraryMode.current = .fixture
+        let home = HomeServerSettings.shared
+        expect(home.target == nil, "a fixture run has no Home Server target")
+        expect(!home.save(server: "http://127.0.0.1:9000", token: String(repeating: "a", count: 43)),
+               "a fixture run refuses to save a Home Server address")
+        home.setEnabled(true)
+        expect(!home.enabled && home.target == nil,
+               "a fixture run never enables Home Server mode")
+        expect(Calls.shared.count("preferences") == 0,
+               "fixture Home Server settings never touch preferences")
+        LibraryMode.current = .dev
         let ordinary = AppState(cfg: startup.fixtureConfig!,
                                 makeClient: TestLibraryClient.factory(),
                                 initializeAppearance: true)
