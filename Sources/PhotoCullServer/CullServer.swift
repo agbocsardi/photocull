@@ -193,19 +193,39 @@ extension CullServer {
     }
 
     /// One JPEG response with the shared cache contract: a quoted `ETag`,
-    /// `If-None-Match` → `304`, and `immutable` (a preview is content-addressed
-    /// by its etag, an original never changes after ingest).
+    /// `If-None-Match` → `304`, and either `immutable` (content-addressed bytes:
+    /// a preview, or an original whose hash the store recorded) or a
+    /// revalidating cache entry when the validator had to be read from the file.
     private static func imageResponse(_ request: Request,
                                       asset: PreviewAsset) async throws -> Response {
+        // An original with no recorded hash is validated by the descriptor its
+        // bytes come from: one open, one stamp, one read.
+        if let url = asset.fileURL, asset.etag == nil {
+            let file = try OpenOriginal(url)
+            defer { file.close() }
+            return try jpegResponse(request, etag: file.etag, immutable: false) {
+                try file.readAll()
+            }
+        }
+        let etag = asset.etag ?? ""
+        return try jpegResponse(request, etag: etag, immutable: true) {
+            try bodyBytes(of: asset)
+        }
+    }
+
+    private static func jpegResponse(_ request: Request, etag: String, immutable: Bool,
+                                     bytes: () throws -> Data) throws -> Response {
         var headers = HTTPFields()
-        headers[.eTag] = quotedETag(asset.etag)
-        headers[.cacheControl] = "private, max-age=31536000, immutable"
-        if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, asset.etag) {
+        headers[.eTag] = quotedETag(etag)
+        headers[.cacheControl] = immutable
+            ? "private, max-age=31536000, immutable"
+            : "private, no-cache"
+        if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, etag) {
             return Response(status: .notModified, headers: headers)
         }
         headers[.contentType] = "image/jpeg"
         return Response(status: .ok, headers: headers,
-                        body: .init(byteBuffer: ByteBuffer(bytes: try bodyBytes(of: asset))))
+                        body: .init(byteBuffer: ByteBuffer(bytes: try bytes())))
     }
 }
 
@@ -464,6 +484,74 @@ private func normalizedCrop(_ rect: CropRect) throws -> CropRect? {
 }
 
 // MARK: - Preview bytes and ETags
+
+/// An original opened once, so the ETag it answers with is the stamp of the very
+/// descriptor its bytes are read from: a `304` can never describe other bytes,
+/// and a file replaced between a stat and a read is impossible.
+private struct OpenOriginal {
+    let fd: Int32
+    let etag: String
+
+    init(_ url: URL) throws {
+        let opened = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard opened >= 0 else {
+            throw CullBackendError.failure("original could not be read")
+        }
+        var st = stat()
+        guard fstat(opened, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            _ = Self.sysClose(opened)
+            throw CullBackendError.failure("original could not be read")
+        }
+        fd = opened
+        etag = "live-\(st.st_size)-\(Self.modificationTime(st))"
+    }
+
+    func readAll() throws -> Data {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Self.sysRead(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw CullBackendError.failure("original could not be read")
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        return data
+    }
+
+    func close() {
+        _ = Self.sysClose(fd)
+    }
+
+    // Spelled through the platform module so the methods above cannot shadow the
+    // POSIX calls.
+    private static func sysClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #else
+        return Glibc.close(fd)
+        #endif
+    }
+
+    private static func sysRead(_ fd: Int32, _ buffer: inout [UInt8], _ count: Int) -> Int {
+        #if canImport(Darwin)
+        return Darwin.read(fd, &buffer, count)
+        #else
+        return Glibc.read(fd, &buffer, count)
+        #endif
+    }
+
+    private static func modificationTime(_ st: stat) -> UInt64 {
+        #if canImport(Darwin)
+        let seconds = Int64(st.st_mtimespec.tv_sec), nanos = Int64(st.st_mtimespec.tv_nsec)
+        #else
+        let seconds = Int64(st.st_mtim.tv_sec), nanos = Int64(st.st_mtim.tv_nsec)
+        #endif
+        return UInt64(max(seconds, 0)) &* 1_000_000_000 &+ UInt64(max(nanos, 0))
+    }
+}
 
 private func bodyBytes(of asset: PreviewAsset) throws -> Data {
     if let data = asset.data { return data }

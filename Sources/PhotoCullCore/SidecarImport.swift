@@ -91,17 +91,24 @@ extension LibraryStore {
     /// `applyChanges` applies to every other writer.
     public static let importedStampTolerance: Int64 = 60_000
 
+    /// The inbox a host scans: `<root>/inbox` unless the host passes its own
+    /// configured folder (`PCConfig.paths.inbox` may end in any name, and the
+    /// owner's `paths.inbox` is the folder PhotoCull itself reads and writes).
+    public func inboxURL(_ inbox: URL? = nil) -> URL {
+        inbox ?? rootURL.appendingPathComponent(Self.inboxDirectoryName, isDirectory: true)
+    }
+
     /// Opens `inbox/<folderName>`: returns the session that already tracks this
     /// folder, or creates one and imports the legacy `.photocull.json` once.
     ///
     /// The folder must exist; its name must be a single path component and must
-    /// not start with a dot (dot entries are never session folders).
-    public func openInboxFolder(_ folderName: String,
+    /// not start with a dot (dot entries are never session folders). `inbox` is
+    /// the folder to look in when the host's configured inbox is not
+    /// `<root>/inbox`.
+    public func openInboxFolder(_ folderName: String, inbox: URL? = nil,
                                 now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionOpenResult {
         try Self.validateInboxFolderName(folderName)
-        let folder = rootURL
-            .appendingPathComponent(Self.inboxDirectoryName, isDirectory: true)
-            .appendingPathComponent(folderName, isDirectory: true)
+        let folder = inboxURL(inbox).appendingPathComponent(folderName, isDirectory: true)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
               isDirectory.boolValue else {

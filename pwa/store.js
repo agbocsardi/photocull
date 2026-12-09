@@ -134,8 +134,57 @@ export async function allPending() {
   }
 }
 
+/** Records the flusher may send: everything an earlier page left parked is kept
+ * on disk but never sent and never deleted (its session id is unknown). */
+export function flushable(records) {
+  return records.filter((rec) => !rec.parked);
+}
+
 export async function pendingCount() {
-  return (await allPending()).length;
+  return flushable(await allPending()).length;
+}
+
+/**
+ * Re-key one queued change onto `sessionId`, atomically and only while the
+ * record still holds what was read (`at` and value), so an edit made while the
+ * migration runs is never lost or re-keyed from stale data. Returns true when
+ * the record moved.
+ */
+export async function rekeyChange(record, sessionId) {
+  const key = changeKey(sessionId, record.stem, record.field);
+  if (key === record.key) return false;
+  const db = await openDB();
+  const tx = db.transaction(OUTBOX, 'readwrite');
+  const outbox = tx.objectStore(OUTBOX);
+  const now = await one(outbox.get(record.key));
+  let moved = false;
+  if (now && now.at === record.at && sameValue(now.value, record.value)) {
+    outbox.delete(record.key);
+    outbox.put({ key, date: sessionId, stem: record.stem, field: record.field,
+                 value: record.value, at: record.at });
+    moved = true;
+  }
+  await done(tx);
+  return moved;
+}
+
+/**
+ * Keep a change on disk but stop trying to send it: its session id is unknown to
+ * the host, so it can neither be delivered nor deleted (that would throw away
+ * an unsent edit). Same compare-and-set as `rekeyChange`.
+ */
+export async function parkChange(record) {
+  const db = await openDB();
+  const tx = db.transaction(OUTBOX, 'readwrite');
+  const outbox = tx.objectStore(OUTBOX);
+  const now = await one(outbox.get(record.key));
+  let parked = false;
+  if (now && now.at === record.at && sameValue(now.value, record.value)) {
+    outbox.put({ ...now, parked: true });
+    parked = true;
+  }
+  await done(tx);
+  return parked;
 }
 
 /**

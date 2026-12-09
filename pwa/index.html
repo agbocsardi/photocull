@@ -64,21 +64,29 @@
 
 <!-- Culling -->
 <section id="view-cull" class="view cull" hidden>
-  <header class="topbar">
-    <button id="back" class="icon-btn" type="button" aria-label="Back to sessions">‹</button>
-    <div class="topbar-meta">
-      <div class="line">
-        <span id="cull-date" class="date">—</span>
-        <span id="cull-pos" class="mono dim">—</span>
+  <!-- One grid child: the topbar keeps its row even when the notice appears. -->
+  <div class="cull-head">
+    <header class="topbar">
+      <button id="back" class="icon-btn" type="button" aria-label="Back to sessions">‹</button>
+      <div class="topbar-meta">
+        <div class="line">
+          <span id="cull-date" class="date">—</span>
+          <span id="cull-pos" class="mono dim">—</span>
+        </div>
+        <div class="line">
+          <span id="cull-stem" class="mono stem">—</span>
+          <span id="cull-raw" class="chip" hidden>RAW</span>
+        </div>
       </div>
-      <div class="line">
-        <span id="cull-stem" class="mono stem">—</span>
-        <span id="cull-raw" class="chip" hidden>RAW</span>
-      </div>
-    </div>
-    <span id="cull-badge" class="badge undecided">·</span>
-    <span id="sync-pill" class="sync-pill">…</span>
-  </header>
+      <span id="cull-badge" class="badge undecided">·</span>
+      <span id="sync-pill" class="sync-pill">…</span>
+    </header>
+
+    <p id="cull-notice" class="notice cull-notice" hidden>
+      This session is recovering from an interrupted finalize. It is read-only until the
+      host finishes that finalize.
+    </p>
+  </div>
 
   <div id="stage" class="stage">
     <div id="frame" class="frame">

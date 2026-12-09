@@ -26,9 +26,12 @@ import PhotoCullServer
 public struct LibraryCullBackend: CullBackend {
     public let hostName: String
     public let cfg: PCConfig
-    /// `<parent of inbox>`: the library root that holds `.photocull/state.db`
-    /// and the `inbox/` the store reconciles against.
+    /// `<parent of inbox>`: the library root that holds `.photocull/state.db`.
     public let rootURL: URL
+    /// The configured inbox itself (`PCConfig.paths.inbox`): what is scanned, and
+    /// where sessions' folders live. It is not assumed to be named `inbox` — the
+    /// owner sets that path, so the host reads the folders PhotoCull itself reads.
+    public let inboxURL: URL
 
     /// - Parameters:
     ///   - hostName: shown by `GET /api/health`.
@@ -36,8 +39,9 @@ public struct LibraryCullBackend: CullBackend {
     public init(cfg: PCConfig, hostName: String) {
         self.cfg = cfg
         self.hostName = hostName
-        self.rootURL = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
-            .deletingLastPathComponent()
+        let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
+        self.inboxURL = inbox
+        self.rootURL = inbox.deletingLastPathComponent()
     }
 
     public var libraryMode: String {
@@ -73,12 +77,19 @@ public struct LibraryCullBackend: CullBackend {
         let store = try openStore()
         defer { store.close() }
         let record = try requireSession(store, id: id)
+        // A finalized session's folder and photos are gone: its leftover rows are
+        // history, not a session to cull, so it answers `410` like every other
+        // route (§3.1) instead of inviting edits that cannot land.
+        guard record.status != .finalized else {
+            throw CullBackendError.gone("session \(id) is finalized")
+        }
         if record.status == .open {
             // Disk is truth for which photos exist (§2.4). A folder that cannot
             // be scanned (an I/O error, a volume that went away) leaves the last
             // known rows in place: the session is still shown, and the next
             // request retries the scan.
-            _ = try? InboxReconcile.reconcile(store: store, sessionID: id, config: cfg)
+            _ = try? InboxReconcile.reconcile(store: store, sessionID: id, config: cfg,
+                                              inbox: inboxURL)
         }
         return try wireDetail(store, id: id)
     }
@@ -112,18 +123,26 @@ public struct LibraryCullBackend: CullBackend {
 
     /// The full-res JPG, only when the store holds a complete one: a `partial`
     /// or `missing` slot has no verified bytes to serve.
+    ///
+    /// The ETag is the store's recorded `jpg_sha256` when there is one: that
+    /// names immutable bytes, so the answer may be cached `immutable`. With no
+    /// recorded hash nothing durable describes the file, so the asset carries no
+    /// etag and the server stamps the descriptor it reads, revalidating.
     public func original(id: String, stem: String) async throws -> PreviewAsset {
         let store = try openStore()
         defer { store.close() }
         let (record, photo) = try photo(store, id: id, stem: stem)
+        // The name is the store's own (`InboxReconcile` wrote it from a scan, an
+        // upload route from a verified name): one path component by
+        // construction, read without following links.
         guard let url = originalURL(record: record, photo: photo),
-              let etag = liveStamp(url) else {
+              liveStamp(url) != nil else {
             throw CullBackendError.notFound("no complete JPG for \(stem) in session \(id)")
         }
-        // The name is the store's own (`InboxReconcile` wrote it from a scan, an
-        // upload route from a verified name); it is one path component by
-        // construction, and the storage layer reads it without following links.
-        return PreviewAsset(fileURL: url, etag: etag)
+        if let hash = photo.jpgSHA256, !hash.isEmpty {
+            return PreviewAsset(fileURL: url, etag: "sha256-\(hash)")
+        }
+        return PreviewAsset(liveFile: url)
     }
 
     public func applyChanges(id: String,
@@ -217,9 +236,10 @@ public struct LibraryCullBackend: CullBackend {
     private func syncInbox(_ store: LibraryStore) throws {
         for folder in inboxFolders() {
             let name = folder.lastPathComponent
-            guard let opened = try? store.openInboxFolder(name) else { continue }
+            guard let opened = try? store.openInboxFolder(name, inbox: inboxURL) else { continue }
             do {
-                _ = try InboxReconcile.reconcile(store: store, sessionID: opened.session.id, config: cfg)
+                _ = try InboxReconcile.reconcile(store: store, sessionID: opened.session.id,
+                                                 config: cfg, inbox: inboxURL)
             } catch let error as LibraryStoreError {
                 // A `finalizing`/`recovering` session owns its files: leave its
                 // rows alone. Any other failure (an unreadable folder) is
@@ -235,19 +255,17 @@ public struct LibraryCullBackend: CullBackend {
     /// The inbox's child folders, minus dot entries, in directory order. A
     /// missing inbox is an empty library, not an error (docs/REMOTE-CULL.md §6).
     private func inboxFolders() -> [URL] {
-        let inbox = inboxFolder("")
         let entries = (try? FileManager.default.contentsOfDirectory(
-            at: inbox, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            at: inboxURL, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
         return entries.filter { entry in
             guard entry.lastPathComponent.utf8.first != UInt8(ascii: ".") else { return false }
             return (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
         }
     }
 
-    /// `<root>/inbox/<folderName>` (the inbox itself for an empty name).
+    /// `<configured inbox>/<folderName>`.
     private func inboxFolder(_ folderName: String) -> URL {
-        let base = rootURL.appendingPathComponent(LibraryStore.inboxDirectoryName, isDirectory: true)
-        return folderName.isEmpty ? base : base.appendingPathComponent(folderName, isDirectory: true)
+        InboxReconcile.inboxFolder(inbox: inboxURL, folderName: folderName)
     }
 
     // MARK: - Wire mapping
@@ -278,7 +296,7 @@ public struct LibraryCullBackend: CullBackend {
                                    version: previewVersion),
                 original: original.map { url in
                     mediaPath(id: record.id, stem: photo.stem, kind: "original",
-                              version: liveStamp(url) ?? "pending")
+                              version: originalVersion(photo: photo, url: url))
                 },
                 // The four fields a client may write (§3), so a peer compares
                 // stamps instead of guessing which side changed a field last.
@@ -319,10 +337,19 @@ public struct LibraryCullBackend: CullBackend {
         return inboxFolder(record.folderName).appendingPathComponent(name)
     }
 
+    /// The `?v=` cache-buster of an original: the store's recorded hash when it
+    /// has one (the same token the route's ETag uses), otherwise the file's live
+    /// `(size, mtime)` stamp.
+    private func originalVersion(photo: PhotoRecord, url: URL) -> String {
+        if let hash = photo.jpgSHA256, !hash.isEmpty { return "sha256-\(hash)" }
+        return liveStamp(url) ?? "pending"
+    }
+
     /// The source's current `(size, mtime)` token, or nil when the file is gone
-    /// or unreadable. Read live rather than from the row: an original is served
-    /// from disk, so its validator must describe the bytes on disk now (ingest is
-    /// write-once, so the token stays stable in normal use).
+    /// or unreadable. Read live rather than from the row: it is a cache-buster
+    /// for a file served from disk (ingest is write-once, so it stays stable in
+    /// normal use), and the original route validates the bytes it reads instead
+    /// of trusting this token.
     private func liveStamp(_ url: URL) -> String? {
         try? PreviewStore.etag(forSource: url)
     }

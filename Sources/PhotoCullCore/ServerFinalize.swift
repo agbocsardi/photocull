@@ -81,6 +81,35 @@ public enum ServerFinalize {
         return URL(fileURLWithPath: inbox).deletingLastPathComponent().appendingPathComponent("trash")
     }
 
+    /// Writes `session` into the session folder's `.photocull.json`.
+    ///
+    /// The API's store is authoritative for decisions and edits
+    /// (docs/ARCHITECTURE.md §2.4), while Finalize's own machinery still reads the
+    /// sidecar: a host calls this before `run` so the moves act on exactly the
+    /// store's state, with the store's own per-field stamps. The folder is
+    /// opened the way `run` opens it (a pinned, no-follow descriptor), so a
+    /// symlinked or replaced folder is refused with nothing written.
+    public static func writeSidecar(_ session: Session, cfg: PCConfig, date: String) throws {
+        try FinalizeDirectory.basename(date)
+        let directory = try FinalizeDirectory(try Finalize.inboxFolder(cfg: cfg, date: date))
+        try session.save(folder: directory.url)
+    }
+
+    /// True when a failed `run` may have moved a file: it left its recovery
+    /// record or a claims folder in the session folder. A failure that left
+    /// neither moved nothing, and the session may be reopened instead of being
+    /// held in `recovering` for a repair nobody needs. A folder that is gone or
+    /// unreadable after a failure cannot say, so it counts as interrupted.
+    public static func interrupted(cfg: PCConfig, date: String) -> Bool {
+        let folder = try? Finalize.inboxFolder(cfg: cfg, date: date)
+        guard let folder, let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+            return true
+        }
+        return names.contains { name in
+            name == FinalizeRecovery.name || name.hasPrefix(".photocull-claims-")
+        }
+    }
+
     /// Finalize one session where it lives. Throws `ServerFinalizeRefusal` for the
     /// refusals the API reports as 409; anything else is a failure.
     ///

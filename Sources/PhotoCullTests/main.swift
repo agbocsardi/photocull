@@ -40,6 +40,9 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("SidecarImport", suiteSidecarImport))
     // The culling API's host side on that store: sessions by id (Slice 2a).
     runners.append(("LibraryCullBackend", suiteLibraryCullBackend))
+    // The finalize route on that store: claim, store-authoritative sidecar,
+    // finalized commit, and the reopen/recovering responses to a refusal.
+    runners.append(("CoreFinalizer", suiteCoreFinalizer))
     return runners
 }()
 

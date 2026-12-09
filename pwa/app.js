@@ -44,6 +44,7 @@ const state = {
   serverSession: null, // authoritative server body before optimistic overlay
   session: null, // projected { date, rev, photos: [...] }
   sessionClosed: false, // true after a terminal 404/410 or 409 finalized
+  sessionStatus: '', // the store's status of the open session (`open`, `recovering`)
   stem: null,
   filter: 'all',
 
@@ -64,6 +65,15 @@ const state = {
 
 function pendingKey(stem, field) {
   return JSON.stringify([stem, field]);
+}
+
+/**
+ * The open session takes no edits: it is finalized/gone, or the host is
+ * recovering an interrupted finalize. Writing either would only queue changes
+ * the host refuses (409) forever.
+ */
+function readOnly() {
+  return state.sessionClosed || state.sessionStatus === 'recovering';
 }
 
 const el = {};
@@ -111,6 +121,7 @@ function cacheElements() {
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
+    'cull-notice',
     'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
     'crop-layer', 'crop-svg', 'crop-mask', 'crop-thirds', 'crop-border', 'crop-handles',
     'cull-controls', 'crop-controls', 'crop-reset', 'crop-cancel', 'crop-apply',
@@ -324,6 +335,7 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
   state.sessions = [];
   state.id = null;
   state.date = null;
+  state.sessionStatus = '';
   state.pending.clear();
   for (const entry of preloads.values()) {
     if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
@@ -416,6 +428,7 @@ async function showSessions() {
   state.serverSession = null;
   state.session = null;
   state.sessionClosed = false;
+  state.sessionStatus = '';
   stopPoll();
   setView('sessions');
   await loadSessions();
@@ -473,6 +486,11 @@ function renderSessions() {
     const badge = document.createElement('span');
     badge.className = `s-status st-${status.replace(/\s+/g, '-')}`;
     badge.textContent = status || '—';
+    if (status === 'recovering') {
+      // Listed so the owner can see it, but the host refuses writes until it
+      // finishes the interrupted finalize.
+      row.title = 'Finalize was interrupted; this session is read-only until the host recovers it.';
+    }
     top.append(date, badge);
 
     const bar = document.createElement('div');
@@ -541,6 +559,7 @@ async function openSession(id) {
   state.serverSession = null;
   state.session = null;
   state.sessionClosed = false;
+  state.sessionStatus = '';
   state.previewFailedUrl = null;
   state.stem = null;
   state.filter = 'all';
@@ -586,7 +605,7 @@ async function openSession(id) {
 }
 
 async function loadPending(id) {
-  const records = (await store.allPending()).filter((rec) => rec.date === id);
+  const records = (await store.allPending()).filter((rec) => rec.date === id && !rec.parked);
   state.pending.clear();
   for (const rec of records) {
     state.pending.set(pendingKey(rec.stem, rec.field), { value: rec.value, at: rec.at });
@@ -648,6 +667,7 @@ function applySession(body, { initial = false, seq = 0 } = {}) {
   // what the user is looking at, even if this device's clock lags behind.
   state.id = body.id || state.id;
   state.date = body.date || state.date;
+  state.sessionStatus = typeof body.status === 'string' ? body.status : '';
   const id = state.id;
   for (const photo of Array.isArray(body.photos) ? body.photos : []) {
     const stamps = photo.stamps || {};
@@ -749,7 +769,7 @@ function updateTopbar() {
   el.btnKeep.classList.toggle('active', decision === 'keep');
   el.btnReject.classList.toggle('active', decision === 'reject');
   const locked = state.cropMode; // the crop editor owns the photo until Apply/Cancel
-  const closed = state.sessionClosed; // finalized or gone: nothing can be edited
+  const closed = readOnly(); // finalized/gone, or recovering: nothing can be edited
   el.btnPrev.disabled = !photo || index <= 0 || locked;
   el.btnNext.disabled = !photo || index >= list.length - 1 || locked;
   el.btnRotate.disabled = !photo || locked || closed;
@@ -762,6 +782,11 @@ function updateTopbar() {
     : 'Crop and tilt';
   el.btnFinalize.hidden = !state.canFinalize || !state.session || closed;
   el.btnFinalize.disabled = locked || state.finalizing;
+
+  // A recovering session is listed and readable, but the host refuses every
+  // write until it finishes the interrupted finalize: say so, and leave the
+  // controls disabled (above) so nothing is queued to 409 forever.
+  el.cullNotice.hidden = state.sessionStatus !== 'recovering';
 }
 
 function renderFilters() {
@@ -974,7 +999,7 @@ function toggleCropMode() {
 
 function enterCropMode() {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || state.sessionClosed || !previewReady()) return;
+  if (!photo || state.cropMode || readOnly() || !previewReady()) return;
   cancelStageDrag();
   state.cropMode = true;
   state.draft = {
@@ -1009,7 +1034,7 @@ function exitCropMode({ apply = false } = {}) {
   const photo = currentPhoto();
   closeCropEditor();
 
-  if (apply && draft && photo && draft.stem === photo.stem && !state.sessionClosed) {
+  if (apply && draft && photo && draft.stem === photo.stem && !readOnly()) {
     const crop = normalizeCrop(draft.crop);
     const tilt = normalizeTilt(draft.tilt);
     const cropChanged = !sameCrop(crop, draft.baseCrop);
@@ -1260,7 +1285,7 @@ function preloadAround(list) {
 
 function decide(value) {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || state.sessionClosed) return;
+  if (!photo || state.cropMode || readOnly()) return;
 
   const listBefore = visiblePhotos();
   const indexBefore = listBefore.findIndex((entry) => entry.stem === photo.stem);
@@ -1296,7 +1321,7 @@ function step(delta) {
 
 function rotate() {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || state.sessionClosed) return;
+  if (!photo || state.cropMode || readOnly()) return;
   const rotation = ((Number(photo.rotation) || 0) + 1) % 4;
   photo.rotation = rotation;
   fitStage();
@@ -1306,7 +1331,7 @@ function rotate() {
 
 async function commit(stem, field, value) {
   const id = state.id;
-  if (!id || state.sessionClosed) return;
+  if (!id || readOnly()) return;
   const key = store.changeKey(id, stem, field);
   const pKey = pendingKey(stem, field);
   const at = nextStamp(key);
@@ -1388,7 +1413,7 @@ async function reconcilePendingWithStore() {
   if (!id) return;
   let records;
   try {
-    records = (await store.allPending()).filter((rec) => rec.date === id);
+    records = (await store.allPending()).filter((rec) => rec.date === id && !rec.parked);
   } catch {
     return;
   }
@@ -1488,7 +1513,7 @@ function wireStageGestures() {
       cancelStageDrag();
       return;
     }
-    if (state.cropMode || state.sessionClosed) return; // the crop handles own the stage
+    if (state.cropMode || readOnly()) return; // the crop handles own the stage
     if (drag.active) return;
     const photo = currentPhoto();
     if (!photo) return;
@@ -1540,7 +1565,7 @@ function wireStageGestures() {
     drag.session = null;
     drag.stem = null;
     endDrag();
-    if (state.view !== 'cull' || state.cropMode || state.sessionClosed) return;
+    if (state.view !== 'cull' || state.cropMode || readOnly()) return;
     if (session !== state.id || stem !== currentPhoto()?.stem) return;
     if (axis === 'x' && Math.abs(dx) >= swipeThreshold()) {
       decide(dx > 0 ? 'keep' : 'reject');
@@ -1781,7 +1806,7 @@ function showFinalizePlan(counts) {
 }
 
 function openFinalizeSheet() {
-  if (!state.canFinalize || !state.session || state.sessionClosed || state.cropMode) return;
+  if (!state.canFinalize || !state.session || readOnly() || state.cropMode) return;
   cancelStageDrag();
   stopPoll(); // the sheet shows a snapshot; polling resumes when it closes
   el.finDate.textContent = state.date;
@@ -1828,7 +1853,7 @@ async function fetchServerCounts(id, stale) {
 }
 
 async function confirmFinalize() {
-  if (state.finalizing || !state.api || !state.id || state.sessionClosed || !state.finCounts) return;
+  if (state.finalizing || !state.api || !state.id || readOnly() || !state.finCounts) return;
   const id = state.id;
   const label = state.date || id;
   const serial = state.serial;
@@ -1958,7 +1983,7 @@ async function confirmFinalize() {
       hideFinalizeSheet();
     } else {
       el.finConfirm.disabled =
-        lockConfirm || state.sessionClosed || !state.finCounts || state.finCounts.undecided > 0;
+        lockConfirm || readOnly() || !state.finCounts || state.finCounts.undecided > 0;
       updateTopbar();
     }
   }

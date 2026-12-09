@@ -8,8 +8,15 @@ public struct PreviewAsset: Sendable {
     public var data: Data?
     /// Opaque cache token: the same etag means the same bytes. Quoting and
     /// `If-None-Match` matching are handled by the server.
-    public var etag: String
+    ///
+    /// `nil` means "no validator is recorded for these bytes": the server then
+    /// stamps the descriptor it reads them from in the same request and answers
+    /// revalidating, so a `304` can never describe other bytes.
+    public var etag: String?
 
+    /// A file whose bytes are content-addressed by `etag` (an uploaded preview,
+    /// or an original whose `jpg_sha256` the store holds): safe to cache
+    /// `immutable`.
     public init(fileURL: URL, etag: String) {
         self.fileURL = fileURL
         self.data = nil
@@ -20,6 +27,15 @@ public struct PreviewAsset: Sendable {
         self.fileURL = nil
         self.data = data
         self.etag = etag
+    }
+
+    /// A file with no recorded validator. The server derives the ETag from the
+    /// `(size, mtime)` of the exact descriptor it reads and serves it
+    /// revalidating.
+    public init(liveFile: URL) {
+        self.fileURL = liveFile
+        self.data = nil
+        self.etag = nil
     }
 }
 
@@ -65,7 +81,9 @@ public protocol CullBackend: Sendable {
     func preview(id: String, stem: String) async throws -> PreviewAsset
 
     /// The full-res JPG of a stem whose JPG is complete, for a client's 1:1 zoom.
-    /// Same ETag / `304` / `immutable` semantics as `preview`.
+    /// When the store holds the JPG's `jpg_sha256` the ETag is that hash and the
+    /// response may be `immutable`; otherwise the server stamps the descriptor it
+    /// reads and the client revalidates.
     func original(id: String, stem: String) async throws -> PreviewAsset
 
     /// Applies already validated and clock-clamped changes with the store's

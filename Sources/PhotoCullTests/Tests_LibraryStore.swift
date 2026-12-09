@@ -230,6 +230,45 @@ func suiteLibraryStore() throws {
         check(unknownSession, "transitions on an unknown session report sessionNotFound")
     }
 
+    // MARK: a refused finalize returns the session to open
+
+    do {
+        let root = try tempStoreRoot("abandon")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        try store.createSession(id: "a", date: "2026-12-09", folderName: "2026-12-09_a")
+        try store.upsertPhoto(PhotoRecord(sessionID: "a", stem: "A", jpgName: "A.jpg",
+                                          jpgState: .complete))
+
+        let claimed = try store.beginFinalize(sessionID: "a")
+        checkEqual(claimed.status, .finalizing, "the finalize claims the session")
+        let reopened = try store.abandonFinalize(sessionID: "a")
+        checkEqual(reopened.status, .open, "a refused finalize returns the session to open")
+        checkEqual(reopened.rev, claimed.rev + 1, "reopening bumps rev")
+
+        // The session is writable again: nothing moved, so nothing is owed.
+        let edited = try store.applyChanges(sessionID: "a", changes: [
+            SessionChange(stem: "A", field: .decision, value: .decision(.keep), at: 10),
+        ])
+        checkEqual(edited.rev, reopened.rev + 1, "edits are accepted after a refused finalize")
+
+        // Only a `finalizing` session can be abandoned, and a finalized one is
+        // gone for good.
+        var openRejected = false
+        do { _ = try store.abandonFinalize(sessionID: "a") } catch LibraryStoreError.invalidTransition(
+            id: "a", from: .open, to: .open) { openRejected = true }
+        check(openRejected, "abandoning an open session is refused")
+
+        checkEqual(try store.beginFinalize(sessionID: "a").status, .finalizing,
+                   "a retried finalize is accepted after the refusal")
+        try store.finalize(sessionID: "a", immich: [])
+        var finalizedRejected = false
+        do { _ = try store.abandonFinalize(sessionID: "a") } catch LibraryStoreError.invalidTransition(
+            id: "a", from: .finalized, to: .open) { finalizedRejected = true }
+        check(finalizedRejected, "a finalized session cannot be reopened")
+    }
+
     // MARK: recovering blocks every write until the finalize resumes
 
     do {

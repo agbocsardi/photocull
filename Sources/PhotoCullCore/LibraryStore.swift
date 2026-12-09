@@ -469,6 +469,16 @@ public final class LibraryStore {
         try transition(sessionID: sessionID, from: [.open], to: .finalizing)
     }
 
+    /// `finalizing` → `open`, for a finalize that was refused before it moved
+    /// anything (a still-arriving session, an undecided photo, a taken
+    /// destination name, or another writer holding the folder). The session is
+    /// writable again and a later finalize may retry; nothing was moved, so no
+    /// recovery is owed.
+    @discardableResult
+    public func abandonFinalize(sessionID: String) throws -> SessionRecord {
+        try transition(sessionID: sessionID, from: [.finalizing], to: .open)
+    }
+
     /// `finalizing` → `finalized`, inserting the keeper rows of the Immich queue
     /// in the same transaction. Either both happen or neither does, so a crash
     /// can never leave a finalized session with an empty queue.

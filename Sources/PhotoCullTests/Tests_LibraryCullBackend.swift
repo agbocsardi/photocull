@@ -304,7 +304,7 @@ func suiteLibraryCullBackend() throws {
 
         let preview = try await backend.preview(id: id, stem: "DSCF0050")
         check(preview.data != nil && !(preview.data ?? Data()).isEmpty, "a JPG yields preview bytes")
-        check(!preview.etag.contains("pending"), "a servable preview is not pending")
+        check(preview.etag?.contains("pending") == false, "a servable preview is not pending")
         let again = try await backend.preview(id: id, stem: "DSCF0050")
         checkEqual(again.etag, preview.etag, "the same source yields the same etag")
 
@@ -312,9 +312,25 @@ func suiteLibraryCullBackend() throws {
         checkEqual(original.fileURL?.lastPathComponent, "DSCF0050.JPG",
                    "the original points at the inbox file")
         check(original.data == nil, "the original is read from its file, not memory")
-        let againOriginal = try await backend.original(id: id, stem: "DSCF0050")
-        checkEqual(againOriginal.etag, original.etag, "an original's etag is stable")
-        check(original.etag.hasPrefix("v"), "the original's etag is the preview stamp format")
+        checkEqual(original.etag, nil,
+                   "no recorded hash: the server stamps the descriptor it reads")
+
+        // With the hash the store recorded, the ETag is that hash and the bytes
+        // are immutable: a client may cache it forever.
+        let store = try LibraryStore(root: root)
+        let record = try store.photos(sessionID: id).first { $0.stem == "DSCF0050" }!
+        var hashed = record
+        hashed.jpgSHA256 = String(repeating: "ab", count: 32)
+        try store.upsertPhoto(hashed)
+        store.close()
+        let immutable = try await backend.original(id: id, stem: "DSCF0050")
+        checkEqual(immutable.etag, "sha256-\(String(repeating: "ab", count: 32))",
+                   "a recorded jpg_sha256 is the ETag")
+        checkEqual(immutable.fileURL?.lastPathComponent, "DSCF0050.JPG",
+                   "the hashed original is still the inbox file")
+        let detailAfterHash = try await backend.sessionDetail(id: id)
+        check(detailAfterHash.photos[0].original?.contains("v=sha256-") == true,
+              "the original URL is versioned by the recorded hash")
 
         do {
             _ = try await backend.preview(id: id, stem: "DSCF9999")
@@ -323,6 +339,36 @@ func suiteLibraryCullBackend() throws {
             if case .notFound = error { check(true, "an unknown stem has no preview") }
             else { check(false, "an unknown stem has no preview (got \(error))") }
         }
+    }
+
+    // MARK: - a library whose configured inbox has another basename
+
+    asyncBlock("configured-inbox") {
+        let root = try makeTempDir("cull-api-configured-inbox")
+        defer { try? FileManager.default.removeItem(at: root) }
+        // `paths.inbox` is the owner's choice: it need not be named `inbox`.
+        let inboxRoot = root.appendingPathComponent("shoots")
+        try writeFile(inboxRoot.appendingPathComponent("2026-09-01/DSCF0070.JPG"), tinyJPEG)
+        // A decoy at the path the host used to assume must never be served.
+        try writeFile(root.appendingPathComponent("inbox/2099-01-01/DSCF9999.JPG"),
+                      Data(repeating: 0x4E, count: 8))
+        let cfg = PCConfig(paths: PathsConfig(inbox: inboxRoot.path,
+                                              archive: root.appendingPathComponent("archive").path,
+                                              dump: root.appendingPathComponent("dump").path),
+                           files: PCConfig.defaultConfig().files)
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+
+        let sessions = try await backend.listSessions()
+        checkEqual(sessions.map(\.date), ["2026-09-01"],
+                   "the configured inbox is scanned, not <root>/inbox")
+        let detail = try await backend.sessionDetail(id: sessions[0].id)
+        checkEqual(detail.photos.count, 1, "the configured inbox reconciles into the store")
+        let preview = try await backend.preview(id: sessions[0].id, stem: "DSCF0070")
+        check(!(preview.data ?? Data()).isEmpty, "a preview renders from the configured inbox")
+        let original = try await backend.original(id: sessions[0].id, stem: "DSCF0070")
+        checkEqual(original.fileURL?.path,
+                   inboxRoot.appendingPathComponent("2026-09-01/DSCF0070.JPG").path,
+                   "the original is served from the configured inbox")
     }
 
     // MARK: - a removed folder keeps its rows instead of destroying the session
