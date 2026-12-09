@@ -114,9 +114,11 @@ extension LibraryStore {
 
         // Decode before taking the write lock: this reads a file, and a crash
         // here has written nothing. The rows below carry the sidecar's stamps,
-        // so nothing else needs the file afterwards.
-        let rows = try SidecarImport.rows(folder: folder,
-                                          ceiling: now + Self.importedStampTolerance)
+        // so nothing else needs the file afterwards. A folder some finalized
+        // session already owned is never imported from: Finalize commits before
+        // it deletes the folder, so its sidecar may be that session's leftover.
+        let rows = try wasFinalized(folderName: folderName) ? []
+            : try SidecarImport.rows(folder: folder, ceiling: now + Self.importedStampTolerance)
 
         return try withDatabase(immediate: true) { db in
             // Re-check under the write lock: another host may have opened the
@@ -124,6 +126,7 @@ extension LibraryStore {
             if let tracked = try trackedSession(folderName: folderName, database: db) {
                 return SessionOpenResult(session: tracked, outcome: .tracked, importedStems: 0)
             }
+            let rows = try wasFinalized(folderName: folderName, database: db) ? [] : rows
             let record = SessionRecord(id: UUID().uuidString.lowercased(),
                                        date: Self.date(forInboxFolder: folderName),
                                        folderName: folderName,
@@ -204,6 +207,17 @@ extension LibraryStore {
         return try sessionRecord(statement)
     }
 
+    private func wasFinalized(folderName: String) throws -> Bool {
+        try withDatabase { db in try wasFinalized(folderName: folderName, database: db) }
+    }
+
+    private func wasFinalized(folderName: String, database: SQLiteDatabase) throws -> Bool {
+        let statement = try database.prepare(
+            "SELECT 1 FROM sessions WHERE folder_name = :folder AND status = 'finalized' LIMIT 1")
+        try statement.bindText(folderName, named: ":folder")
+        return try statement.step() == .row
+    }
+
     // MARK: Names
 
     static func validateInboxFolderName(_ name: String) throws {
@@ -269,7 +283,11 @@ private enum SidecarImport {
             // A rect the store would refuse (`applyChanges` rejects anything
             // outside 0...1) is dropped rather than failing the whole folder.
             let crop = sidecar.crop(for: key).flatMap { LibraryStore.isValid(crop: $0) ? $0 : nil }
-            guard decision != .undecided || rotation != 0 || tilt != 0 || crop != nil else {
+            // A stem with only default values still matters when any field
+            // carries a stamp: that is a stamped clear, and dropping it would
+            // let an older edit win again.
+            let stamped = SessionField.allCases.contains { sidecar.stamp(key, $0) > 0 }
+            guard stamped || decision != .undecided || rotation != 0 || tilt != 0 || crop != nil else {
                 continue
             }
             rows.append(ImportedDecisionRow(

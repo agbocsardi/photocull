@@ -389,10 +389,42 @@ func suiteSidecarImport() throws {
             """)
 
         let second = try store.openInboxFolder("2026-11-12", now: t0 + 2)
-        checkEqual(second.outcome, .imported, "the reappeared folder gets a new session")
+        checkEqual(second.outcome, .created, "the reappeared folder gets a new, empty session")
         check(second.session.id != first.session.id, "the new session has its own id")
         checkEqual(try store.sessions().count, 2, "both sessions are kept")
-        checkEqual(try decisionRow(store, second.session.id, "DSCF0012")?.decision, .reject,
-                   "the new folder's sidecar is imported into the new session")
+        // Finalize commits before it deletes the folder, so a sidecar in a
+        // folder a finalized session owned may be that session's leftover.
+        checkEqual(try decisionRow(store, second.session.id, "DSCF0012"), nil,
+                   "a once-finalized folder's sidecar is not imported again")
+
+        // One live owner per folder, however the session is created.
+        var duplicate = false
+        do {
+            try store.createSession(id: "other", date: "2026-11-12", folderName: "2026-11-12")
+        } catch { duplicate = true }
+        check(duplicate, "a second open session for the same folder is refused")
+    }
+
+    // MARK: a stamped clear survives the import
+
+    do {
+        let root = try sidecarRoot("stamped-clear")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = inboxFolder(root, "2026-11-13")
+        try touch(folder.appendingPathComponent("DSCF0013.JPG"))
+        try writeSidecar(folder, """
+            {"version":1,"stamps":{"DSCF0013":{"crop":200}}}
+            """)
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        let opened = try store.openInboxFolder("2026-11-13", now: t0)
+        checkEqual(try decisionRow(store, opened.session.id, "DSCF0013")?.cropAt, 200,
+                   "the clear's stamp is imported")
+        try store.applyChanges(sessionID: opened.session.id, changes: [
+            SessionChange(stem: "DSCF0013", field: .crop,
+                          value: .crop(CropRect(x: 0, y: 0, w: 0.5, h: 0.5)), at: 100),
+        ], now: t0)
+        checkEqual(try decisionRow(store, opened.session.id, "DSCF0013")?.crop, nil,
+                   "an older crop cannot resurrect over the stamped clear")
     }
 }

@@ -345,6 +345,9 @@ public final class LibraryStore {
             created_at   INTEGER NOT NULL,
             finalized_at INTEGER
         );
+        -- One live owner per inbox folder, whoever creates the session.
+        CREATE UNIQUE INDEX sessions_live_folder
+            ON sessions(folder_name) WHERE status <> 'finalized';
 
         -- Photos of a session. Disk is truth for which files exist; these rows
         -- carry what the host knows about them (declared manifest, upload state,
