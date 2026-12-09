@@ -801,7 +801,7 @@ func suiteImmichUploader() throws {
             let result = try awaitAsync("render-fallback-\(attempt)") {
                 try await uploader.uploadDue()
             }
-            checkEqual(try row(store, "DSCF0002")?.attempts, attempt,
+            checkEqual(try row(store, "DSCF0002")?.attempts, Int64(attempt),
                        "failed render \(attempt) is charged to the row")
             if attempt < ImmichUploader.renderFallbackAttempts {
                 checkEqual(result.retrying, 1,
@@ -909,5 +909,89 @@ func suiteImmichUploader() throws {
             try await uploader.uploadDue()
         }.uploaded, 1, "the requeued row uploads")
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(done: 1), "and is done")
+    }
+
+    // MARK: network failures do not spend an edit's render budget
+
+    do {
+        let root = try tempLibrary("render-budget")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "DSCF0020.JPG", bytes: baselineJPEG)
+        let edit = ImmichEdit(crop: CropRect(x: 0, y: 0, w: 0.5, h: 0.5), tilt: 0,
+                              quarterTurns: 0)
+        let store = try queue(root, [entry("DSCF0020", file: "DSCF0020.JPG", edit: edit.json)])
+        let clock = TestClock()
+        let sender = StubSender()
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: clock.read)
+        // Three network failures: the edit renders each time, the upload fails.
+        sender.enqueue([ImmichError.transport("down"), ImmichError.transport("down"),
+                        ImmichError.transport("down")])
+        for pass in 1...3 {
+            if pass > 1 { clock.advance(LibraryStore.immichRetryCeilingMilliseconds) }
+            _ = try awaitAsync("budget-\(pass)") { try await uploader.uploadDue() }
+        }
+        checkEqual(try row(store, "DSCF0020")?.attempts, 3, "three failed uploads were charged")
+        // Now one transient render failure: the edit must still be kept.
+        try breakWorkDirectory(root)
+        clock.advance(LibraryStore.immichRetryCeilingMilliseconds)
+        let broken = try awaitAsync("budget-render") { try await uploader.uploadDue() }
+        checkEqual(broken.retrying, 1, "one failed render after network trouble keeps the edit")
+        try restoreWorkDirectory(root)
+        clock.advance(LibraryStore.immichRetryCeilingMilliseconds)
+        let done = try awaitAsync("budget-done") { try await uploader.uploadDue() }
+        checkEqual(done.uploaded, 1, "the next pass uploads")
+        let probe = sender.uploaded().last.map { try? ImageCore.probe($0.bytes) } ?? nil
+        checkEqual(probe?.width, 16, "what went up is the rendered edit, not the original")
+    }
+
+    // MARK: a symlinked .photocull is refused, nothing outside is wiped
+
+    do {
+        let root = try tempLibrary("symlinked-state")
+        let outside = try tempLibrary("symlinked-state-target")
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let state = root.appendingPathComponent(".photocull")
+        try? FileManager.default.removeItem(at: state)
+        let victim = outside.appendingPathComponent("immich-tmp/keep.txt")
+        try FileManager.default.createDirectory(at: victim.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: victim)
+        try FileManager.default.createSymbolicLink(at: state, withDestinationURL: outside)
+        var refused = false
+        do {
+            _ = try ImmichUploader(root: root, origin: immichOrigin, sender: StubSender(),
+                                   mode: .dev, clock: TestClock().read)
+        } catch { refused = true }
+        check(refused, "an uploader refuses a .photocull that is a symlink")
+        check(FileManager.default.fileExists(atPath: victim.path),
+              "nothing outside the library was wiped")
+    }
+
+    // MARK: a second pass while one is in flight does nothing
+
+    do {
+        let root = try tempLibrary("reentrant")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "DSCF0030.JPG", bytes: baselineJPEG)
+        _ = try queue(root, [entry("DSCF0030", file: "DSCF0030.JPG")])
+        let sender = StubSender()
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: TestClock().read)
+        let inner = LockedBox<Int>(-1)
+        sender.onUpload = { _ in
+            let semaphore = DispatchSemaphore(value: 0)
+            Task {
+                let result = try? await uploader.uploadDue()
+                inner.update { $0 = result?.claimed ?? -2 }
+                semaphore.signal()
+            }
+            semaphore.wait()
+        }
+        let outer = try awaitAsync("reentrant") { try await uploader.uploadDue() }
+        checkEqual(outer.uploaded, 1, "the outer pass uploads the row")
+        checkEqual(inner.snapshot(), 0, "a pass started meanwhile claims nothing")
+        checkEqual(sender.uploaded().count, 1, "the row went up exactly once")
     }
 }

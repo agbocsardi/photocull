@@ -156,11 +156,11 @@ public actor ImmichUploader {
 
     /// How long an idle worker waits before looking at the queue again.
     static let pollIntervalMilliseconds: Int64 = 60_000
-    /// How many failed attempts a row gets at rendering its edit before the
-    /// archived JPG goes up instead (see the file comment). Counted with the
-    /// row's own `attempts`, so it is shared with upload failures: a row that
-    /// already failed twice and then cannot render falls back at once.
-    public static let renderFallbackAttempts: Int64 = 3
+    /// How many times a row's edit must fail to render before the archived
+    /// JPG goes up instead. Counted per row in this uploader's memory, apart
+    /// from upload failures, so network trouble never spends the edit's
+    /// budget; a restart only starts the count again (the edit is kept longer).
+    public static let renderFallbackAttempts = 3
 
     public let rootURL: URL
     /// The Immich origin this uploader was allowed to reach.
@@ -183,6 +183,11 @@ public actor ImmichUploader {
     private let clock: @Sendable () -> Int64
     private let log: @Sendable (String) -> Void
     private var worker: Task<Void, Never>?
+    /// True while a pass runs. The actor is reentrant across the upload's
+    /// await, so a second pass must not read the same pending row meanwhile.
+    private var passRunning = false
+    /// Render failures per queue row id (see `renderFallbackAttempts`).
+    private var renderFailures: [Int64: Int] = [:]
 
     /// Opens the queue of the library at `root` — its own `LibraryStore`
     /// connection, so the actor is one thread against the same WAL database the
@@ -212,6 +217,9 @@ public actor ImmichUploader {
         }
         let state = root.appendingPathComponent(".photocull", isDirectory: true)
         try ImmichRootLock.ensureDirectory(state)
+        // The work dir is wiped below: `.photocull` must be the library's own
+        // folder, never a symlink leading somewhere else.
+        try ImmichRootLock.requireRealDirectory(state)
         let lock = try ImmichRootLock(directory: state)
         let work = state.appendingPathComponent("immich-tmp", isDirectory: true)
         try ImmichRootLock.resetWorkDirectory(work)
@@ -236,35 +244,45 @@ public actor ImmichUploader {
     public func start() {
         guard worker == nil else { return }
         log("immich: uploading to \(origin.absoluteString) (\(mode))")
-        worker = Task { [weak self] in await self?.run() }
+        // `self` is held only for one pass at a time, so dropping the last
+        // reference ends the uploader (and releases the root lock) even
+        // without `stop()`.
+        worker = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let wait = await self?.runOnce() else { return }
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
+                } catch {
+                    return
+                }
+            }
+        }
     }
+
+    deinit { worker?.cancel() }
 
     /// Stops uploading. An in-flight transfer is cancelled and its row stays
     /// pending with the attempt count it had: nothing was claimed, so there is
     /// nothing to give back and the next `start()` (or host) picks it up at once.
     public func stop() async {
-        let active = worker
-        worker = nil
-        active?.cancel()
-        await active?.value
+        guard let active = worker else { return }
+        active.cancel()
+        // `worker` stays set until the old loop has exited, so a `start()`
+        // meanwhile is a no-op instead of a second loop.
+        await active.value
+        if worker == active { worker = nil }
     }
 
-    private func run() async {
-        while !Task.isCancelled {
-            do {
-                _ = try await uploadDue()
-            } catch is CancellationError {
-                return
-            } catch {
-                log("immich: pass failed: \(describe(error))")
-            }
-            let wait = nextWaitMilliseconds()
-            do {
-                try await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
-            } catch {
-                return
-            }
+    /// One pass; returns how long to sleep before the next.
+    private func runOnce() async -> Int64 {
+        do {
+            _ = try await uploadDue()
+        } catch is CancellationError {
+            return 0
+        } catch {
+            log("immich: pass failed: \(describe(error))")
         }
+        return nextWaitMilliseconds()
     }
 
     /// How long to sleep: until the earliest pending row is due, but never so
@@ -283,6 +301,9 @@ public actor ImmichUploader {
     @discardableResult
     public func uploadDue(limit: Int = 32) async throws -> PassResult {
         var result = PassResult()
+        guard !passRunning else { return result }
+        passRunning = true
+        defer { passRunning = false }
         var settled = Set<Int64>()
         while result.claimed < limit {
             try Task.checkCancellation()
@@ -350,6 +371,7 @@ public actor ImmichUploader {
                 filename = archived.lastPathComponent
             } catch {
                 let reason = describe(error)
+                renderFailures[row.id, default: 0] += 1
                 // A failed render is an ordinary failed attempt: the edit is
                 // still worth another try, whether the core refused it or the
                 // disk did. Only once the row has failed enough times do the
@@ -357,13 +379,13 @@ public actor ImmichUploader {
                 guard let attempt = try store.scheduleImmichRetry(
                     id: row.id, lastError: "cannot render the edit: \(reason)", now: clock())
                 else { return .unsettled }
-                guard attempt.attempts >= Self.renderFallbackAttempts else {
+                guard renderFailures[row.id, default: 0] >= Self.renderFallbackAttempts else {
                     let seconds = max(0, attempt.nextRetryAt - clock()) / 1000
                     log("immich: \(label): retrying in \(seconds)s to render the edit: \(reason)")
                     return .retrying
                 }
-                log("immich: \(label): the edit failed to render \(attempt.attempts) times "
-                    + "(\(reason)); uploading the archived JPG")
+                log("immich: \(label): the edit failed to render "
+                    + "\(renderFailures[row.id, default: 0]) times (\(reason)); uploading the archived JPG")
             }
         }
         do {
@@ -381,6 +403,7 @@ public actor ImmichUploader {
         }
         // Immich v3 answers an upload with `created`/`duplicate` and no asset id;
         // the column stays ready for the id a later client reports.
+        renderFailures[row.id] = nil
         guard try store.markImmichUploaded(id: row.id, assetID: nil) else {
             log("immich: \(label): uploaded, but the row was already settled")
             return .unsettled
@@ -523,6 +546,15 @@ private final class ImmichRootLock: @unchecked Sendable {
         }
     }
 
+    /// Refuses a path that is not a real directory (a symlink included).
+    static func requireRealDirectory(_ directory: URL) throws {
+        var st = stat()
+        guard lstat(directory.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw ImmichError.file("\(directory.path) is not a plain directory")
+        }
+    }
+
     /// Wipes `immich-tmp` and recreates it empty (mode 700): the folder is the
     /// lock holder's alone, so whatever a crash left there is disposable.
     static func resetWorkDirectory(_ work: URL) throws {
@@ -533,7 +565,7 @@ private final class ImmichRootLock: @unchecked Sendable {
     /// Takes `directory`'s uploader lock, or throws `Refusal.alreadyRunning`.
     init(directory: URL) throws {
         let path = directory.appendingPathComponent("immich.lock").path
-        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw ImmichError.file("cannot open \(path): \(String(cString: strerror(errno)))")
         }
