@@ -87,6 +87,7 @@ public final class CullEventBus: @unchecked Sendable {
 
     private let lock = NSLock()
     private var subscribers: [Int: AsyncStream<CullEvent>.Continuation] = [:]
+    private var observers: [Int: @Sendable (CullEvent) -> Void] = [:]
     private var nextID = 1
 
     public init() {}
@@ -95,8 +96,29 @@ public final class CullEventBus: @unchecked Sendable {
     public func publish(_ event: CullEvent) {
         lock.lock()
         let live = Array(subscribers.values)
+        let handlers = Array(observers.values)
         lock.unlock()
         for subscriber in live { subscriber.yield(event) }
+        for handler in handlers { handler(event) }
+    }
+
+    /// Calls `handler` synchronously on the publishing thread for every event,
+    /// with no buffer in between: for an in-process consumer that keeps its own
+    /// bounded queue (a `LibraryClient` change stream). `handler` must be quick
+    /// and never block. Returns a token for `removeObserver`.
+    public func observe(_ handler: @escaping @Sendable (CullEvent) -> Void) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = nextID
+        nextID += 1
+        observers[id] = handler
+        return id
+    }
+
+    public func removeObserver(_ id: Int) {
+        lock.lock()
+        observers[id] = nil
+        lock.unlock()
     }
 
     /// One client's event stream. The subscription ends — and is forgotten —
@@ -108,12 +130,7 @@ public final class CullEventBus: @unchecked Sendable {
         subscribe(bufferingPolicy: .bufferingNewest(Self.bufferSize))
     }
 
-    /// Same, with the subscriber's own buffer. An in-process consumer that raises
-    /// its own overflow signal (a `LibraryClient` change stream delivering
-    /// `.resync`) asks for `.unbounded`: a bus-sized buffer would drop changes
-    /// before that consumer could report them, and its own bounded queue is the
-    /// stage that decides. Such a consumer pumps without ever blocking, so
-    /// nothing piles up here.
+    /// Same, with the subscriber's own buffer.
     public func subscribe(
         bufferingPolicy: AsyncStream<CullEvent>.Continuation.BufferingPolicy
     ) -> AsyncStream<CullEvent> {

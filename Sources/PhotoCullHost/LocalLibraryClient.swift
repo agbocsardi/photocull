@@ -193,6 +193,9 @@ public struct LocalLibraryClient: LibraryClient {
 
     public func ingest(source: URL?,
                        progress: @escaping @Sendable (IngestProgress) -> Void) async throws -> IngestResult {
+        // Ingest writes into the inbox before any store is opened: re-run the
+        // gate first, like every store call does.
+        try requireSameRoots()
         // Copying a card is minutes of blocking I/O: it gets its own thread, not
         // a cooperative one.
         let result = try await Self.runBlocking {
@@ -275,19 +278,14 @@ public struct LocalLibraryClient: LibraryClient {
     public static let changeBufferLimit = 256
 
     public func changes() -> AsyncStream<LibraryChange> {
-        // The relay below is the bounded stage. The bus hop beneath it is
-        // unbounded on purpose: a bus-sized buffer would drop changes *before*
-        // the relay could report an overflow, and a silent gap is exactly what
-        // `.resync` exists to prevent. The relay pumps the bus without ever
-        // blocking, so nothing piles up there.
-        let upstream = events.subscribe(bufferingPolicy: .unbounded)
+        // The relay is the only buffer, and it is bounded: the bus calls it
+        // synchronously on the publishing thread, so nothing queues upstream of
+        // it, and past the limit the backlog collapses to one `.resync`.
         let relay = ChangeRelay(limit: Self.changeBufferLimit)
-        let task = Task {
-            for await event in upstream { relay.push(Self.change(from: event)) }
-            relay.finish()
-        }
+        let bus = events
+        let token = bus.observe { event in relay.push(Self.change(from: event)) }
         return AsyncStream(unfolding: { await relay.next() }, onCancel: {
-            task.cancel()
+            bus.removeObserver(token)
             relay.finish()
         })
     }
@@ -297,9 +295,21 @@ public struct LocalLibraryClient: LibraryClient {
     /// One store connection, closed again on the way out (a `LibraryStore` is not
     /// Sendable, so one call is one connection).
     private func withStore<T>(_ body: (LibraryStore) throws -> T) throws -> T {
+        try requireSameRoots()
         let store = try LibraryStore(root: root)
         defer { store.close() }
         return try body(store)
+    }
+
+    /// The gate, re-run on every use: a folder that was missing at init (judged
+    /// by its deepest existing ancestor) or was replaced since may now resolve
+    /// somewhere this mode must not open.
+    private func requireSameRoots() throws {
+        let roots = try LibraryMode.requireLibraryRoots(inbox: configuration.paths.inbox, mode: mode)
+        guard roots.root == root.path, roots.inbox == inbox.path else {
+            throw LibraryClientError.refusedRoot(
+                path: roots.inbox, reason: "the library folders changed since this client was opened")
+        }
     }
 
     /// Every inbox folder gets its session and one reconcile pass.

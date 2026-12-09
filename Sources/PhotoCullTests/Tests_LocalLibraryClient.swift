@@ -517,6 +517,30 @@ func suiteLocalLibraryClient() throws {
               "Settings reports the same refusal the client gives: \(reported)")
         check(!FileManager.default.fileExists(atPath: LibraryMode.devRoot + "/.photocull"),
               "neither the client nor validate created a store there")
+
+        // An inbox that was missing when the client opened and became a symlink
+        // out of the dev library afterwards is refused at the next use.
+        let later = scratch + "/later-inbox"
+        let lateCfg = PCConfig(paths: PathsConfig(inbox: later, archive: scratch + "/archive",
+                                                  dump: scratch + "/dump"),
+                               files: PCConfig.defaultConfig().files)
+        let client = try LocalLibraryClient(cfg: lateCfg, mode: .dev)
+        try fm.createSymbolicLink(atPath: later, withDestinationPath: realLike.path)
+        do {
+            _ = try await client.sessions()
+            check(false, "a client used an inbox that became a symlink out of the dev library")
+        } catch let error as LibraryClientError {
+            if case .refusedRoot = error { check(true, "the swapped inbox is refused at use") }
+            else { check(false, "unexpected error: \(error)") }
+        }
+        do {
+            _ = try await client.ingest(source: realLike, progress: { _ in })
+            check(false, "ingest wrote through a swapped inbox")
+        } catch let error as LibraryClientError {
+            if case .refusedRoot = error { check(true, "ingest re-checks the gate before copying") }
+            else { check(false, "unexpected error: \(error)") }
+        }
+        check(!fm.fileExists(atPath: scratch + "/.photocull"), "nothing was opened behind the swap")
     }
 
     // MARK: - an overflowed change stream says so instead of dropping
@@ -536,7 +560,9 @@ func suiteLocalLibraryClient() throws {
         for index in 0..<excess {
             bus.publish(.sessionUpdated(id: "s\(index)", rev: Int64(index)))
         }
-        try await Task.sleep(nanoseconds: 200_000_000)
+        // No wait: the relay is fed synchronously by publish, so the collapse has
+        // already happened — there is no buffer upstream of it to drain.
+        check(bus.subscriberCount == 0, "the client holds no buffered bus stream")
         let first = await nextChange(stream)
         checkEqual(first, .resync,
                    "past \(LocalLibraryClient.changeBufferLimit) unread changes the backlog is one .resync")
