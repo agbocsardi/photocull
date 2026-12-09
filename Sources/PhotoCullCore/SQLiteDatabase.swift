@@ -70,6 +70,12 @@ public final class SQLiteDatabase {
                       flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX)
     }
 
+    /// Opens an existing database read-only: no file is created and nothing is
+    /// written (no migration, no journal-mode switch).
+    public static func openReadOnly(path: String) throws -> SQLiteDatabase {
+        try SQLiteDatabase(path: path, flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX)
+    }
+
     public init(path: String, flags: Int32) throws {
         var db: OpaquePointer?
         let rc = sqlite3_open_v2(path, &db, flags, nil)

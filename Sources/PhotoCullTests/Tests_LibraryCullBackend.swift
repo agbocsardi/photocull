@@ -102,6 +102,17 @@ func suiteLibraryCullBackend() throws {
         check(photo.original?.hasPrefix("/api/sessions/\(older.id)/photos/DSCF0001/original?v=") == true,
               "a complete JPG gets an original URL")
         check(photo.stamps == nil, "an undecided photo has no stamps to report")
+        checkEqual(photo.jpgState ?? "", "complete", "the complete JPG slot is reported")
+        checkEqual(photo.rawState ?? "", "complete", "the complete RAW slot is reported")
+        check(photo.exif == nil, "no preview has been served yet, so no EXIF summary")
+
+        // §3.1: every declared file counts as verified and required.
+        checkEqual(sessions.first { $0.date == "2026-03-04" }?.verified, 2,
+                   "the JPG+RAW session verifies both files")
+        checkEqual(sessions.first { $0.date == "2026-03-04" }?.required, 2,
+                   "both files of that session are required")
+        checkEqual(sessions.first { $0.date == "2026-03-05" }?.verified, 1,
+                   "the JPG-only session verifies its one file")
 
         // A second pass reconciles again but writes nothing: the rev stands.
         let again = try await backend.sessionDetail(id: older.id)
@@ -109,6 +120,17 @@ func suiteLibraryCullBackend() throws {
         let listed = try await backend.listSessions()
         checkEqual(listed.first { $0.id == older.id }?.rev, detail.rev,
                    "listing does not bump rev either")
+
+        // A rejected photo's RAW is never sent, so it stops being required (the
+        // same rule the finalize refusal applies).
+        _ = try await backend.applyChanges(id: older.id, changes: [
+            SessionChange(stem: "DSCF0001", value: .decision(.reject),
+                          at: LibraryStore.nowMilliseconds()),
+        ])
+        let afterReject = try await backend.listSessions()
+            .first { $0.id == older.id }
+        checkEqual(afterReject?.verified, 2, "a reject does not unverify files that landed")
+        checkEqual(afterReject?.required, 1, "a rejected photo's RAW is no longer required")
 
         do {
             _ = try await backend.sessionDetail(id: "no-such-session")
@@ -307,6 +329,20 @@ func suiteLibraryCullBackend() throws {
         check(preview.etag?.contains("pending") == false, "a servable preview is not pending")
         let again = try await backend.preview(id: id, stem: "DSCF0050")
         checkEqual(again.etag, preview.etag, "the same source yields the same etag")
+
+        // §3.1: serving the preview filled the photo's EXIF summary once, from
+        // the same source bytes, and the detail now carries it.
+        let withExif = try await backend.sessionDetail(id: id)
+        let exifPhoto = withExif.photos.first { $0.stem == "DSCF0050" }!
+        checkEqual(exifPhoto.jpgState ?? "", "complete", "the JPG slot state is reported")
+        checkEqual(exifPhoto.rawState, nil, "a JPG-only stem has no rawState")
+        check(exifPhoto.exif != nil, "the preview fills the cached EXIF summary")
+        checkEqual(exifPhoto.exif?.pixelWidth, 32,
+                   "the summary is the core's, with the oriented width")
+        let rawPhoto = withExif.photos.first { $0.stem == "DSCF0051" }!
+        checkEqual(rawPhoto.jpgState, nil, "a RAW-only stem has no jpgState")
+        checkEqual(rawPhoto.rawState ?? "", "complete", "its RAW slot state is reported")
+        check(rawPhoto.exif == nil, "a stem with no preview yet has no EXIF summary")
 
         let original = try await backend.original(id: id, stem: "DSCF0050")
         checkEqual(original.fileURL?.lastPathComponent, "DSCF0050.JPG",

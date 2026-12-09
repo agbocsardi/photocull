@@ -42,21 +42,37 @@ Both **Local Mac mode** and **`photocull-serve`** run the exact same `LibrarySto
 
 ### 2.1 On-disk layout
 
+The one shared `LibraryStore` layout is `.photocull/`. A few derived/legacy
+folders still sit beside it; Slice 5 moves the preview cache under `.photocull/`
+and deletes the two legacy ones with the routes that write them (see that
+slice's TODO list). This block describes the layout that actually exists today:
+
 ```text
 <library root>/
-  inbox/<session-folder>/     # Plain JPG and RAW files ONLY (no .photocull.json)
-  archive/<YYYY-MM-DD>/       # Finalized keepers
-  trash/<YYYY-MM-DD>/         # Server rejects (Linux); Local Mac uses macOS Trash
-  dump/<YYYY-MM-DD>/          # Optional Mac-only JPG exports
+  inbox/<session-folder>/        # Plain JPG and RAW files ONLY (no .photocull.json)
+  archive/<folder>/              # Finalized keepers, keyed by the session's folder_name
+  trash/<folder>/                # Server rejects (Linux); Local Mac uses macOS Trash
+  dump/<YYYY-MM-DD>/             # Optional Mac-only JPG exports
+  .photocull-previews/<folder>/  # Disposable 2048 px sRGB preview cache (image-core)
+  .photocull-incoming/<date>/    # Legacy `/api/sync` upload staging; deleted with the routes
+  .photocull-finalized/<date>    # Legacy `/api/sync` finalized markers; deleted with the routes
   .photocull/
-    state.db                  # Single SQLite database (WAL mode, busy_timeout)
-    staging/                  # Temporary .part files while upload chunks stream in
-    previews/                 # Disposable 2048 px sRGB preview cache (image-core)
-    immich-tmp/               # Disposable render + multipart spool, wiped at every start
-    immich.lock               # flock: exactly one ImmichUploader per library root
+    state.db                     # Single SQLite database (WAL mode, busy_timeout)
+    staging/                     # Temporary .part files while upload chunks stream in
+    immich-tmp/                  # Disposable render + multipart spool, wiped at every start
+    immich.lock                  # flock: exactly one ImmichUploader per library root
 ```
 
-This replaces the previous six hidden dot-directories (`.photocull-incoming`, `.photocull-previews`, `.photocull-edits`, `.photocull-finalized`, `.photocull-immich`, and per-folder `.photocull.json`).
+`archive/` and `trash/` are keyed by the session's `folder_name`, not by a bare
+`YYYY-MM-DD`: two shoots on the same day never collide, and an upload-declared
+session keeps its opaque id as its folder. A legacy date-addressed session's
+folder name is a date, which is why the old folders keep the same shape.
+
+`.photocull-previews/` stays outside the inbox on purpose (the inbox must hold
+photos only, and every inbox subfolder is a session), and `.photocull-incoming/`
+plus `.photocull-finalized/` exist only for the Mac's `/api/sync` client. Moving
+them under `.photocull/` is a migration of live data for no functional gain, so
+it waits for the slice that deletes those routes instead.
 
 ### 2.2 SQLite packaging
 

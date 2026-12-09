@@ -23,6 +23,21 @@ public struct SessionCullCounts: Sendable, Equatable {
     public var undecided: Int { max(0, total - keep - reject) }
 }
 
+/// Per-file upload progress of one session (docs/ARCHITECTURE.md §3.1): how many
+/// declared files are `complete` and how many must still arrive.
+public struct SessionUploadProgress: Sendable, Equatable {
+    /// Declared files whose bytes are verified on the host.
+    public var verified: Int
+    /// Declared files that must arrive. A rejected photo's RAW is never sent, so
+    /// it is not required — the same rule the finalize refusal applies.
+    public var required: Int
+
+    public init(verified: Int, required: Int) {
+        self.verified = verified
+        self.required = required
+    }
+}
+
 extension LibraryStore {
     /// Every session's rollup in one pass, keyed by session id. A session with
     /// no photos is absent (the caller shows zeros).
@@ -50,6 +65,40 @@ extension LibraryStore {
                                                reject: Int(statement.int64(at: 3) ?? 0))
             }
             return counts
+        }
+    }
+
+    /// Every session's upload progress in one pass, keyed by session id. A
+    /// session with no photos is absent (the caller shows zeros).
+    public func uploadProgress() throws -> [String: SessionUploadProgress] {
+        try withDatabase { db in
+            // `verified` and `required` mirror `CoreFinalizer.refuseStillArriving`:
+            // a declared JPG must always arrive, a declared RAW only while its
+            // photo is not rejected.
+            let statement = try db.prepare("""
+                SELECT p.session_id,
+                       SUM(CASE WHEN p.jpg_name IS NOT NULL AND p.jpg_state = 'complete'
+                                THEN 1 ELSE 0 END)
+                     + SUM(CASE WHEN p.raw_name IS NOT NULL AND p.raw_state = 'complete'
+                                THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN p.jpg_name IS NOT NULL THEN 1 ELSE 0 END)
+                     + SUM(CASE WHEN p.raw_name IS NOT NULL
+                                 AND COALESCE(d.decision, 'undecided') <> 'reject'
+                                THEN 1 ELSE 0 END)
+                FROM photos p
+                LEFT JOIN decisions d
+                       ON d.session_id = p.session_id AND d.stem = p.stem
+                GROUP BY p.session_id
+                """)
+            var progress: [String: SessionUploadProgress] = [:]
+            while try statement.step() == .row {
+                guard let id = statement.text(at: 0) else {
+                    throw LibraryStoreError.invalidValue("unreadable upload progress row")
+                }
+                progress[id] = SessionUploadProgress(verified: Int(statement.int64(at: 1) ?? 0),
+                                                     required: Int(statement.int64(at: 2) ?? 0))
+            }
+            return progress
         }
     }
 }

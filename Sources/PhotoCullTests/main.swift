@@ -57,6 +57,9 @@ let allRunners: [(String, () throws -> Void)] = {
     // The Immich queue and live-sync routes, on a host assembled like
     // photocull-serve's (Slice 2e).
     runners.append(("ImmichRoutes", suiteImmichRoutes))
+    // The retired `.photocull-immich/` file queue: its leftover records are
+    // reported, and `--immich-requeue-archive-date` re-queues one date.
+    runners.append(("LegacyImmichQueue", suiteLegacyImmichQueue))
     return runners
 }()
 

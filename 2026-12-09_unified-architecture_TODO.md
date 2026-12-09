@@ -30,11 +30,11 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [x] End-to-end DEV validation of `photocull-serve` in `swift:6.2-noble` Docker container + `HOME-SERVER.md` update
 
 ## Slice 2 follow-ups (found by the e2e run)
-- [ ] `/api/health` `api: 2` — bump together with the Mac client's version guard (Slice 4)
-- [ ] Trash retention: sweep upload-declared session folders (`trash/<session-id>/`), not only `trash/<YYYY-MM-DD>/` — needs a retention rule
-- [ ] Session list/detail: per-file upload state (`verified`/`required`, `jpgState`/`rawState`) and the EXIF summary (§3.1)
-- [ ] Move previews and legacy staging under `.photocull/` (§2.1) or fix §2.1
-- [ ] Legacy `.photocull-immich/` file queue: import or confirm none on the owner's server
+- [x] `/api/health` `api: 2` — and the Mac's legacy `SyncClient` accepts `api >= 1` while it still uses the `/api/sync` routes
+- [x] Trash retention: also sweep the `trash/<folder_name>/` of a finalized session in `state.db` (never an open session's or an unknown name), same cutoff and symlink refusals
+- [x] Session list/detail: per-file upload state (`verified`/`required`, `jpgState`/`rawState`) and the cached EXIF summary (§3.1), filled lazily when a preview is served
+- [x] Move previews and legacy staging under `.photocull/` (§2.1) or fix §2.1 — fixed §2.1 to the real layout; the move moves to Slice 5
+- [x] Legacy `.photocull-immich/` file queue: never auto-imported; startup warns per leftover date and `--immich-requeue-archive-date` re-queues one date explicitly
 
 ## Slice 3 — Local Mac on `LibraryStore` + `LibraryClient` protocol
 - [ ] Define `LibraryClient` protocol in `PhotoCullApp` (sessions list, session detail, preview/original image access, decision/edit writes, ingest, finalize, live change stream)
@@ -60,9 +60,18 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [ ] Update `pwa/` for API v2 (`session_id`, EXIF display, SSE live updates, `recovering` state handling)
 - [ ] Delete legacy code: `SyncStore.swift`, `SyncLedger.swift`, `SyncClient.swift`, `DecisionSync.swift`, `ServerSync.swift`, `ImmichArchive.swift`, `ImmichUpload.swift`, `SessionStore.swift`, and obsolete `2026-11-20_remote-cull_TODO.md`
 - [ ] Update `README.md`, `docs/CORE-SPEC.md`, `docs/HOME-SERVER.md`, and `docs/REMOTE-CULL.md`
+- [ ] Consolidate the derived/legacy dot-folders under `.photocull/` once `/api/sync` is gone: `.photocull-previews/` → `.photocull/previews/`, and remove `.photocull-incoming/` + `.photocull-finalized/` with the routes that write them (docs/ARCHITECTURE.md §2.1 describes today's layout until then)
 - [ ] Run full verification: `scripts/check-all.sh --with-fixture-startup`, pinned Linux Docker build, and real-data isolation check
 
 ## Log
+
+### 2026-12-09 (Slice 2 follow-ups)
+- `/api/health` reports `api: 2` (`HealthResponse`'s default) while the legacy `/api/sync` routes stay registered for the Mac's `SyncClient`, whose guard now accepts any `api >= 1` and still keys on `upload` for whether those routes exist. The PWA never gated on `api`; `HOME-SERVER.md` §7/§9 and `REMOTE-CULL.md` §health say `2`.
+- Trash retention (`PhotoCullHost/TrashRetention.swift`, moved out of `PhotoCullServe` so the suite can reach it) sweeps the legacy `trash/<YYYY-MM-DD>/` folders **and** `trash/<folder_name>/` for a finalized session in `state.db`, with the same mtime cutoff, the same symlink refusals, and a read-only store open that never creates `state.db`. An open session's folder and an unknown name are never touched.
+- §3.1 on the session routes: `GET /api/sessions` items carry optional `verified`/`required` from a new one-pass `LibraryStore.uploadProgress()` rollup (a rejected photo's RAW is not required, matching `CoreFinalizer.refuseStillArriving`); `GET /api/sessions/{id}` photos carry optional `jpgState`/`rawState` (absent when the slot does not exist) and the decoded `exif_json` as `exif`. `photos.exif_json` is filled lazily by `GET …/preview` for a NULL row whose source has landed, with `ImageCore.exif` over the same bytes (`PhotoExifCache` + `LibraryStore.setPhotoExif`); a failure leaves it NULL.
+- `docs/ARCHITECTURE.md` §2.1 now describes the real layout (`.photocull-previews/`, the legacy `.photocull-incoming/`/`.photocull-finalized/`, `archive/<folder>`, `trash/<folder>`, `.photocull/{state.db,staging,immich-tmp,immich.lock}`); consolidating the dot-folders moved to Slice 5's list instead of a risky data migration now.
+- The retired `.photocull-immich/` queue is never auto-imported (its worker uploaded every file under `archive/<date>/`, so a blind import can duplicate a shoot). With Immich configured, startup logs one warning per leftover `pending/`/`failed/` date record with the exact repair, and the new one-shot `--immich-requeue-archive-date YYYY-MM-DD` enqueues `archive/<date>/`'s JPGs/RAWs as `pending` rows (uppercased stem as `deviceAssetId`, mtime as capture time, synthetic session `legacy-<date>`) and exits. `importPendingImmichRows` is `INSERT OR IGNORE`, so it is idempotent and never wakes a settled row.
+- Tests: `LibraryCullBackend` (+verified/required, slot states, lazy EXIF), `UploadRoutes` (+`api: 2`, list progress, detail slot states), `CoreFinalizer` (+trash retention: date folder, finalized session, open session, unknown name, symlink, no `state.db` creation), and the new `LegacyImmichQueue` suite (records, warnings, requeue, idempotence, refusals).
 
 ### 2026-12-09 (Slice 2b review fixes)
 - Slice 2b's reviews, resolved by removing machinery rather than adding it. A second reviewer found the lease design still broken: nothing renewed a 30-minute lease, so a slow render+upload could be claimed (and uploaded) again; the startup sweep raced its own `worker-<uuid>` creation; lease timestamps are not unique ownership tokens (a clock going back, or a retry time equal to the old lease); and every `ImageCoreError` — including `PC_INTERNAL` and a decode from a temporarily truncated read — was treated as permanent, silently dropping the edit.

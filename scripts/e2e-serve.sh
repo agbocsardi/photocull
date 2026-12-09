@@ -116,6 +116,12 @@ cleanup() {
         # A build can leave its result untagged as well; remove it by id.
         if [[ -n $BUILT_IMAGE_ID ]] && podman image exists "$BUILT_IMAGE_ID" >/dev/null 2>&1; then
             podman rmi -f "$BUILT_IMAGE_ID" >/dev/null 2>&1 && printf '   removed image %s\n' "$BUILT_IMAGE_ID"
+        fi        # Untagged images this run's build left (its build stage), by id.
+        if [[ -f $WORK/images-before ]]; then
+            podman images -q --no-trunc --filter dangling=true | sort -u \
+                | comm -13 "$WORK/images-before" - | while read -r id; do
+                    podman rmi "$id" >/dev/null 2>&1 && printf '   removed build-stage image %s\n' "${id:7:12}"
+                done
         fi
     fi
     if [[ $STARTED_MACHINE -eq 1 ]]; then
@@ -271,6 +277,9 @@ if [[ $KEEP_IMAGE -eq 1 ]]; then
     podman image exists "$IMAGE" || die "E2E_IMAGE=$IMAGE does not exist"
     note "reusing $IMAGE (E2E_IMAGE set: no build, no removal)"
 else
+    # The multi-stage build leaves its ~6 GB build stage as an untagged image;
+    # record which images existed so cleanup removes only what this run made.
+    podman images -q --no-trunc | sort -u > "$WORK/images-before"
     if ! alarm "$BUILD_TIMEOUT" podman build -f "$ROOT/deploy/Dockerfile" -t "$IMAGE" "$ROOT" \
             > "$WORK/build.log" 2>&1; then
         tail -40 "$WORK/build.log" >&2
@@ -341,15 +350,9 @@ _curl "$BASE/api/health"
 expect_code 401 "health without a token"
 api_get /api/health
 expect_code 200 "health with the token"
-expect_jq '(.ok == true) and (.upload == true) and (.mode == "dev") and (.finalize == true)' \
-    "ok, upload and finalize are advertised, mode is dev"
+expect_jq '(.ok == true) and (.api == 2) and (.upload == true) and (.mode == "dev") and (.finalize == true)' \
+    "ok, api 2, upload and finalize are advertised, mode is dev"
 expect_jq 'has("immich") | not' "no immich field without the hand-off"
-API_VERSION=$(jqr '.api')
-if [[ $API_VERSION == 2 ]]; then
-    ok "health reports api 2 (docs/ARCHITECTURE.md §3.1)"
-else
-    note "health reports api $API_VERSION; docs/ARCHITECTURE.md §3.1 specifies 2 (see the run report)"
-fi
 
 # MARK: - v2 upload
 
@@ -402,6 +405,8 @@ step "GET /api/sessions and /api/sessions/{id}"
 api_get /api/sessions
 expect_code 200 "session list"
 expect_jq "[.sessions[] | select(.id == \"$SID\")] | length == 1" "the session is listed"
+expect_jq "[.sessions[] | select(.id == \"$SID\")][0] | .verified == 4 and .required == 5" \
+    "the list reports 4 of 5 declared files verified (§3.1)"
 LIST_TOTAL=$(jqr ".sessions[] | select(.id == \"$SID\") | .total")
 expect_equal "$LIST_TOTAL" "3" "the listed session has 3 photos"
 api_get "/api/sessions/$SID"
@@ -412,6 +417,9 @@ expect_jq '([.photos[] | select(.stem == "DSCF0001")][0] | .hasRaw == true and (
           ([.photos[] | select(.stem == "DSCF0002")][0] | .hasRaw == true and (.original != null)) and
           ([.photos[] | select(.stem == "DSCF0003")][0] | .hasRaw == false and (.original == null))' \
     "the two complete JPGs have an original URL; the missing one has none"
+expect_jq '([.photos[] | select(.stem == "DSCF0001")][0] | .jpgState == "complete" and .rawState == "complete") and
+          ([.photos[] | select(.stem == "DSCF0003")][0] | .jpgState == "missing" and (has("rawState") | not))' \
+    "each declared slot reports its upload state (§3.1)"
 
 step "GET .../photos/{stem}/preview with ETag and 304"
 api_get "/api/sessions/$SID/photos/DSCF0001/preview"
@@ -470,6 +478,9 @@ expect_jq '([.photos[] | select(.stem == "DSCF0001")][0].decision == "keep") and
     "the response carries the authoritative decisions"
 wait_for 10 "$WORK/sse.txt" "event: session_updated" "SSE delivered session_updated"
 wait_for 10 "$WORK/sse.txt" "$SID" "the SSE event names the session"
+api_get /api/sessions
+expect_jq "[.sessions[] | select(.id == \"$SID\")][0] | .verified == 4 and .required == 4" \
+    "a rejected photo's RAW is not required (4 of the 4 required files verified)"
 
 # MARK: - Finalize while a file is still missing
 

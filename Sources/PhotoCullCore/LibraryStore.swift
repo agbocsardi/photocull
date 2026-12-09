@@ -694,6 +694,37 @@ public final class LibraryStore {
         return records
     }
 
+    /// Caches the EXIF summary the API derived from bytes it was already serving
+    /// (docs/ARCHITECTURE.md §3.1). This is a derived cache, not cull state: it
+    /// never bumps `rev`, never overwrites what is stored, and needs no status
+    /// check — it only describes a file that has already landed.
+    /// `source` is the row the EXIF was read for: the update applies only while
+    /// the row still names the same files with the same size and mtime, so a
+    /// summary of bytes a reconcile has since replaced is never cached.
+    public func setPhotoExif(sessionID: String, stem: String, json: String,
+                             source: PhotoRecord) throws {
+        try withDatabase { db in
+            let statement = try db.prepare("""
+                UPDATE photos SET exif_json = :json
+                WHERE session_id = :session AND stem = :stem AND exif_json IS NULL
+                  AND jpg_name IS :jpg_name AND jpg_size IS :jpg_size AND jpg_mtime_ns IS :jpg_mtime
+                  AND raw_name IS :raw_name AND raw_size IS :raw_size AND raw_mtime_ns IS :raw_mtime
+                """)
+            try bindOptionalText(statement, source.jpgName, named: ":jpg_name")
+            try bindOptionalInt64(statement, source.jpgSize, named: ":jpg_size")
+            try bindOptionalInt64(statement, source.jpgMTimeNS, named: ":jpg_mtime")
+            try bindOptionalText(statement, source.rawName, named: ":raw_name")
+            try bindOptionalInt64(statement, source.rawSize, named: ":raw_size")
+            try bindOptionalInt64(statement, source.rawMTimeNS, named: ":raw_mtime")
+            try statement.bindText(json, named: ":json")
+            try statement.bindText(sessionID, named: ":session")
+            try statement.bindText(stem.uppercased(), named: ":stem")
+            guard try statement.step() == .done else {
+                throw LibraryStoreError.invalidValue("photo exif update returned a row")
+            }
+        }
+    }
+
     // MARK: Decisions (per-field LWW)
 
     /// Merges a batch of edits into a session, one field at a time.

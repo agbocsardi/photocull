@@ -197,6 +197,49 @@ extension LibraryStore {
         }
     }
 
+    // MARK: - Importing a date on request
+
+    /// Adds `entries` to the queue as `pending` rows for `sessionID`, and returns
+    /// how many were new. The explicit `--immich-requeue-archive-date` repair uses
+    /// this to re-queue an archived date the retired file queue had dropped
+    /// (docs/HOME-SERVER.md §10).
+    ///
+    /// Idempotent: `(session_id, stem, kind)` is the queue's own key, and an
+    /// existing row — `pending`, `done` or `failed` — is left exactly as it is,
+    /// so re-running the command can never resurrect a settled upload or
+    /// duplicate work. Nothing is derived from the archive here; the caller
+    /// built the entries from the files it listed.
+    @discardableResult
+    public func importPendingImmichRows(sessionID: String, date: String,
+                                        entries: [ImmichQueueEntry]) throws -> Int {
+        for entry in entries where entry.stem.isEmpty || entry.archivePath.isEmpty {
+            throw LibraryStoreError.invalidValue("queue entry needs a stem and archive path")
+        }
+        return try withDatabase(immediate: true) { db in
+            var inserted = 0
+            for entry in entries {
+                let insert = try db.prepare("""
+                    INSERT OR IGNORE INTO immich_queue
+                        (session_id, date, stem, kind, archive_path, capture_mtime,
+                         edit_json, status, attempts, next_retry_at)
+                    VALUES (:session, :date, :stem, :kind, :path, :mtime,
+                            NULL, 'pending', 0, 0)
+                    """)
+                try insert.bindText(sessionID, named: ":session")
+                try insert.bindText(date, named: ":date")
+                try insert.bindText(entry.stem.uppercased(), named: ":stem")
+                try insert.bindText(entry.kind.rawValue, named: ":kind")
+                try insert.bindText(entry.archivePath, named: ":path")
+                try insert.bindInt64(entry.captureMTime, named: ":mtime")
+                guard try insert.step() == .done else {
+                    throw LibraryStoreError.invalidValue("queue import returned a row")
+                }
+                inserted += Int(db.changes)
+            }
+            return inserted
+        }
+    }
+
     // MARK: - Reading the next row
 
     /// The next row to upload: pending and due, oldest retry time first.

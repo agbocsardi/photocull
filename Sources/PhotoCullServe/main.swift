@@ -81,11 +81,11 @@ func run(_ options: ServeOptions) async throws {
     // `immich` field appears in health, and `/api/immich/*` does not exist.
     // One uploader per library root.
     //
-    // No migration of the retired file queue (`<data root>/.photocull-immich/`,
-    // one record per date) is attempted: this host layout never ran against an
-    // owner's real library, so there is no legacy queue to import. A first run
-    // simply starts with an empty `immich_queue`, and a date that the old
-    // hand-off had queued is not re-uploaded by itself.
+    // The retired file queue (`<data root>/.photocull-immich/`, one record per
+    // date) is never imported automatically: its worker uploaded every original
+    // under `archive/<date>/`, which can include a session that already reached
+    // Immich. A leftover record is reported here instead, with the explicit
+    // `--immich-requeue-archive-date` repair to run.
     let uploader: ImmichUploader?
     if let immich {
         do {
@@ -97,6 +97,7 @@ func run(_ options: ServeOptions) async throws {
             throw StartupError("could not start Immich uploads: \(error)")
         }
         log("immich uploads to \(immich.origin.absoluteString)")
+        LegacyImmichQueue.warnAboutRecords(cfg: library.cfg, mode: library.mode, log: log)
         if let counts = try? await uploader?.immichStatus() {
             log("immich queue: \(counts.pending) pending, \(counts.failed) failed")
         }
@@ -161,6 +162,15 @@ do {
     let options = try ServeOptions.parse(CommandLine.arguments)
     if options.help {
         print(ServeOptions.usage)
+        exit(0)
+    }
+    // §10: a one-shot repair, never a mode of the listener. It writes queue rows
+    // for an archived date and exits before any token, PWA or listener exists.
+    if let date = options.immichRequeueDate {
+        let library = try ServeGate.resolve(options)
+        log("mode \(library.mode == .real ? "REAL" : "DEV")")
+        log("data root \(library.root)")
+        _ = try LegacyImmichQueue.requeueArchiveDate(cfg: library.cfg, date: date, log: log)
         exit(0)
     }
     try await run(options)

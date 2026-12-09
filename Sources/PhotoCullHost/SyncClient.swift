@@ -31,7 +31,14 @@ public struct SyncClient: Sendable {
         defer { session.finishTasksAndInvalidate() }
         guard LibraryMode.current == mode else { throw Issue("The library mode changed.") }
         let health: HealthResponse = try await decode(["api", "health"])
-        guard health.ok, health.api == 1, health.upload else { throw Issue("This host does not accept uploads.") }
+        // The host now serves API v2 (docs/ARCHITECTURE.md §3.1), but the legacy
+        // date-addressed `/api/sync` routes this 30 s pass uses are still
+        // registered until Slice 5 removes them. `upload` is what actually says
+        // whether those routes exist, so only accept a host that has them; the
+        // generation number must merely be one this client knows.
+        guard health.ok, health.api >= 1, health.upload else {
+            throw Issue("This host does not accept uploads.")
+        }
         guard health.mode == (mode == .dev ? "dev" : "real") else {
             throw Issue("Library mode mismatch: the server is \(health.mode); no photos were sent.")
         }
