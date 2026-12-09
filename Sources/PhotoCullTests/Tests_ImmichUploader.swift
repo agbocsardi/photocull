@@ -29,8 +29,9 @@ private let baselineJPEG = Data(base64Encoded: """
 
 private let queueDate = "2024-05-03"
 private let queueSession = "session-1"
-/// Fixed clock for the backoff checks: 2024-05-03T00:00:00Z.
+/// Fixed clock for the queue and backoff checks: 2024-05-03T00:00:00Z.
 private let queueNow: Int64 = 1_714_694_400_000
+private let immichOrigin = URL(string: "http://127.0.0.1:2283")!
 
 // MARK: - Fixtures
 
@@ -77,9 +78,45 @@ private func row(_ store: LibraryStore, _ stem: String) throws -> ImmichQueueRec
     try store.immichQueue(sessionID: queueSession).first { $0.stem == stem.uppercased() }
 }
 
-private func tempRootEntries(_ root: URL) throws -> [String] {
-    let path = root.appendingPathComponent(".photocull/immich-tmp").path
-    return (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+/// `<root>/.photocull/immich-tmp`, where each uploader keeps its own folder.
+private func spoolRoot(_ root: URL) -> URL {
+    root.appendingPathComponent(".photocull/immich-tmp", isDirectory: true)
+}
+
+/// Every disposable entry under `immich-tmp`, wherever it sits: the per-uploader
+/// folders stay, but a render or a multipart spool left behind is always a leak.
+private func disposableEntries(_ root: URL) -> [String] {
+    guard let walker = FileManager.default.enumerator(atPath: spoolRoot(root).path) else {
+        return []
+    }
+    var found: [String] = []
+    for case let entry as String in walker {
+        let name = URL(fileURLWithPath: entry).lastPathComponent
+        if name.hasPrefix("render-") || name.hasPrefix("photocull-immich-")
+            || name.hasSuffix("-edit.jpg") {
+            found.append(entry)
+        }
+    }
+    return found
+}
+
+/// A clock the test moves by hand: the queue's backoff has to run from the
+/// moment of the failure, and a test cannot wait for a real one to pass.
+private final class TestClock: @unchecked Sendable {
+    private let box = LockedBox<Int64>(queueNow)
+
+    var now: Int64 {
+        get { box.snapshot() }
+        set { box.update { $0 = newValue } }
+    }
+
+    func advance(_ milliseconds: Int64) { box.update { $0 += milliseconds } }
+
+    /// The reading function an uploader takes.
+    var read: @Sendable () -> Int64 {
+        let box = self.box
+        return { box.snapshot() }
+    }
 }
 
 // MARK: - A stub client
@@ -100,7 +137,8 @@ private final class StubSender: ImmichAssetSender, @unchecked Sendable {
     private var calls: [Call] = []
     private var queuedErrors: [Error] = []
     private var stemErrors: [String: Error] = [:]
-    /// Called before recording, so a test can hold an upload in flight.
+    /// Called before recording, so a test can hold an upload in flight or move
+    /// the clock while it is happening.
     var onUpload: (@Sendable (String) -> Void)?
 
     func enqueue(_ errors: [Error]) {
@@ -163,6 +201,8 @@ private func awaitAsync<T: Sendable>(_ tag: String,
 // MARK: - The queue's store operations
 
 func suiteImmichQueue() throws {
+    let lease = LibraryStore.immichClaimLeaseMilliseconds
+
     // MARK: claim
 
     do {
@@ -173,25 +213,23 @@ func suiteImmichQueue() throws {
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(pending: 2),
                    "finalize enqueues two pending rows")
 
-        let claimed = try store.claimImmichRows(now: queueNow, limit: 1)
-        checkEqual(claimed.count, 1, "a claim takes at most `limit` rows")
-        checkEqual(claimed.first?.stem, "A", "oldest row (by id) first")
-        checkEqual(claimed.first?.attempts, 1, "a claim charges one attempt")
-        checkEqual(claimed.first?.status, .pending, "a claimed row is still pending")
-        checkEqual(claimed.first?.nextRetryAt,
-                   queueNow + LibraryStore.immichClaimLeaseMilliseconds,
+        let claimed = try store.claimImmichRow(now: queueNow)
+        checkEqual(claimed?.stem, "A", "the oldest row is claimed first")
+        checkEqual(claimed?.attempts, 1, "a claim charges one attempt")
+        checkEqual(claimed?.status, .pending, "a claimed row is still pending")
+        checkEqual(claimed?.nextRetryAt, queueNow + lease,
                    "a claim writes the lease into next_retry_at")
 
-        let again = try store.claimImmichRows(now: queueNow, limit: 10)
-        checkEqual(again.map(\.stem), ["B"], "a second claim skips the leased row")
-        checkEqual(try store.claimImmichRows(now: queueNow + 1, limit: 10).count, 0,
-                   "nothing is claimable while both rows are leased")
+        let again = try store.claimImmichRow(now: queueNow)
+        checkEqual(again?.stem, "B", "one row per claim: the next claim takes the next row")
+        check(try store.claimImmichRow(now: queueNow) == nil,
+              "nothing is claimable while both rows are leased")
 
         // A lease expires: the row comes back on its own, so a crashed uploader
         // costs a delay, not a photo.
-        let later = queueNow + LibraryStore.immichClaimLeaseMilliseconds + 1
-        checkEqual(try store.claimImmichRows(now: later, limit: 10).map(\.stem), ["A", "B"],
-                   "rows become claimable again when their lease runs out")
+        let later = queueNow + lease + 1
+        checkEqual(try store.claimImmichRow(now: later)?.stem, "A",
+                   "a row becomes claimable again when its lease runs out")
         checkEqual(try row(store, "A")?.attempts, 2, "the retry charges a second attempt")
     }
 
@@ -203,24 +241,23 @@ func suiteImmichQueue() throws {
         let writer = try queue(root, [entry("A", file: "A.JPG"), entry("B", file: "B.JPG")])
         let other = try LibraryStore(root: root)
 
-        let first = try writer.claimImmichRows(now: queueNow, limit: 5, lease: 1)
-        let second = try other.claimImmichRows(now: queueNow, limit: 5)
-        checkEqual(first.count, 2, "the first connection claims both rows")
-        checkEqual(second.count, 0, "a second connection claims none of them")
-        checkEqual(Set(first.map(\.id)).intersection(second.map(\.id)), [],
-                   "no row is claimed twice")
+        let first = try writer.claimImmichRow(now: queueNow)
+        let second = try other.claimImmichRow(now: queueNow)
+        checkEqual(first?.stem, "A", "the first connection claims the first row")
+        checkEqual(second?.stem, "B", "a second connection takes a different row")
+        check(first?.id != second?.id, "no row is claimed twice")
+        check(try other.claimImmichRow(now: queueNow) == nil,
+              "a leased row is not taken before its lease ends")
         checkEqual(try pendingRows(writer), 2, "both rows are still pending")
 
         // A lease expires: another connection can take over. The row is still
         // pending throughout, so nothing is lost to a dead uploader.
-        checkEqual(try other.claimImmichRows(now: queueNow, limit: 1).count, 0,
-                   "a row is not taken before its lease ends")
-        let taken = try other.claimImmichRows(now: queueNow + 1, limit: 1, lease: 1)
-        checkEqual(taken.count, 1, "an expired lease is claimable by another connection")
-        checkEqual(taken.first?.attempts, 2, "the takeover charges its own attempt")
+        let taken = try other.claimImmichRow(now: queueNow + lease + 1)
+        checkEqual(taken?.stem, "A", "an expired lease is claimable by another connection")
+        checkEqual(taken?.attempts, 2, "the takeover charges its own attempt")
 
         var zeroLeaseRefused = false
-        do { _ = try writer.claimImmichRows(now: queueNow, limit: 1, lease: 0) }
+        do { _ = try writer.claimImmichRow(now: queueNow, lease: 0) }
         catch { zeroLeaseRefused = true }
         check(zeroLeaseRefused, "a claim without a lease is refused")
     }
@@ -232,18 +269,20 @@ func suiteImmichQueue() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try queue(root, [entry("A", file: "A.JPG"), entry("B", file: "B.JPG"),
                                      entry("C", file: "C.JPG")])
-        let claimed = try store.claimImmichRows(now: queueNow, limit: 3)
-        checkEqual(claimed.count, 3, "three rows claimed")
+        let a = try store.claimImmichRow(now: queueNow)!
+        let b = try store.claimImmichRow(now: queueNow)!
+        let c = try store.claimImmichRow(now: queueNow)!
+        checkEqual([a.stem, b.stem, c.stem], ["A", "B", "C"], "three rows claimed in order")
 
-        check(try store.markImmichUploaded(id: claimed[0].id, assetID: "asset-1"),
+        check(try store.markImmichUploaded(id: a.id, lease: a.nextRetryAt, assetID: "asset-1"),
               "a claimed row can be marked uploaded")
         let done = try row(store, "A")
         checkEqual(done?.status, .done, "the row is done")
         checkEqual(done?.immichAssetID, "asset-1", "the Immich asset id is recorded")
-        check(!(try store.markImmichUploaded(id: claimed[0].id)),
+        check(!(try store.markImmichUploaded(id: a.id, lease: a.nextRetryAt)),
               "marking a settled row uploaded again is a no-op")
 
-        check(try store.markImmichFailedPermanently(id: claimed[1].id, lastError: "gone"),
+        check(try store.markImmichFailedPermanently(id: b.id, lease: b.nextRetryAt, lastError: "gone"),
               "a claimed row can be marked failed")
         let failed = try row(store, "B")
         checkEqual(failed?.status, .failed, "the row is failed")
@@ -252,13 +291,12 @@ func suiteImmichQueue() throws {
 
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(pending: 1, done: 1, failed: 1),
                    "counts follow the three states")
-        checkEqual(try store.nextImmichRetryAt(),
-                   queueNow + LibraryStore.immichClaimLeaseMilliseconds,
+        checkEqual(try store.nextImmichRetryAt(), queueNow + lease,
                    "only the pending row's retry time counts")
 
         // Long errors are clipped: `last_error` is a diagnostic, not a log.
         let long = String(repeating: "x", count: 900)
-        check(try store.markImmichFailedPermanently(id: claimed[2].id, lastError: long),
+        check(try store.markImmichFailedPermanently(id: c.id, lease: c.nextRetryAt, lastError: long),
               "a row can fail with a long reason")
         checkEqual(try row(store, "C")?.lastError?.count, LibraryStore.immichLastErrorLimit,
                    "last_error is clipped to its limit")
@@ -272,8 +310,45 @@ func suiteImmichQueue() throws {
         checkEqual(try row(store, "B")?.lastError, "gone",
                    "the previous reason survives until the row succeeds")
         checkEqual(try store.retryFailedImmichRows(), 0, "retrying with nothing failed is a no-op")
-        checkEqual(try store.claimImmichRows(now: queueNow + 5, limit: 10).count, 2,
-                   "the two requeued rows are claimable again")
+        check(try store.claimImmichRow(now: queueNow + 5) != nil
+              && (try store.claimImmichRow(now: queueNow + 5) != nil),
+              "the two requeued rows are claimable again")
+    }
+
+    // MARK: a settle from an expired claim writes nothing
+
+    do {
+        let root = try tempLibrary("stale-claim")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try queue(root, [entry("A", file: "A.JPG")])
+        let mine = try store.claimImmichRow(now: queueNow)!
+        let takeover = queueNow + lease + 1
+        let theirs = try store.claimImmichRow(now: takeover)!
+        checkEqual(theirs.id, mine.id, "the expired row is claimed again")
+        check(theirs.nextRetryAt != mine.nextRetryAt, "the takeover writes a new lease token")
+
+        // The first worker wakes up late: none of its settles may touch the row
+        // the second worker now owns.
+        check(!(try store.markImmichUploaded(id: mine.id, lease: mine.nextRetryAt)),
+              "the old worker cannot mark the row uploaded")
+        check(!(try store.markImmichFailedPermanently(id: mine.id, lease: mine.nextRetryAt,
+                                                      lastError: "old")),
+              "the old worker cannot fail the row")
+        check(try store.scheduleImmichRetry(id: mine.id, lease: mine.nextRetryAt,
+                                            lastError: "old", now: takeover) == nil,
+              "the old worker cannot reschedule the row")
+        check(!(try store.releaseImmichClaim(id: mine.id, lease: mine.nextRetryAt, now: takeover)),
+              "the old worker cannot release the row")
+
+        let settled = try row(store, "A")
+        checkEqual(settled?.status, .pending, "the new owner's row is still pending")
+        checkEqual(settled?.nextRetryAt, theirs.nextRetryAt, "the new lease is untouched")
+        checkEqual(settled?.lastError, nil, "the old worker recorded nothing")
+        checkEqual(settled?.attempts, 2, "and refunded no attempt it does not own")
+
+        check(try store.markImmichUploaded(id: theirs.id, lease: theirs.nextRetryAt),
+              "the owner of the live lease can settle the row")
+        checkEqual(try row(store, "A")?.status, .done, "the row is done for that owner")
     }
 
     // MARK: backoff and release
@@ -290,30 +365,67 @@ func suiteImmichQueue() throws {
         checkEqual(LibraryStore.immichRetryDelay(attempts: 0), 60_000, "a fresh row waits 1 min")
 
         let store = try queue(root, [entry("A", file: "A.JPG")])
-        let claimed = try store.claimImmichRows(now: queueNow, limit: 1)
-        let at = try store.scheduleImmichRetry(id: claimed[0].id, lastError: "timed out", now: queueNow)
+        let claimed = try store.claimImmichRow(now: queueNow)!
+        let at = try store.scheduleImmichRetry(id: claimed.id, lease: claimed.nextRetryAt,
+                                               lastError: "timed out", now: queueNow)
         checkEqual(at, queueNow + 60_000, "a retry is scheduled 1 min out")
         checkEqual(try row(store, "A")?.status, .pending, "a retried row stays pending")
         checkEqual(try row(store, "A")?.lastError, "timed out", "the reason is recorded")
-        checkEqual(try store.claimImmichRows(now: queueNow + 59_999, limit: 1).count, 0,
-                   "a scheduled retry is not due a millisecond early")
-        let second = try store.claimImmichRows(now: queueNow + 60_000, limit: 1)
-        checkEqual(second.count, 1, "a scheduled retry is due at its time")
-        checkEqual(try store.scheduleImmichRetry(id: second[0].id, lastError: "again", now: queueNow),
-                   queueNow + 120_000, "the next failure doubles the delay")
+        check(try store.claimImmichRow(now: queueNow + 59_999) == nil,
+              "a scheduled retry is not due a millisecond early")
+        // Rescheduling settled that claim: its lease is gone, so a second settle
+        // with it must not move the retry time it already wrote.
+        check(try store.scheduleImmichRetry(id: claimed.id, lease: claimed.nextRetryAt,
+                                            lastError: "late", now: queueNow + 10_000) == nil,
+              "a claim that was already settled writes nothing")
+        checkEqual(try row(store, "A")?.nextRetryAt, queueNow + 60_000,
+                   "and leaves the scheduled retry where it was")
+
+        let second = try store.claimImmichRow(now: queueNow + 60_000)!
+        checkEqual(second.attempts, 2, "the next claim charges its own attempt")
+        // The delay counts from the time it is given: a failure five minutes into
+        // the transfer waits two minutes from there, not from the claim.
+        let slowFailure = queueNow + 60_000 + 300_000
+        checkEqual(try store.scheduleImmichRetry(id: second.id, lease: second.nextRetryAt,
+                                                 lastError: "slow", now: slowFailure),
+                   slowFailure + 120_000, "the failure's own time is the backoff's start")
 
         // Releasing a claim charges nothing: a cancelled run never pushes a
-        // photo back a whole lease.
-        check(try store.releaseImmichClaim(id: second[0].id, now: queueNow + 70_000),
+        // photo back a whole lease, and never inflates its backoff.
+        let third = try store.claimImmichRow(now: slowFailure + 120_000)!
+        checkEqual(third.attempts, 3, "the next claim charges its own attempt")
+        check(try store.releaseImmichClaim(id: third.id, lease: third.nextRetryAt,
+                                           now: queueNow + 490_000),
               "a claim can be released")
-        checkEqual(try row(store, "A")?.nextRetryAt, queueNow + 70_000, "a released row is due now")
-        checkEqual(try row(store, "A")?.attempts, 2, "releasing does not touch the attempt count")
-        checkEqual(try store.claimImmichRows(now: queueNow + 70_000, limit: 1).count, 1,
-                   "a released row is claimable at once")
-        check(!(try store.releaseImmichClaim(id: 9_999)), "releasing an unknown row does nothing")
-
-        checkEqual(try store.nextImmichRetryAt(), queueNow + 70_000 + LibraryStore.immichClaimLeaseMilliseconds,
+        checkEqual(try row(store, "A")?.nextRetryAt, queueNow + 490_000, "a released row is due now")
+        checkEqual(try row(store, "A")?.attempts, 2, "a release refunds the attempt the claim charged")
+        let fourth = try store.claimImmichRow(now: queueNow + 490_000)!
+        checkEqual(fourth.attempts, 3, "the next claim charges one attempt again")
+        check(!(try store.releaseImmichClaim(id: 9_999, lease: queueNow)),
+              "releasing an unknown row does nothing")
+        checkEqual(try store.nextImmichRetryAt(), queueNow + 490_000 + lease,
                    "the next retry time comes from the leased row")
+    }
+
+    // MARK: idle is "nothing pending"
+
+    do {
+        let root = try tempLibrary("idle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try queue(root, [entry("A", file: "A.JPG"), entry("B", file: "B.JPG")])
+        check(!(try store.immichQueueCounts().isIdle), "a pending row is work")
+
+        let a = try store.claimImmichRow(now: queueNow)!
+        _ = try store.markImmichUploaded(id: a.id, lease: a.nextRetryAt)
+        check(!(try store.immichQueueCounts().isIdle),
+              "an uploaded row beside a pending one is not idle yet")
+
+        let b = try store.claimImmichRow(now: queueNow)!
+        _ = try store.markImmichFailedPermanently(id: b.id, lease: b.nextRetryAt, lastError: "no")
+        let settled = try store.immichQueueCounts()
+        checkEqual(settled, ImmichQueueCounts(done: 1, failed: 1), "one done, one failed")
+        check(settled.isIdle, "uploaded and failed rows are settled: the queue is idle")
+        checkEqual(settled.total, 2, "the total still counts them")
     }
 
     // MARK: queue fields survive the round trip
@@ -341,7 +453,7 @@ func suiteImmichQueue() throws {
         let store = try LibraryStore(root: root)
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(), "a fresh database has no rows")
         check(try store.nextImmichRetryAt() == nil, "an empty queue has no next retry time")
-        checkEqual(try store.claimImmichRows(now: queueNow).count, 0, "nothing to claim")
+        check(try store.claimImmichRow(now: queueNow) == nil, "nothing to claim")
         check(try store.immichQueueCounts().isIdle, "an empty queue is idle")
     }
 }
@@ -383,9 +495,11 @@ func suiteImmichUploader() throws {
         check(refusal(.dev, URL(string: "http://localhost:2283")!) == nil,
               "localhost is loopback")
         check(refusal(.real, remote) == nil, "REAL mode may reach any Immich origin")
-        check(FileManager.default.fileExists(
-            atPath: root.appendingPathComponent(".photocull/immich-tmp").path),
-            "the uploader prepares its disposable spool folder")
+        check(FileManager.default.fileExists(atPath: spoolRoot(root).path),
+              "the uploader prepares its disposable spool folder")
+        checkEqual((try? FileManager.default.contentsOfDirectory(atPath: spoolRoot(root).path))?
+                    .filter { $0.hasPrefix("worker-") }.count, 1,
+                   "and one working folder of its own under it")
     }
 
     // MARK: a clean pass
@@ -400,15 +514,18 @@ func suiteImmichUploader() throws {
                                           capture: queueNow),
                                      entry("IMG_0001", .raw, file: "IMG_0001.RAF",
                                            capture: queueNow + 500)])
+        let clock = TestClock()
         let sender = StubSender()
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          apiKey: "secret-key", sender: sender, mode: .dev)
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          apiKey: "secret-key", sender: sender, mode: .dev,
+                                          clock: clock.read)
 
-        let result = try awaitAsync("pass") { try await uploader.uploadDue(now: queueNow) }
+        let result = try awaitAsync("pass") { try await uploader.uploadDue() }
         checkEqual(result.claimed, 2, "both rows claimed")
         checkEqual(result.uploaded, 2, "both rows uploaded")
         checkEqual(result.failed, 0, "nothing failed")
         checkEqual(result.retrying, 0, "nothing is waiting for a retry")
+        checkEqual(result.lostClaims, 0, "no claim was lost")
 
         let calls = sender.uploaded()
         checkEqual(calls.count, 2, "the client was called once per row")
@@ -427,8 +544,9 @@ func suiteImmichUploader() throws {
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(done: 2), "both rows are done")
         checkEqual(try row(store, "IMG_0001")?.attempts, 1, "each row records its attempt")
         check(try store.nextImmichRetryAt() == nil, "a drained queue has nothing pending")
+        check(try store.immichQueueCounts().isIdle, "and is idle although the rows stay")
 
-        let second = try awaitAsync("pass-again") { try await uploader.uploadDue(now: queueNow) }
+        let second = try awaitAsync("pass-again") { try await uploader.uploadDue() }
         check(second.nothingDue, "a done row is never claimed again")
         checkEqual(sender.uploaded().count, 2, "and never uploaded again")
 
@@ -448,13 +566,14 @@ func suiteImmichUploader() throws {
                                      entry("TERMINAL", file: "TERMINAL.JPG"),
                                      entry("TRANSIENT", file: "TRANSIENT.JPG"),
                                      entry("MISSING_NEXT", file: "MISSING_NEXT.JPG")])
+        let clock = TestClock()
         let sender = StubSender()
         sender.failAlways(ImmichError.http(status: 400, message: "unacceptable"), stem: "TERMINAL")
         sender.failAlways(ImmichError.http(status: 503, message: "busy"), stem: "TRANSIENT")
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          apiKey: "", sender: sender, mode: .dev)
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: clock.read)
 
-        let result = try awaitAsync("failures") { try await uploader.uploadDue(now: queueNow) }
+        let result = try awaitAsync("failures") { try await uploader.uploadDue() }
         checkEqual(result.claimed, 4, "every due row was claimed")
         checkEqual(result.uploaded, 1, "the readable row still went up")
         checkEqual(result.failed, 2, "the missing file and the 400 are terminal")
@@ -477,11 +596,14 @@ func suiteImmichUploader() throws {
 
         checkEqual(try store.immichQueueCounts(),
                    ImmichQueueCounts(pending: 1, done: 1, failed: 2), "counts reflect the pass")
+        check(!(try store.immichQueueCounts().isIdle), "a pending row keeps the queue busy")
 
         // Not due yet, then due: the backoff is enforced by the queue itself.
-        let idle = try awaitAsync("not-due") { try await uploader.uploadDue(now: queueNow + 59_999) }
+        clock.now = queueNow + 59_999
+        let idle = try awaitAsync("not-due") { try await uploader.uploadDue() }
         check(idle.nothingDue, "a backed-off row is not retried early")
-        let retried = try awaitAsync("due") { try await uploader.uploadDue(now: queueNow + 60_000) }
+        clock.now = queueNow + 60_000
+        let retried = try awaitAsync("due") { try await uploader.uploadDue() }
         checkEqual(retried.claimed, 1, "the backed-off row is claimed when due")
         checkEqual(retried.retrying, 1, "still failing, so it backs off again")
         checkEqual(try row(store, "TRANSIENT")?.nextRetryAt, queueNow + 60_000 + 120_000,
@@ -496,10 +618,10 @@ func suiteImmichUploader() throws {
             let otherSender = StubSender()
             otherSender.failAlways(ImmichError.http(status: status, message: "later"), stem: "A")
             let otherUploader = try ImmichUploader(
-                root: other, origin: URL(string: "http://127.0.0.1:2283")!,
-                sender: otherSender, mode: .dev)
+                root: other, origin: immichOrigin, sender: otherSender, mode: .dev,
+                clock: TestClock().read)
             let outcome = try awaitAsync("transient-\(status)") {
-                try await otherUploader.uploadDue(now: queueNow)
+                try await otherUploader.uploadDue()
             }
             checkEqual(outcome.retrying, 1, "HTTP \(status) is retryable")
             checkEqual(try row(otherStore, "A")?.status, .pending, "HTTP \(status) keeps the row")
@@ -514,13 +636,37 @@ func suiteImmichUploader() throws {
         let transportSender = StubSender()
         transportSender.failAlways(ImmichError.transport("connection refused"), stem: "A")
         let transportUploader = try ImmichUploader(
-            root: transportRoot, origin: URL(string: "http://127.0.0.1:2283")!,
-            sender: transportSender, mode: .dev)
+            root: transportRoot, origin: immichOrigin, sender: transportSender, mode: .dev,
+            clock: TestClock().read)
         let transportOutcome = try awaitAsync("transport") {
-            try await transportUploader.uploadDue(now: queueNow)
+            try await transportUploader.uploadDue()
         }
         checkEqual(transportOutcome.retrying, 1, "a transport error is retried")
         checkEqual(try row(transportStore, "A")?.status, .pending, "the row stays pending")
+    }
+
+    // MARK: the backoff runs from the failure, not from the claim
+
+    do {
+        let root = try tempLibrary("failure-clock")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "A.JPG", bytes: baselineJPEG)
+        let store = try queue(root, [entry("A", file: "A.JPG")])
+        let clock = TestClock()
+        let sender = StubSender()
+        // A slow, failing transfer: five minutes pass between the claim and the
+        // moment the row is settled.
+        sender.onUpload = { _ in clock.advance(5 * 60_000) }
+        sender.enqueue([ImmichError.http(status: 503, message: "busy")])
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: clock.read)
+
+        let result = try awaitAsync("slow-failure") { try await uploader.uploadDue() }
+        checkEqual(result.retrying, 1, "the slow failure is retried")
+        checkEqual(try row(store, "A")?.nextRetryAt, queueNow + 5 * 60_000 + 60_000,
+                   "the retry is a minute after the failure, not after the claim")
+        check(try store.claimImmichRow(now: queueNow + 5 * 60_000 + 59_999) == nil,
+              "so it is not already due when the pass ends")
     }
 
     // MARK: the API key never reaches the queue
@@ -535,9 +681,10 @@ func suiteImmichUploader() throws {
         sender.failAlways(ImmichError.http(status: 400,
                                            message: "your key \(secret) is not allowed"),
                           stem: "A")
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          apiKey: secret, sender: sender, mode: .dev)
-        _ = try awaitAsync("scrub") { try await uploader.uploadDue(now: queueNow) }
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          apiKey: secret, sender: sender, mode: .dev,
+                                          clock: TestClock().read)
+        _ = try awaitAsync("scrub") { try await uploader.uploadDue() }
         let reason = try row(store, "A")?.lastError ?? ""
         check(reason.contains("••••"), "the recorded reason is scrubbed")
         check(!reason.contains(secret), "the API key never lands in last_error")
@@ -555,9 +702,9 @@ func suiteImmichUploader() throws {
         let store = try queue(root, [entry("DSCF0001", file: "DSCF0001.JPG",
                                            edit: edit.json)])
         let sender = StubSender()
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          sender: sender, mode: .dev)
-        let result = try awaitAsync("render") { try await uploader.uploadDue(now: queueNow) }
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: TestClock().read)
+        let result = try awaitAsync("render") { try await uploader.uploadDue() }
         checkEqual(result.uploaded, 1, "the edited keeper uploaded")
 
         let call = sender.uploaded().first
@@ -567,7 +714,7 @@ func suiteImmichUploader() throws {
         let probe = call.map { try? ImageCore.probe($0.bytes) } ?? nil
         checkEqual(probe?.width, 16, "the uploaded image is the cropped width")
         checkEqual(probe?.height, 12, "the uploaded image is the cropped height")
-        checkEqual(try tempRootEntries(root), [], "the render is cleaned up after uploading")
+        checkEqual(disposableEntries(root), [], "the render is cleaned up after uploading")
         checkEqual(try row(store, "DSCF0001")?.status, .done, "the row is done")
 
         // An identity edit is not a render: those bytes are the archived file.
@@ -578,17 +725,17 @@ func suiteImmichUploader() throws {
         _ = try queue(plainRoot, [entry("A", file: "A.JPG", edit: identity)])
         let plainSender = StubSender()
         let plainUploader = try ImmichUploader(
-            root: plainRoot, origin: URL(string: "http://127.0.0.1:2283")!,
-            sender: plainSender, mode: .dev)
-        _ = try awaitAsync("identity") { try await plainUploader.uploadDue(now: queueNow) }
+            root: plainRoot, origin: immichOrigin, sender: plainSender, mode: .dev,
+            clock: TestClock().read)
+        _ = try awaitAsync("identity") { try await plainUploader.uploadDue() }
         checkEqual(plainSender.uploaded().first?.bytes, baselineJPEG,
                    "an identity edit uploads the archived bytes unchanged")
         checkEqual(plainSender.uploaded().first?.filename, nil,
                    "and keeps the archived name")
-        checkEqual(try tempRootEntries(plainRoot), [], "no render folder was left behind")
+        checkEqual(disposableEntries(plainRoot), [], "no render folder was left behind")
     }
 
-    // MARK: a render that cannot succeed falls back to the archived JPG
+    // MARK: a render the input decides falls back to the archived JPG
 
     do {
         let root = try tempLibrary("render-fallback")
@@ -600,16 +747,77 @@ func suiteImmichUploader() throws {
                               quarterTurns: 1)
         let store = try queue(root, [entry("DSCF0002", file: "DSCF0002.JPG", edit: edit.json)])
         let sender = StubSender()
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          sender: sender, mode: .dev)
-        let result = try awaitAsync("fallback") { try await uploader.uploadDue(now: queueNow) }
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: TestClock().read)
+        let result = try awaitAsync("fallback") { try await uploader.uploadDue() }
         checkEqual(result.uploaded, 1, "the photo still reaches Immich")
         checkEqual(sender.uploaded().first?.bytes, garbage,
                    "the archived JPG is sent when the edit cannot be rendered")
         checkEqual(sender.uploaded().first?.filename, nil,
                    "the fallback keeps the archived name")
         checkEqual(try row(store, "DSCF0002")?.status, .done, "the row is done")
-        checkEqual(try tempRootEntries(root), [], "the failed render left nothing behind")
+        checkEqual(disposableEntries(root), [], "the failed render left nothing behind")
+    }
+
+    // MARK: which render failures are permanent, and which are the disk's
+
+    do {
+        let root = try tempLibrary("render-classification")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let crop = CropRect(x: 0, y: 0, w: 0.5, h: 0.5)
+        let garbage = root.appendingPathComponent("garbage.jpg")
+        try Data(repeating: 0x37, count: 128).write(to: garbage)
+        do {
+            try ImagePipeline.export(src: garbage, crop: crop,
+                                     to: root.appendingPathComponent("out.jpg"))
+            check(false, "image-core cannot decode those bytes")
+        } catch {
+            check(ImagePipeline.isInputDecided(error),
+                  "a decode the core refuses is decided by the input: fall back")
+        }
+
+        let valid = root.appendingPathComponent("valid.jpg")
+        try baselineJPEG.write(to: valid)
+        do {
+            try ImagePipeline.export(src: valid, crop: crop,
+                                     to: root.appendingPathComponent("no-such-folder/out.jpg"))
+            check(false, "a destination folder that does not exist cannot be written")
+        } catch {
+            check(!ImagePipeline.isInputDecided(error),
+                  "a write that failed on the destination is the disk's: retry")
+        }
+    }
+
+    // MARK: a render that fails on the way to disk keeps the edit for a retry
+
+    do {
+        let root = try tempLibrary("render-transient")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "DSCF0003.JPG", bytes: baselineJPEG)
+        let edit = ImmichEdit(crop: CropRect(x: 0, y: 0, w: 0.5, h: 0.5), tilt: 0,
+                              quarterTurns: 0)
+        let store = try queue(root, [entry("DSCF0003", file: "DSCF0003.JPG", edit: edit.json)])
+        let sender = StubSender()
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: TestClock().read)
+        // Break the uploader's own folder in a way that fails for any user,
+        // root included: its path is now a regular file, so the render folder
+        // cannot be created there (ENOTDIR).
+        let folder = try FileManager.default.contentsOfDirectory(atPath: spoolRoot(root).path)
+            .first { $0.hasPrefix("worker-") }!
+        let folderURL = spoolRoot(root).appendingPathComponent(folder)
+        try FileManager.default.removeItem(at: folderURL)
+        try Data(repeating: 0x41, count: 8).write(to: folderURL)
+
+        let result = try awaitAsync("render-transient") { try await uploader.uploadDue() }
+        checkEqual(result.retrying, 1, "a render that cannot reach the disk is retried")
+        checkEqual(result.uploaded, 0, "the unedited original is not uploaded in its place")
+        checkEqual(sender.uploaded().count, 0, "nothing was sent")
+        checkEqual(try row(store, "DSCF0003")?.status, .pending, "the row is still pending")
+        checkEqual(try row(store, "DSCF0003")?.nextRetryAt, queueNow + 60_000,
+                   "it backs off like any other transient failure")
+        check(try row(store, "DSCF0003")?.lastError?.contains("render the edit") == true,
+              "the reason names the render")
     }
 
     // MARK: a row whose path escapes the archive
@@ -622,16 +830,16 @@ func suiteImmichUploader() throws {
         // of `archive/<date>/`.
         let store = try queue(root, [entry("ESCAPE", file: "../ESCAPE.JPG")])
         let sender = StubSender()
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          sender: sender, mode: .dev)
-        let result = try awaitAsync("unsafe") { try await uploader.uploadDue(now: queueNow) }
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: TestClock().read)
+        let result = try awaitAsync("unsafe") { try await uploader.uploadDue() }
         checkEqual(result.failed, 1, "a path outside the archive fails its row")
         checkEqual(sender.uploaded().count, 0, "and nothing is read or uploaded")
         check(try row(store, "ESCAPE")?.lastError?.contains("inside the archive") == true,
               "the reason names the bad path")
     }
 
-    // MARK: a cancelled run gives its claims back
+    // MARK: a cancelled run gives its claim back, refunded
 
     do {
         let root = try tempLibrary("cancel")
@@ -639,27 +847,25 @@ func suiteImmichUploader() throws {
         try writeArchive(root, "A.JPG", bytes: baselineJPEG)
         try writeArchive(root, "B.JPG", bytes: baselineJPEG)
         let store = try queue(root, [entry("A", file: "A.JPG"), entry("B", file: "B.JPG")])
+        let clock = TestClock()
         let sender = StubSender()
         sender.enqueue([CancellationError()])
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          sender: sender, mode: .dev)
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: clock.read)
         var cancelled = false
-        do { _ = try awaitAsync("cancel") { try await uploader.uploadDue(now: queueNow) } }
+        do { _ = try awaitAsync("cancel") { try await uploader.uploadDue() } }
         catch is CancellationError { cancelled = true }
         catch {}
         check(cancelled, "a cancelled upload stops the pass")
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(pending: 2),
                    "both rows are still pending")
         let released = try store.immichQueue(sessionID: queueSession)
-        check(released.allSatisfy { $0.status == .pending },
-              "both rows are still pending after the cancellation")
-        let nowMS = LibraryStore.nowMilliseconds() + 1
-        check(released.allSatisfy { $0.nextRetryAt <= nowMS },
-              "a cancelled run releases its claims immediately")
-        let due = try store.claimImmichRows(now: nowMS, limit: 5)
-        checkEqual(due.count, 2, "both released rows are claimable at once")
-        checkEqual(due.map(\.attempts), [2, 2],
-                   "the release charged no extra attempt (one claim each, plus this probe)")
+        check(released.allSatisfy { $0.nextRetryAt <= clock.now },
+              "a cancelled run releases its claim immediately")
+        checkEqual(released.map(\.attempts), [0, 0],
+                   "the release refunded the attempt the claim charged")
+        let due = try store.claimImmichRow(now: clock.now)!
+        checkEqual(due.attempts, 1, "the next claim charges one attempt again")
         checkEqual(sender.uploaded().count, 1, "exactly one upload was attempted")
     }
 
@@ -673,6 +879,7 @@ func suiteImmichUploader() throws {
 
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
+        let clock = TestClock()
         let slow = StubSender()
         slow.onUpload = { _ in
             started.signal()
@@ -680,20 +887,20 @@ func suiteImmichUploader() throws {
             _ = release.wait(timeout: .now() + 20)
         }
         let fast = StubSender()
-        let first = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                       sender: slow, mode: .dev)
-        let second = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                        sender: fast, mode: .dev)
+        let first = try ImmichUploader(root: root, origin: immichOrigin,
+                                       sender: slow, mode: .dev, clock: clock.read)
+        let second = try ImmichUploader(root: root, origin: immichOrigin,
+                                        sender: fast, mode: .dev, clock: clock.read)
 
         let firstResult = LockedBox<ImmichUploader.PassResult?>(nil)
         let finished = DispatchSemaphore(value: 0)
         Task.detached {
-            let result = try? await first.uploadDue(now: queueNow)
+            let result = try? await first.uploadDue()
             firstResult.update { $0 = result }
             finished.signal()
         }
         started.wait()
-        let other = try awaitAsync("second-uploader") { try await second.uploadDue(now: queueNow) }
+        let other = try awaitAsync("second-uploader") { try await second.uploadDue() }
         check(other.nothingDue, "the second uploader claims nothing while the row is leased")
         release.signal()
         finished.wait()
@@ -703,6 +910,84 @@ func suiteImmichUploader() throws {
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(done: 1), "one done row")
     }
 
+    // MARK: a settle from an expired claim cannot overwrite the new owner
+
+    do {
+        let root = try tempLibrary("claim-taken-over")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "A.JPG", bytes: baselineJPEG)
+        let store = try queue(root, [entry("A", file: "A.JPG")])
+
+        let started = DispatchSemaphore(value: 0)
+        let releaseUpload = DispatchSemaphore(value: 0)
+        let slow = StubSender()
+        slow.onUpload = { _ in
+            started.signal()
+            _ = releaseUpload.wait(timeout: .now() + 20)
+        }
+        let clock = TestClock()
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: slow, mode: .dev, clock: clock.read)
+        let pass = LockedBox<ImmichUploader.PassResult?>(nil)
+        let finished = DispatchSemaphore(value: 0)
+        Task.detached {
+            let result = try? await uploader.uploadDue()
+            pass.update { $0 = result }
+            finished.signal()
+        }
+        started.wait()
+        // The upload outlives its lease; another uploader takes the row over.
+        let stolen = try store.claimImmichRow(
+            now: queueNow + LibraryStore.immichClaimLeaseMilliseconds + 1)
+        checkEqual(stolen?.stem, "A", "the expired lease is taken over")
+        releaseUpload.signal()
+        finished.wait()
+
+        let after = try row(store, "A")
+        checkEqual(after?.status, .pending, "the stale settle left the row pending")
+        checkEqual(after?.nextRetryAt, stolen?.nextRetryAt, "the new owner's lease is untouched")
+        checkEqual(after?.attempts, 2, "and the stale worker charged it nothing")
+        checkEqual(pass.snapshot()?.lostClaims, 1,
+                   "the pass reports the claim it could not settle")
+        checkEqual(pass.snapshot()?.uploaded, 0, "and does not count it as uploaded")
+    }
+
+    // MARK: a live uploader's spool folder survives another one's startup
+
+    do {
+        let root = try tempLibrary("spool-ownership")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "A.JPG", bytes: baselineJPEG)
+        // An edit, so the first uploader really writes into its own folder.
+        let edit = ImmichEdit(crop: CropRect(x: 0, y: 0, w: 0.5, h: 0.5), tilt: 0,
+                              quarterTurns: 0)
+        _ = try queue(root, [entry("A", file: "A.JPG", edit: edit.json)])
+        let clock = TestClock()
+        let first = try ImmichUploader(root: root, origin: immichOrigin,
+                                       sender: StubSender(), mode: .dev, clock: clock.read)
+        let folders = try FileManager.default.contentsOfDirectory(atPath: spoolRoot(root).path)
+        checkEqual(folders.count, 1, "an uploader owns exactly one folder here")
+
+        // What a crash leaves: a folder nobody holds a lock on any more.
+        let abandoned = spoolRoot(root).appendingPathComponent("worker-abandoned")
+        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: false)
+        try Data().write(to: abandoned.appendingPathComponent("lock"))
+        try Data(repeating: 0x41, count: 8)
+            .write(to: abandoned.appendingPathComponent("photocull-immich-crashed"))
+
+        let second = try ImmichUploader(root: root, origin: immichOrigin,
+                                        sender: StubSender(), mode: .dev, clock: clock.read)
+        let after = try FileManager.default.contentsOfDirectory(atPath: spoolRoot(root).path)
+        check(after.contains(folders[0]), "the live uploader's folder is not swept")
+        check(!after.contains("worker-abandoned"), "the abandoned folder is swept")
+
+        // The first uploader still renders: its own folder was left alone.
+        let result = try awaitAsync("spool") { try await first.uploadDue() }
+        checkEqual(result.uploaded, 1, "the live uploader renders from its own folder")
+        checkEqual(disposableEntries(root), [], "and leaves nothing behind")
+        _ = second
+    }
+
     // MARK: the background worker and the retry API
 
     do {
@@ -710,10 +995,11 @@ func suiteImmichUploader() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         try writeArchive(root, "A.JPG", bytes: baselineJPEG)
         let store = try queue(root, [entry("A", file: "A.JPG")])
+        let clock = TestClock()
         let sender = StubSender()
         sender.enqueue([ImmichError.http(status: 500, message: "later")])
-        let uploader = try ImmichUploader(root: root, origin: URL(string: "http://127.0.0.1:2283")!,
-                                          sender: sender, mode: .dev)
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: sender, mode: .dev, clock: clock.read)
         try awaitAsync("start") { await uploader.start() }
 
         var counts = ImmichQueueCounts()
@@ -733,13 +1019,14 @@ func suiteImmichUploader() throws {
         // The API's retry: the failed row is due again and the worker picks it up.
         let requeued = try awaitAsync("retry") { try await uploader.retryFailed() }
         checkEqual(requeued, 0, "nothing is failed yet, so retry requeues nothing")
-        try store.markImmichFailedPermanently(id: try row(store, "A")!.id, lastError: "gave up")
+        let pending = try row(store, "A")!
+        _ = try store.markImmichFailedPermanently(id: pending.id, lease: pending.nextRetryAt,
+                                                  lastError: "gave up")
         checkEqual(try awaitAsync("retry-2") { try await uploader.retryFailed() }, 1,
                    "retry requeues the failed row")
         checkEqual(try row(store, "A")?.status, .pending, "the row is pending again")
-        let afterRetry = LibraryStore.nowMilliseconds() + 1
         checkEqual(try awaitAsync("pass-after-retry") {
-            try await uploader.uploadDue(now: afterRetry)
+            try await uploader.uploadDue()
         }.uploaded, 1, "the requeued row uploads")
         checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(done: 1), "and is done")
     }
