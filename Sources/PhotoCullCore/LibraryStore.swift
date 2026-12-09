@@ -295,6 +295,16 @@ public final class LibraryStore {
     /// The schema version on disk (equals `schemaVersion` after a successful open).
     public func userVersion() throws -> Int32 { try db.userVersion() }
 
+    /// Runs `body` on this store's connection, optionally inside one
+    /// `BEGIN IMMEDIATE` transaction. The public methods stay the write
+    /// boundary; this exists for the one-time sidecar import
+    /// (SidecarImport.swift), which must create a session and its decision rows
+    /// atomically and only when the folder is not tracked yet.
+    func withDatabase<T>(immediate: Bool = false,
+                         _ body: (SQLiteDatabase) throws -> T) throws -> T {
+        immediate ? try db.transaction { try body(db) } : try body(db)
+    }
+
     // MARK: Migrations
 
     /// Ordered migrations. v1 creates the docs/ARCHITECTURE.md §2.3 schema; a
@@ -335,6 +345,9 @@ public final class LibraryStore {
             created_at   INTEGER NOT NULL,
             finalized_at INTEGER
         );
+        -- One live owner per inbox folder, whoever creates the session.
+        CREATE UNIQUE INDEX sessions_live_folder
+            ON sessions(folder_name) WHERE status <> 'finalized';
 
         -- Photos of a session. Disk is truth for which files exist; these rows
         -- carry what the host knows about them (declared manifest, upload state,
@@ -920,7 +933,9 @@ public final class LibraryStore {
         return try sessionRecord(statement)
     }
 
-    private func sessionRecord(_ statement: SQLiteStatement) throws -> SessionRecord {
+    /// The sessions row mapping, shared with the sidecar import's tracking
+    /// lookup so the two cannot drift.
+    func sessionRecord(_ statement: SQLiteStatement) throws -> SessionRecord {
         guard let id = statement.text(at: 0), let date = statement.text(at: 1),
               let folder = statement.text(at: 2), let rawStatus = statement.text(at: 3),
               let status = LibrarySessionStatus(rawValue: rawStatus) else {
@@ -1047,14 +1062,16 @@ public final class LibraryStore {
         return CropOrderKey([crop.x, crop.y, crop.w, crop.h])
     }
 
-    private static func isValid(crop: CropRect) -> Bool {
+    /// Shared with the sidecar import: an imported crop must be one the store
+    /// itself would accept.
+    static func isValid(crop: CropRect) -> Bool {
         let values = [crop.x, crop.y, crop.w, crop.h]
         guard values.allSatisfy({ $0.isFinite && (0...1).contains($0) }),
               crop.w > 0, crop.h > 0 else { return false }
         return crop.x + crop.w <= 1.000_001 && crop.y + crop.h <= 1.000_001
     }
 
-    private static func encode(crop: CropRect?) -> String? {
+    static func encode(crop: CropRect?) -> String? {
         guard let crop else { return nil }
         // Sorted keys and shortest round-trip doubles: the spelling is stable
         // and the value reads back exactly, so the LWW compare against the

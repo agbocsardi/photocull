@@ -36,6 +36,8 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("LibraryStore", suiteLibraryStore))
     // Disk reconciliation of an inbox folder against the photos table.
     runners.append(("InboxReconcile", suiteInboxReconcile))
+    // The one-time `.photocull.json` import into that store (Slice 1d).
+    runners.append(("SidecarImport", suiteSidecarImport))
     return runners
 }()
 
