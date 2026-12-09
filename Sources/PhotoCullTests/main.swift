@@ -38,6 +38,10 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("InboxReconcile", suiteInboxReconcile))
     // The one-time `.photocull.json` import into that store (Slice 1d).
     runners.append(("SidecarImport", suiteSidecarImport))
+    // The unified Immich hand-off: the SQLite queue's store operations and the
+    // one uploader both hosts run (Slice 2). Driven by a stub client.
+    runners.append(("ImmichQueue", suiteImmichQueue))
+    runners.append(("ImmichUploader", suiteImmichUploader))
     return runners
 }()
 
