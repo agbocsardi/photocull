@@ -12,36 +12,42 @@ import PhotoCullImmich
 //
 // Both hosts (`photocull-serve` and Local Mac mode) drive the same SQLite
 // `immich_queue` through this actor: Finalize inserts the rows, the uploader
-// claims one row at a time — right before uploading it — and records the outcome
-// on that row. It never reads `trash/`, never deletes an archived file and never
+// reads the next due row right before uploading it and records the outcome on
+// that row. It never reads `trash/`, never deletes an archived file and never
 // touches the archive's contents.
 //
-// A claim is a lease whose value is also the claim's ownership token
-// (`LibraryStore+ImmichQueue.swift`): every settle is conditional on the row
-// still holding it, so a worker whose lease ran out can never overwrite the
-// state of the worker that took the row over. It logs the lost claim instead.
-// Claiming one row at a time keeps the lease describing a single transfer, which
-// is what makes that window small in the first place.
+// **One uploader per library root.** `start`ing an uploader means holding an
+// `flock` on `<root>/.photocull/immich.lock` for its whole lifetime; a second
+// uploader — in this process or any other — fails to build with
+// `Refusal.alreadyRunning` instead of racing the first. That single guarantee is
+// what the queue is built on: a row needs no lease, no ownership token and no
+// renewal, a "claim" is just reading the next due row, and a settle is a plain
+// update by id. Nothing has to be handed back when a run stops, and a crash
+// leaves a pending row the next uploader picks up immediately.
+//
+// Because `immich-tmp` is nobody else's while we hold the lock, the uploader
+// wipes `<root>/.photocull/immich-tmp/` when it starts and recreates it: the
+// folder only ever holds this uploader's disposable renders and the client's
+// multipart spools.
 //
 // Failure handling is per file, so one unreadable photo cannot block the rest
 // of the queue:
 //   * a missing or unreadable archived file, and a permanent 4xx, mark only
 //     that row `failed` with its reason;
-//   * network errors, 5xx, 401/403/408/429 and a source that is merely busy
-//     keep the row `pending` and back off exponentially (1–30 min) from the
-//     moment the failure happened;
-//   * a cancelled run gives its claim back untouched, so a restart or `stop()`
-//     never loses a photo to a lease.
+//   * network errors, 5xx, 401/403/408/429, a render that failed and a source
+//     that is merely busy keep the row `pending` and back off exponentially
+//     (1–30 min) from the moment the failure happened;
+//   * `attempts` counts failures only, so an upload that works first time, an
+//     idle pass and a stopped run never charge a row anything.
 //
 // JPG-only edited keepers keep their uncropped original in the archive and
 // carry the edit on their row; the uploader renders it on demand with
-// `image-core` (through `ImmichEdits`) into this uploader's own disposable
-// folder under `<root>/.photocull/immich-tmp/` and sends the render under the
-// archived JPG's own name, so Immich receives one JPG per photo. Only a render
-// that can never succeed — the edit only describes those exact bytes — falls
-// back to the archived JPG; a render that failed on the way to disk (full disk,
-// a folder that cannot be created, a transient I/O error) keeps the row pending
-// like any other transient failure, because the edit is still uploadable.
+// `image-core` (through `ImmichEdits`) into `immich-tmp/` and sends the render
+// under the archived JPG's own name, so Immich receives one JPG per photo. A
+// render failure of any kind — the core refusing the edit, or the disk not
+// taking it — is a normal retry with backoff, so the edit is not thrown away.
+// Only after `renderFallbackAttempts` failed attempts does the archived JPG go
+// up instead, with a log line saying so.
 //
 // Safety gates, unchanged from the app and the server: a fixture run never
 // uploads, and any non-REAL build may only reach a loopback Immich. The API key
@@ -109,13 +115,15 @@ public struct ImmichEdit: Codable, Sendable, Equatable {
 }
 
 public actor ImmichUploader {
-    /// Why this host may not upload at all. Both rules are decided when the
-    /// uploader is built, so a misconfigured host cannot start one.
+    /// Why this uploader will not run. All three are decided when it is built,
+    /// so a misconfigured host or a second uploader cannot start one.
     public enum Refusal: Error, Equatable, CustomStringConvertible, Sendable {
         /// Fixture runs are disposable: they never upload, ever.
         case fixture
         /// Outside REAL mode the Immich server must be on this Mac.
         case notLoopback(host: String)
+        /// Another uploader already holds this library's lock (`path`).
+        case alreadyRunning(path: String)
 
         public var description: String {
             switch self {
@@ -124,6 +132,9 @@ public actor ImmichUploader {
             case .notLoopback(let host):
                 return "In a development build, Immich must run on this Mac: "
                     + "\(host) is not a loopback address. Use 127.0.0.1, ::1 or localhost."
+            case .alreadyRunning(let path):
+                return "Another Immich uploader is already running for this library "
+                    + "(\(path) is locked)."
             }
         }
     }
@@ -138,10 +149,6 @@ public actor ImmichUploader {
         public var failed: Int = 0
         /// Rows kept pending for another attempt.
         public var retrying: Int = 0
-        /// Rows whose lease ran out while they were being uploaded, so another
-        /// uploader owns them now and this pass could not record its outcome.
-        /// Nothing was overwritten.
-        public var lostClaims: Int = 0
 
         /// Nothing was due.
         public var nothingDue: Bool { claimed == 0 }
@@ -149,6 +156,11 @@ public actor ImmichUploader {
 
     /// How long an idle worker waits before looking at the queue again.
     static let pollIntervalMilliseconds: Int64 = 60_000
+    /// How many failed attempts a row gets at rendering its edit before the
+    /// archived JPG goes up instead (see the file comment). Counted with the
+    /// row's own `attempts`, so it is shared with upload failures: a row that
+    /// already failed twice and then cannot render falls back at once.
+    public static let renderFallbackAttempts: Int64 = 3
 
     public let rootURL: URL
     /// The Immich origin this uploader was allowed to reach.
@@ -159,29 +171,33 @@ public actor ImmichUploader {
     private let sender: any ImmichAssetSender
     /// `<root>/archive`; a row's `archive_path` is relative to `archive/<date>/`.
     private let archiveRoot: URL
-    /// This uploader's own folder under `<root>/.photocull/immich-tmp`: the
-    /// disposable render and multipart spool. Held locked while the actor lives.
-    private let workDirectory: ImmichWorkDirectory
+    /// `<root>/.photocull/immich-tmp`: this uploader's disposable renders and the
+    /// client's multipart spool, wiped and recreated when it starts.
+    private let workDirectory: URL
+    /// Held for the actor's lifetime: the one-uploader-per-root guarantee.
+    private let rootLock: ImmichRootLock
     /// Held only to scrub it from anything logged or recorded.
     private let secret: String
     /// The clock every settle reads: the backoff starts when the failure
-    /// happened, not when the claim was taken. Injectable so tests can move it.
+    /// happened, not when the row was read. Injectable so tests can move it.
     private let clock: @Sendable () -> Int64
     private let log: @Sendable (String) -> Void
     private var worker: Task<Void, Never>?
 
     /// Opens the queue of the library at `root` — its own `LibraryStore`
     /// connection, so the actor is one thread against the same WAL database the
-    /// host's store uses.
+    /// host's store uses — and takes the root's uploader lock.
     ///
     /// - Parameters:
     ///   - origin: the Immich origin; refused in DEV unless it is loopback.
     ///   - apiKey: the key, only used to build the client and to scrub errors.
     ///   - sender: a stub for tests; nil builds the real `ImmichClient` with
-    ///     its multipart spool in this uploader's own folder.
+    ///     its multipart spool in `immich-tmp`.
     ///   - mode: the host's measured library mode, so the fixture and loopback
     ///     gates are decided on what the process actually is.
     ///   - clock: the wall clock, in Unix ms; tests pass a movable one.
+    ///
+    /// Throws `Refusal.alreadyRunning` when another uploader holds the root.
     public init(root: URL, origin: URL, apiKey: String = "",
                 sender: (any ImmichAssetSender)? = nil,
                 mode: LibraryMode = LibraryMode.current,
@@ -194,20 +210,23 @@ public actor ImmichUploader {
         let scrubLog: @Sendable (String) -> Void = { text in
             log(ImmichSecret.scrub(text, secret: apiKey))
         }
-        let temporary = root.appendingPathComponent(".photocull", isDirectory: true)
-            .appendingPathComponent("immich-tmp", isDirectory: true)
-        let work = try ImmichWorkDirectory(preparing: temporary, log: scrubLog)
+        let state = root.appendingPathComponent(".photocull", isDirectory: true)
+        try ImmichRootLock.ensureDirectory(state)
+        let lock = try ImmichRootLock(directory: state)
+        let work = state.appendingPathComponent("immich-tmp", isDirectory: true)
+        try ImmichRootLock.resetWorkDirectory(work)
         self.rootURL = root
         self.origin = origin
         self.mode = mode
         self.secret = apiKey
+        self.rootLock = lock
         self.workDirectory = work
         self.archiveRoot = root.appendingPathComponent("archive", isDirectory: true)
         self.store = try LibraryStore(root: root)
         self.clock = clock
         self.log = scrubLog
         self.sender = sender ?? ImmichClient(baseURL: origin, apiKey: apiKey,
-                                             spoolDirectory: work.url)
+                                             spoolDirectory: work)
     }
 
     // MARK: - Worker
@@ -220,9 +239,9 @@ public actor ImmichUploader {
         worker = Task { [weak self] in await self?.run() }
     }
 
-    /// Stops uploading. An in-flight transfer is cancelled, and the row this
-    /// run had claimed is given back without an attempt charged, so the next
-    /// `start()` (or the next host) picks it up immediately.
+    /// Stops uploading. An in-flight transfer is cancelled and its row stays
+    /// pending with the attempt count it had: nothing was claimed, so there is
+    /// nothing to give back and the next `start()` (or host) picks it up at once.
     public func stop() async {
         let active = worker
         worker = nil
@@ -259,29 +278,24 @@ public actor ImmichUploader {
     // MARK: - One pass
 
     /// Uploads the rows that are due now, oldest retry time first, at most
-    /// `limit` of them. Each row is claimed immediately before its own upload
-    /// and settled on its own, so the lease only has to cover one transfer and
-    /// one failure never stops the pass.
+    /// `limit` of them. Each row is read immediately before its own upload and
+    /// settled on its own, so one failure never stops the pass.
     @discardableResult
     public func uploadDue(limit: Int = 32) async throws -> PassResult {
         var result = PassResult()
+        var settled = Set<Int64>()
         while result.claimed < limit {
             try Task.checkCancellation()
-            guard let row = try store.claimImmichRow(now: clock()) else { break }
+            guard let row = try store.nextDueImmichRow(now: clock()) else { break }
+            // A row that did not settle would be due again at once; the pass
+            // must not spin on it.
+            guard settled.insert(row.id).inserted else { break }
             result.claimed += 1
-            do {
-                switch try await upload(row) {
-                case .uploaded: result.uploaded += 1
-                case .failed: result.failed += 1
-                case .retrying: result.retrying += 1
-                case .lost: result.lostClaims += 1
-                }
-            } catch {
-                // The row in flight was never settled: hand its claim back (the
-                // attempt goes with it) so a cancelled or failed pass costs
-                // nothing, and let the caller see why.
-                release(row)
-                throw error
+            switch try await upload(row) {
+            case .uploaded: result.uploaded += 1
+            case .failed: result.failed += 1
+            case .retrying: result.retrying += 1
+            case .unsettled: break
             }
         }
         return result
@@ -291,19 +305,16 @@ public actor ImmichUploader {
         case uploaded
         case failed
         case retrying
-        /// The lease ran out mid-upload and another uploader owns the row now;
-        /// this pass recorded nothing on it.
-        case lost
+        /// The row was no longer pending when it was settled: nothing was
+        /// recorded on it.
+        case unsettled
     }
 
-    /// One claimed row: resolve its file, upload it, record what happened.
-    /// The row's `nextRetryAt` is the lease its claim wrote, and every settle
-    /// below only writes while the row still holds it.
+    /// One row: resolve its file, upload it, record what happened.
     private func upload(_ row: ImmichQueueRecord) async throws -> Outcome {
-        let claim = row.nextRetryAt
         let label = "archive/\(row.date)/\(row.archivePath)"
         guard Self.isSafeRelativePath(row.archivePath) else {
-            return try fail(row, claim, "not a path inside the archive: \(row.archivePath)")
+            return try fail(row, "not a path inside the archive: \(row.archivePath)")
         }
         let archived = archiveRoot.appendingPathComponent(row.date, isDirectory: true)
             .appendingPathComponent(row.archivePath)
@@ -312,9 +323,9 @@ public actor ImmichUploader {
         case .readable(let stamp):
             modified = stamp
         case .transient:
-            return try retry(row, claim, "cannot read \(label) just now")
+            return try retry(row, "cannot read \(label) just now")
         case .permanent:
-            return try fail(row, claim, "cannot read \(label) (not a readable regular file)")
+            return try fail(row, "cannot read \(label) (not a readable regular file)")
         }
         // Immich's capture time comes from the queue row, not from the file: an
         // edited JPG-only keeper must sort with its own shoot, not with the day
@@ -322,7 +333,8 @@ public actor ImmichUploader {
         let created = Date(timeIntervalSince1970: TimeInterval(row.captureMTime) / 1000)
         var source = archived
         var filename: String?
-        var renderedFolder: URL?
+        var render: URL?
+        defer { if let render { try? FileManager.default.removeItem(at: render) } }
         let edit = ImmichEdit.decode(row.editJSON)
         if row.editJSON != nil, edit == nil {
             // Nothing a re-run would read differently: the photo matters, the edit not.
@@ -330,27 +342,30 @@ public actor ImmichUploader {
         }
         if let edit, !edit.isIdentity {
             do {
-                let render = try render(edit, of: row, source: archived)
-                source = render
-                renderedFolder = render.deletingLastPathComponent()
+                let rendered = try renderEdit(edit, of: row, source: archived)
+                source = rendered
+                render = rendered
                 // The render stands in for the photo's JPG: same name, so Immich
                 // shows one JPG beside the RAW rather than a second copy.
                 filename = archived.lastPathComponent
             } catch {
                 let reason = describe(error)
-                // Only a render the input itself decides can never succeed — the
-                // edit describes exactly these bytes (§5). A full disk, a folder
-                // that cannot be created or a transient I/O error says nothing
-                // about the photo, so the row waits for the disk instead of
-                // giving up the edit and uploading the unedited original.
-                guard ImagePipeline.isInputDecided(error) else {
-                    return try retry(row, claim, "cannot render the edit: \(reason)")
+                // A failed render is an ordinary failed attempt: the edit is
+                // still worth another try, whether the core refused it or the
+                // disk did. Only once the row has failed enough times do the
+                // archived bytes — which the edit describes — go up instead.
+                guard let attempt = try store.scheduleImmichRetry(
+                    id: row.id, lastError: "cannot render the edit: \(reason)", now: clock())
+                else { return .unsettled }
+                guard attempt.attempts >= Self.renderFallbackAttempts else {
+                    let seconds = max(0, attempt.nextRetryAt - clock()) / 1000
+                    log("immich: \(label): retrying in \(seconds)s to render the edit: \(reason)")
+                    return .retrying
                 }
-                log("immich: \(label): cannot render the edit "
+                log("immich: \(label): the edit failed to render \(attempt.attempts) times "
                     + "(\(reason)); uploading the archived JPG")
             }
         }
-        defer { if let renderedFolder { try? FileManager.default.removeItem(at: renderedFolder) } }
         do {
             try await sender.upload(fileAt: source, deviceAssetId: row.stem,
                                     fileCreatedAt: created, fileModifiedAt: modified,
@@ -360,16 +375,15 @@ public actor ImmichUploader {
         } catch {
             let reason = describe(error)
             if Self.isTerminal(error, source: source) {
-                return try fail(row, claim, reason)
+                return try fail(row, reason)
             }
-            return try retry(row, claim, reason)
+            return try retry(row, reason)
         }
         // Immich v3 answers an upload with `created`/`duplicate` and no asset id;
         // the column stays ready for the id a later client reports.
-        guard try store.markImmichUploaded(id: row.id, lease: claim, assetID: nil) else {
-            log("immich: \(label): uploaded, but this claim had expired; "
-                + "leaving the row to the uploader that owns it now")
-            return .lost
+        guard try store.markImmichUploaded(id: row.id, assetID: nil) else {
+            log("immich: \(label): uploaded, but the row was already settled")
+            return .unsettled
         }
         log("immich: uploaded \(label)")
         return .uploaded
@@ -377,64 +391,43 @@ public actor ImmichUploader {
 
     // MARK: - Settling
 
-    private func fail(_ row: ImmichQueueRecord, _ claim: Int64, _ reason: String) throws -> Outcome {
-        guard try store.markImmichFailedPermanently(id: row.id, lease: claim,
-                                                   lastError: reason) else {
-            log("immich: \(row.stem): this claim had expired; leaving the row to its new owner")
-            return .lost
+    private func fail(_ row: ImmichQueueRecord, _ reason: String) throws -> Outcome {
+        guard try store.markImmichFailedPermanently(id: row.id, lastError: reason) else {
+            log("immich: \(row.stem): the row was already settled")
+            return .unsettled
         }
         log("immich: \(row.stem): skipped for good: \(reason)")
         return .failed
     }
 
     /// Keeps the row pending, backing off from *now* — when the failure
-    /// happened — rather than from the claim, so a slow upload that gives up
-    /// does not produce a retry that is already due.
-    private func retry(_ row: ImmichQueueRecord, _ claim: Int64, _ reason: String) throws -> Outcome {
+    /// happened — so a slow upload that gives up does not produce a retry that
+    /// is already due.
+    private func retry(_ row: ImmichQueueRecord, _ reason: String) throws -> Outcome {
         let now = clock()
-        guard let at = try store.scheduleImmichRetry(id: row.id, lease: claim,
-                                                    lastError: reason, now: now) else {
-            log("immich: \(row.stem): this claim had expired; leaving the row to its new owner")
-            return .lost
+        guard let attempt = try store.scheduleImmichRetry(id: row.id, lastError: reason, now: now)
+        else {
+            log("immich: \(row.stem): the row was already settled")
+            return .unsettled
         }
-        let seconds = max(0, at - now) / 1000
+        let seconds = max(0, attempt.nextRetryAt - now) / 1000
         log("immich: \(row.stem): retrying in \(seconds)s: \(reason)")
         return .retrying
     }
 
-    private func release(_ row: ImmichQueueRecord) {
-        do {
-            guard try store.releaseImmichClaim(id: row.id, lease: row.nextRetryAt,
-                                               now: clock()) else {
-                log("immich: \(row.stem): this claim had expired; nothing to give back")
-                return
-            }
-        } catch {
-            log("immich: \(row.stem): cannot release the claim: \(describe(error))")
-        }
-    }
-
     // MARK: - Rendering
 
-    /// Renders one edited keeper into this uploader's private folder and returns
-    /// the JPEG. `ImmichEdits` stages the encode and renames it into place, so a
-    /// failed render never leaves a partial file behind.
-    private func render(_ edit: ImmichEdit, of row: ImmichQueueRecord,
-                        source: URL) throws -> URL {
-        let folder = workDirectory.url.appendingPathComponent("render-\(UUID().uuidString)",
-                                                             isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        let job = ImmichEdits.Job(date: row.date, stem: row.stem, source: source,
-                                  destination: folder.appendingPathComponent(row.stem + "-edit.jpg"),
-                                  crop: edit.crop, tilt: edit.tilt,
-                                  quarterTurns: edit.quarterTurns)
-        do {
-            try ImmichEdits.render(job)
-        } catch {
-            try? FileManager.default.removeItem(at: folder)
-            throw error
-        }
+    /// Renders one edited keeper into `immich-tmp` and returns the JPEG.
+    /// `ImmichEdits` stages the encode under a temporary name in the same folder
+    /// and renames it into place, so a failed render never leaves a partial file
+    /// behind; the caller removes the render once the upload is done with it.
+    private func renderEdit(_ edit: ImmichEdit, of row: ImmichQueueRecord,
+                            source: URL) throws -> URL {
+        let job = ImmichEdits.Job(
+            date: row.date, stem: row.stem, source: source,
+            destination: workDirectory.appendingPathComponent(row.stem + "-edit.jpg"),
+            crop: edit.crop, tilt: edit.tilt, quarterTurns: edit.quarterTurns)
+        try ImmichEdits.render(job)
         return job.destination
     }
 
@@ -498,97 +491,61 @@ public actor ImmichUploader {
     }
 }
 
-// MARK: - The uploader's own folder
+// MARK: - One uploader per library root
 
 /// `flock`, bound directly: the Swift modules do not expose it on both hosts.
 @_silgen_name("flock") private func immichFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
-/// One uploader's private folder under `immich-tmp`, held open with an `flock`
-/// on its `lock` file for as long as the uploader lives.
+/// The library root's uploader lock: an `flock` on
+/// `<root>/.photocull/immich.lock`, created when needed and held for as long as
+/// the uploader lives.
 ///
-/// Renders and the client's multipart spools go inside it, so two uploaders over
-/// the same library never share a file tree. The lock is what tells a later
-/// startup which folders are abandoned: a `worker-` folder whose lock it can
-/// take belongs to no live process and may be swept, while one that is locked
-/// belongs to an uploader that is still working — its renders and spools are in
-/// use, and sweeping them would break that upload. Anything else in `immich-tmp`
-/// is not this uploader's to delete and is left alone.
-private final class ImmichWorkDirectory: @unchecked Sendable {
-    /// `<immich-tmp>/worker-<uuid>` — where this uploader writes.
-    let url: URL
-    private let lockFD: Int32
+/// This is the guarantee the whole queue rests on. There is exactly one uploader
+/// per root, so a row needs no lease, no ownership token and no renewal, and
+/// `immich-tmp` is nobody else's — which is why the holder wipes it when it
+/// starts. A second uploader — another process, or the same one twice — cannot
+/// take the lock and fails to build (`Refusal.alreadyRunning`) rather than
+/// racing this one.
+///
+/// A lock file left behind by a crash holds no lock, so the next uploader takes
+/// it as if it were new; nothing has to be cleaned up first.
+private final class ImmichRootLock: @unchecked Sendable {
+    private let fd: Int32
 
-    /// Creates `immich-tmp` (mode 700) when needed, sweeps the folders a crash
-    /// left there, then creates and locks this uploader's own folder. A sweep
-    /// that cannot run is a log line, never a refusal: those folders are derived
-    /// data, and uploading matters more than tidying them.
-    init(preparing root: URL, log: @Sendable (String) -> Void) throws {
+    /// Creates `<directory>` if it is not there (mode 700).
+    static func ensureDirectory(_ directory: URL) throws {
         do {
             try FileManager.default.createDirectory(
-                at: root, withIntermediateDirectories: true,
+                at: directory, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
         } catch {
-            throw ImmichError.file("cannot create \(root.path): \(error.localizedDescription)")
+            throw ImmichError.file("cannot create \(directory.path): \(error.localizedDescription)")
         }
-        Self.sweepAbandoned(in: root, log: log)
-        url = root.appendingPathComponent("worker-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: url, withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700])
-        let fd = open(url.appendingPathComponent("lock").path,
-                      O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    }
+
+    /// Wipes `immich-tmp` and recreates it empty (mode 700): the folder is the
+    /// lock holder's alone, so whatever a crash left there is disposable.
+    static func resetWorkDirectory(_ work: URL) throws {
+        try? FileManager.default.removeItem(at: work)
+        try ensureDirectory(work)
+    }
+
+    /// Takes `directory`'s uploader lock, or throws `Refusal.alreadyRunning`.
+    init(directory: URL) throws {
+        let path = directory.appendingPathComponent("immich.lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
-            let reason = String(cString: strerror(errno))
-            try? FileManager.default.removeItem(at: url)
-            throw ImmichError.file("cannot open the lock of \(url.path): \(reason)")
+            throw ImmichError.file("cannot open \(path): \(String(cString: strerror(errno)))")
         }
         guard immichFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            let reason = String(cString: strerror(errno))
             close(fd)
-            try? FileManager.default.removeItem(at: url)
-            throw ImmichError.file("cannot lock \(url.path): \(reason)")
+            throw ImmichUploader.Refusal.alreadyRunning(path: path)
         }
-        lockFD = fd
+        self.fd = fd
     }
 
     deinit {
-        // Dropping the lock is enough: the folder itself is left for the next
-        // uploader's sweep, so a deinit that races an in-flight transfer can
-        // never pull a file out from under it.
-        close(lockFD)
-    }
-
-    /// Removes the `worker-` folders no live uploader holds, keeping the locked
-    /// ones — another uploader's renders and spools are in use there.
-    private static func sweepAbandoned(in root: URL, log: @Sendable (String) -> Void) {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-        var swept = 0
-        func afterwards(_ folder: URL, _ name: String) {
-            do {
-                try FileManager.default.removeItem(at: folder)
-                swept += 1
-            } catch {
-                log("immich: could not remove abandoned \(name): \(error.localizedDescription)")
-            }
-        }
-        for name in names where name.hasPrefix("worker-") {
-            let folder = root.appendingPathComponent(name)
-            var info = stat()
-            // lstat: a symlink is never followed, and never ours to remove.
-            guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
-            let fd = open(folder.appendingPathComponent("lock").path, O_RDWR | O_CLOEXEC)
-            guard fd >= 0 else {
-                // No lock file at all: the folder was never finished, so no
-                // uploader can be using it. Any other error is not ours to judge.
-                if errno == ENOENT { afterwards(folder, name) }
-                continue
-            }
-            // The lock is held until the tree is gone, so no other uploader can
-            // start using this folder in between. A locked folder is a live
-            // uploader's: leave its renders and spools alone.
-            if immichFlock(fd, LOCK_EX | LOCK_NB) == 0 { afterwards(folder, name) }
-            close(fd)
-        }
-        if swept > 0 { log("immich: removed \(swept) abandoned Immich spool folder(s)") }
+        // Closing the descriptor releases the lock.
+        close(fd)
     }
 }

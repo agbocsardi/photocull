@@ -5,34 +5,26 @@ import Foundation
 //
 // Finalize inserts the rows (`LibraryStore.finalize(immich:)`, in the same
 // transaction that marks the session `finalized`). Every move after that goes
-// through here, one transaction per row:
+// through here, one row at a time:
 //
-//   pending ──claimImmichRow──▶ pending, leased ──markImmichUploaded────▶ done
+//   pending ──nextDueImmichRow──▶ the row to upload ──markImmichUploaded──▶ done
 //                                   │
 //                                   ├──scheduleImmichRetry────▶ pending, due at failure + backoff
-//                                   ├──markImmichFailedPermanently──▶ failed (permanent, last_error)
-//                                   └──releaseImmichClaim─────▶ pending, due now (cancelled run)
+//                                   └──markImmichFailedPermanently──▶ failed (permanent, last_error)
 //
-// One row is claimed at a time, immediately before its own upload, so the lease
-// only has to cover one transfer. The lease value (`now + lease`, written into
-// `next_retry_at`) is also the claim's ownership token: every settle above
-// states `next_retry_at = :lease` in its WHERE clause. An uploader whose lease
-// ran out and whose row another uploader has since claimed therefore cannot
-// overwrite the new owner's state — its settle matches no row and reports it
-// (`false`, `nil`) instead of writing, and the caller logs it as a lost claim.
+// Exactly one uploader drains a library's queue: `ImmichUploader` holds an
+// `flock` on `<root>/.photocull/immich.lock` for its whole lifetime
+// (`PhotoCullHost/ImmichUploader.swift`), and a second one fails to start. That
+// guarantee is what lets the queue stay this simple — a "claim" is only the read
+// of the next due row, and a settle is a plain update by id. There is no lease,
+// no ownership token and no `claimed` state, so nothing here has to be renewed
+// or handed back: a process that dies mid-upload leaves a pending row that the
+// next uploader reads at once.
 //
-// A claim is a guarded `UPDATE` inside `BEGIN IMMEDIATE`: the row is taken only
-// while it is still pending and due, and the lease is written in the same
-// statement. SQLite lets one writer through at a time, so of two uploaders on
-// two connections the second one sees the first one's lease and takes nothing —
-// a row is never uploaded twice. The schema needs no extra column or state: a
-// process that dies mid-upload leaves a pending row that becomes due again when
-// the lease runs out.
-//
-// `attempts` is charged by the claim — the one write that has to be exclusive
-// against another uploader — and refunded by `releaseImmichClaim`, so a run
-// stopped before it settled anything leaves the row's backoff exactly where it
-// was.
+// `attempts` counts failures, not reads. It is charged by the settle that
+// records a failure, so a run stopped before it settled anything leaves the
+// count — and the backoff — exactly where it was, and a photo that uploads on
+// the first try records no attempt at all.
 //
 // `immich_queue` deliberately has no foreign key to `sessions`: the rows
 // outlive the session's inbox folder and must survive its finalize.
@@ -58,20 +50,29 @@ public struct ImmichQueueCounts: Sendable, Equatable {
     public var isIdle: Bool { pending == 0 }
 }
 
+/// What a failed attempt cost a row: its new attempt count and when it is due.
+public struct ImmichRetry: Sendable, Equatable {
+    /// Failures recorded so far, this one included.
+    public var attempts: Int64
+    /// When the row becomes due again.
+    public var nextRetryAt: Int64
+
+    public init(attempts: Int64, nextRetryAt: Int64) {
+        self.attempts = attempts
+        self.nextRetryAt = nextRetryAt
+    }
+}
+
 extension LibraryStore {
-    /// First retry delay of a transient failure (docs/ARCHITECTURE.md §5: 1–30 min).
+    /// First retry delay of a failure (docs/ARCHITECTURE.md §5: 1–30 min).
     public static let immichRetryBaseMilliseconds: Int64 = 60_000
     /// Longest retry delay; the backoff doubles up to here.
     public static let immichRetryCeilingMilliseconds: Int64 = 30 * 60_000
-    /// How long a claim keeps another uploader away from a row. Longer than the
-    /// ceiling because it also bounds how long a crashed upload hides its row.
-    public static let immichClaimLeaseMilliseconds: Int64 = 30 * 60_000
     /// `last_error` is a diagnostic line, not a log file.
     public static let immichLastErrorLimit = 500
 
     /// Exponential backoff after `attempts` failed attempts: 1, 2, 4, 8, 16,
-    /// then the 30-minute ceiling. `attempts` counts the claim the uploader is
-    /// settling, so the first failure already waits a whole minute.
+    /// then the 30-minute ceiling. The first failure already waits a minute.
     public static func immichRetryDelay(attempts: Int64) -> Int64 {
         guard attempts > 1 else { return immichRetryBaseMilliseconds }
         var delay = immichRetryBaseMilliseconds
@@ -86,23 +87,14 @@ extension LibraryStore {
         return delay
     }
 
-    // MARK: - Claim
+    // MARK: - Reading the next row
 
-    /// Takes the next due row out of the queue, oldest retry time first, and
-    /// leases it until `now + lease`; nil when nothing is due.
-    ///
-    /// `attempts` is incremented here, so a retry that follows a failure counts
-    /// this claim. The row comes back as it is after the claim: its
-    /// `nextRetryAt` is the lease, which is also the token every settle below
-    /// needs to prove the claim is still its own.
-    @discardableResult
-    public func claimImmichRow(now: Int64 = LibraryStore.nowMilliseconds(),
-                               lease: Int64 = LibraryStore.immichClaimLeaseMilliseconds)
+    /// The next row to upload: pending and due, oldest retry time first.
+    /// Read-only — this uploader is the only one on the root, so the row is its
+    /// own until it settles it — and nil when nothing is due.
+    public func nextDueImmichRow(now: Int64 = LibraryStore.nowMilliseconds())
         throws -> ImmichQueueRecord? {
-        guard lease > 0 else {
-            throw LibraryStoreError.invalidValue("an Immich claim needs a positive lease")
-        }
-        return try withDatabase(immediate: true) { db in
+        try withDatabase { db in
             let select = try db.prepare("""
                 SELECT id FROM immich_queue
                 WHERE status = 'pending' AND next_retry_at <= :now
@@ -111,46 +103,29 @@ extension LibraryStore {
                 """)
             try select.bindInt64(now, named: ":now")
             guard try select.step() == .row, let id = select.int64(at: 0) else { return nil }
-            // The guard repeats the selection: only a still-due pending row is
-            // taken, and the lease closes the window behind it.
-            let update = try db.prepare("""
-                UPDATE immich_queue
-                SET attempts = attempts + 1, next_retry_at = :lease
-                WHERE id = :id AND status = 'pending' AND next_retry_at <= :now
-                """)
-            try update.bindInt64(now + lease, named: ":lease")
-            try update.bindInt64(id, named: ":id")
-            try update.bindInt64(now, named: ":now")
-            guard try update.step() == .done else {
-                throw LibraryStoreError.invalidValue("immich claim returned a row")
-            }
-            guard db.changes == 1 else { return nil }
             return try immichRow(db, id: id)
         }
     }
 
-    // MARK: - Settling a claimed row
+    // MARK: - Settling a row
     //
-    // Every settle takes the `lease` the claim wrote and only touches the row
-    // while it still holds it. Returning `false` (or `nil`) means the claim
-    // expired and another uploader owns the row now: the caller reports that,
-    // and never writes over the new owner's state.
+    // Every settle names its row by id and only touches a still-pending one, so
+    // it can never overwrite a row this uploader already settled.
 
     /// `pending` → `done`: Immich holds these bytes (`created` or `duplicate`).
     /// `assetID` is the id Immich assigned, when the upload reported one — the
     /// column is what a future RAW+JPG `/api/stacks` needs.
     @discardableResult
-    public func markImmichUploaded(id: Int64, lease: Int64, assetID: String? = nil) throws -> Bool {
-        try withDatabase(immediate: true) { db in
+    public func markImmichUploaded(id: Int64, assetID: String? = nil) throws -> Bool {
+        try withDatabase { db in
             let update = try db.prepare("""
                 UPDATE immich_queue
                 SET status = 'done', immich_asset_id = :asset, last_error = NULL,
                     next_retry_at = 0
-                WHERE id = :id AND status = 'pending' AND next_retry_at = :lease
+                WHERE id = :id AND status = 'pending'
                 """)
             try bindOptional(update, assetID, named: ":asset")
             try update.bindInt64(id, named: ":id")
-            try update.bindInt64(lease, named: ":lease")
             guard try update.step() == .done else {
                 throw LibraryStoreError.invalidValue("immich update returned a row")
             }
@@ -164,17 +139,15 @@ extension LibraryStore {
     /// `immichLastErrorLimit` characters and must already be scrubbed of any
     /// API key by the caller.
     @discardableResult
-    public func markImmichFailedPermanently(id: Int64, lease: Int64,
-                                           lastError: String?) throws -> Bool {
-        try withDatabase(immediate: true) { db in
+    public func markImmichFailedPermanently(id: Int64, lastError: String?) throws -> Bool {
+        try withDatabase { db in
             let update = try db.prepare("""
                 UPDATE immich_queue
                 SET status = 'failed', last_error = :error, next_retry_at = 0
-                WHERE id = :id AND status = 'pending' AND next_retry_at = :lease
+                WHERE id = :id AND status = 'pending'
                 """)
             try bindOptional(update, Self.clip(lastError), named: ":error")
             try update.bindInt64(id, named: ":id")
-            try update.bindInt64(lease, named: ":lease")
             guard try update.step() == .done else {
                 throw LibraryStoreError.invalidValue("immich update returned a row")
             }
@@ -182,62 +155,37 @@ extension LibraryStore {
         }
     }
 
-    /// Keeps the row `pending` and makes it due again after the exponential
-    /// backoff of its current attempt count, recording why. Returns the
-    /// `next_retry_at` written, or nil when the claim is no longer ours.
+    /// Records a failed attempt: charges `attempts`, keeps the row `pending` and
+    /// makes it due again after that attempt count's backoff, with the reason.
+    /// Returns the new attempt count and retry time, or nil when the row is no
+    /// longer pending.
     ///
-    /// `now` is when the failure happened, not when the claim was taken, so a
-    /// slow failure does not produce a retry that is already due.
+    /// `now` is when the failure happened, not when the row was read, so a slow
+    /// upload that gives up does not produce a retry that is already due.
     @discardableResult
-    public func scheduleImmichRetry(id: Int64, lease: Int64, lastError: String?,
+    public func scheduleImmichRetry(id: Int64, lastError: String?,
                                     now: Int64 = LibraryStore.nowMilliseconds())
-        throws -> Int64? {
+        throws -> ImmichRetry? {
         try withDatabase(immediate: true) { db in
-            let read = try db.prepare("""
-                SELECT attempts FROM immich_queue
-                WHERE id = :id AND status = 'pending' AND next_retry_at = :lease
-                """)
+            let read = try db.prepare(
+                "SELECT attempts FROM immich_queue WHERE id = :id AND status = 'pending'")
             try read.bindInt64(id, named: ":id")
-            try read.bindInt64(lease, named: ":lease")
             guard try read.step() == .row else { return nil }
-            let at = now + Self.immichRetryDelay(attempts: read.int64(at: 0) ?? 1)
+            let attempts = (read.int64(at: 0) ?? 0) + 1
+            let at = now + Self.immichRetryDelay(attempts: attempts)
             let update = try db.prepare("""
                 UPDATE immich_queue
-                SET next_retry_at = :at, last_error = :error
-                WHERE id = :id AND status = 'pending' AND next_retry_at = :lease
+                SET attempts = :attempts, next_retry_at = :at, last_error = :error
+                WHERE id = :id AND status = 'pending'
                 """)
+            try update.bindInt64(attempts, named: ":attempts")
             try update.bindInt64(at, named: ":at")
             try bindOptional(update, Self.clip(lastError), named: ":error")
             try update.bindInt64(id, named: ":id")
-            try update.bindInt64(lease, named: ":lease")
             guard try update.step() == .done else {
                 throw LibraryStoreError.invalidValue("immich update returned a row")
             }
-            return db.changes == 1 ? at : nil
-        }
-    }
-
-    /// Gives a claimed row back without settling it: the upload never started
-    /// (the run was cancelled), so the row is due again at once and the attempt
-    /// the claim charged is refunded — a stopped run never pushes a photo back
-    /// a lease, and never inflates its backoff either. Returns false when the
-    /// claim is no longer ours.
-    @discardableResult
-    public func releaseImmichClaim(id: Int64, lease: Int64,
-                                   now: Int64 = LibraryStore.nowMilliseconds()) throws -> Bool {
-        try withDatabase(immediate: true) { db in
-            let update = try db.prepare("""
-                UPDATE immich_queue
-                SET next_retry_at = :now, attempts = MAX(attempts - 1, 0)
-                WHERE id = :id AND status = 'pending' AND next_retry_at = :lease
-                """)
-            try update.bindInt64(now, named: ":now")
-            try update.bindInt64(id, named: ":id")
-            try update.bindInt64(lease, named: ":lease")
-            guard try update.step() == .done else {
-                throw LibraryStoreError.invalidValue("immich update returned a row")
-            }
-            return db.changes == 1
+            return db.changes == 1 ? ImmichRetry(attempts: attempts, nextRetryAt: at) : nil
         }
     }
 
@@ -284,8 +232,8 @@ extension LibraryStore {
     }
 
     /// When the pending queue next needs attention (the earliest
-    /// `next_retry_at`, leases included), or nil when nothing is pending. The
-    /// uploader sleeps until then rather than polling.
+    /// `next_retry_at`), or nil when nothing is pending. The uploader sleeps
+    /// until then rather than polling.
     public func nextImmichRetryAt() throws -> Int64? {
         try withDatabase { db in
             let statement = try db.prepare(

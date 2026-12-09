@@ -45,12 +45,7 @@ public enum ImagePipeline {
             renderSlots.wait()
             defer { renderSlots.signal() }
             rendered = try ImageCore.render(source, edit: edit)
-        } catch {
-            // The core's own error rides along as the underlying error, so a
-            // caller can tell an input the core refused (`isInputDecided`) from
-            // a failure of the source read or the destination write.
-            throw pipelineError("could not render \(src.path): \(error)", underlying: error)
-        }
+        } catch { throw pipelineError("could not render \(src.path): \(error)") }
         if requireMetadata, hasExifAPP1(source), !hasExifAPP1(rendered) {
             throw pipelineError("could not preserve EXIF metadata of \(src.path)")
         }
@@ -103,30 +98,9 @@ public enum ImagePipeline {
 
     /// A pipeline failure with a caller-readable message (ImageCoreError is not
     /// a LocalizedError, and Finalize surfaces `localizedDescription`).
-    static func pipelineError(_ msg: String, underlying: Error? = nil) -> NSError {
-        var info: [String: Any] = [NSLocalizedDescriptionKey: msg]
-        if let underlying { info[NSUnderlyingErrorKey] = underlying }
-        return NSError(domain: "PhotoCullCore.ImagePipeline", code: 1, userInfo: info)
-    }
-
-    /// Whether an `export` failure is decided by the input: image-core refused
-    /// these bytes or this edit, so the same call fails the same way every time
-    /// and there is nothing to wait for. Every other failure — reading the
-    /// source, creating or writing the destination — belongs to the disk and
-    /// may clear up on its own.
-    ///
-    /// This is the distinction the Immich uploader's render fallback turns on
-    /// (docs/ARCHITECTURE.md §5): a JPG-only keeper whose edit can never render
-    /// goes up as its archived original, while a render that failed on the way
-    /// to disk takes the queue's ordinary retry path.
-    public static func isInputDecided(_ error: Error) -> Bool {
-        var current: Error? = error
-        for _ in 0..<8 {
-            guard let error = current else { return false }
-            if error is ImageCoreError { return true }
-            current = (error as NSError).userInfo[NSUnderlyingErrorKey] as? Error
-        }
-        return false
+    static func pipelineError(_ msg: String) -> NSError {
+        NSError(domain: "PhotoCullCore.ImagePipeline", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: msg])
     }
 }
 
