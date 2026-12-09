@@ -39,6 +39,20 @@ public struct LocalLibraryClient: LibraryClient {
     /// so publishing never has to be optional.
     public let events: CullEventBus
 
+    /// Whether this library has an Immich target right now, so a finalize
+    /// stages its keeper rows for the one uploader of this root
+    /// (docs/ARCHITECTURE.md §5). Asked at finalize time, because the owner may
+    /// configure or clear the target without rebuilding the client.
+    private let immichConfigured: @Sendable () -> Bool
+    /// Where a decision that is not an error is reported (an edited keeper whose
+    /// render fell back, the undecided photos a Mac finalize honours as keep).
+    private let log: @Sendable (String) -> Void
+    /// Where a reject goes. Nil is the macOS Trash, which is what every Mac run
+    /// does; a headless check passes its own sink (`FinalizeHooks.trash`) so it
+    /// never moves a file into the owner's Trash. Instance-local by design:
+    /// never selected through config or environment.
+    private let trash: (@Sendable (URL) throws -> URL?)?
+
     /// `<parent of inbox>`: the library root that holds `.photocull/state.db`.
     private let root: URL
     /// The configured inbox itself (`PCConfig.paths.inbox`). It is not assumed
@@ -55,7 +69,10 @@ public struct LocalLibraryClient: LibraryClient {
     ///   judged after symlinks are resolved. Checked before the store is opened,
     ///   so a refused library never gets a `.photocull/` directory.
     public init(cfg: PCConfig, events: CullEventBus = CullEventBus(),
-                mode: LibraryMode = LibraryMode.current) throws {
+                mode: LibraryMode = LibraryMode.current,
+                immichConfigured: @escaping @Sendable () -> Bool = { false },
+                log: @escaping @Sendable (String) -> Void = { _ in },
+                trash: (@Sendable (URL) throws -> URL?)? = nil) throws {
         // One gate for both folders: `PCConfig.validate` asks the same function,
         // so Settings and this client cannot disagree about which database root
         // a config names or whether this mode may open it.
@@ -63,6 +80,9 @@ public struct LocalLibraryClient: LibraryClient {
         self.configuration = cfg
         self.mode = mode
         self.events = events
+        self.immichConfigured = immichConfigured
+        self.log = log
+        self.trash = trash
         self.root = URL(fileURLWithPath: roots.root)
         self.inbox = URL(fileURLWithPath: roots.inbox)
     }
@@ -164,29 +184,28 @@ public struct LocalLibraryClient: LibraryClient {
             }
             let folder = InboxReconcile.inboxFolder(inbox: inbox,
                                                     folderName: detail.session.folderName)
-            switch variant {
-            case .original:
-                guard let name = photo.jpgName, photo.jpgState == .complete else {
-                    throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
-                                                              variant: variant)
-                }
-                let url = folder.appendingPathComponent(name)
-                return LibraryImageAsset(url: url, etag: Self.etag(photo.jpgSHA256, url))
-            case .display:
-                // The JPG the Mac would have got from `FilePairs`, or the RAW of a
-                // stem whose JPG is gone (ImageIO decodes its embedded JPEG).
-                if let name = photo.jpgName, photo.jpgState == .complete {
-                    let url = folder.appendingPathComponent(name)
-                    return LibraryImageAsset(url: url, etag: Self.etag(photo.jpgSHA256, url))
-                }
-                guard let name = photo.rawName, photo.rawState == .complete else {
-                    throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
-                                                              variant: variant)
-                }
-                let url = folder.appendingPathComponent(name)
-                return LibraryImageAsset(url: url, etag: Self.etag(photo.rawSHA256, url))
+            guard let asset = Self.asset(for: photo, variant: variant, folder: folder) else {
+                throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
+                                                          variant: variant)
             }
+            return asset
         }
+    }
+
+    /// Where one photo's bytes are: the verified JPG when there is one, else -
+    /// for `.display` - the RAW (ImageIO decodes its embedded JPEG). A stem with
+    /// neither is absent, never guessed.
+    private static func asset(for photo: PhotoRecord, variant: LibraryImageVariant,
+                              folder: URL) -> LibraryImageAsset? {
+        if let name = photo.jpgName, photo.jpgState == .complete {
+            let url = folder.appendingPathComponent(name)
+            return LibraryImageAsset(url: url, etag: etag(photo.jpgSHA256, url))
+        }
+        guard variant == .display, let name = photo.rawName, photo.rawState == .complete else {
+            return nil
+        }
+        let url = folder.appendingPathComponent(name)
+        return LibraryImageAsset(url: url, etag: etag(photo.rawSHA256, url))
     }
 
     // MARK: - Ingest
@@ -245,29 +264,302 @@ public struct LocalLibraryClient: LibraryClient {
 
     // MARK: - Finalize
 
-    /// TODO(3b): the Mac's Finalize through the client.
+    /// The Mac's Finalize, on the store (docs/SLICE-3-PLAN.md "Mac Finalize").
     ///
-    /// It is not implemented here because the Mac's finalize is not the server's:
-    /// it writes `dump/` exports (`cfg.finalize.exportJPGs`), moves rejects to
-    /// the macOS Trash instead of `trash/<folder>/`, suffixes a colliding archive
-    /// name instead of refusing it, treats an undecided photo as keep rather
-    /// than refusing, and its Immich queue is drained by the Mac's own
-    /// `ImmichUploader`. Those belong to AppState's context, not to a
-    /// mode-agnostic library client.
+    /// It stays the Mac's Finalize: keeper JPGs go to `dump/` when the owner
+    /// asked for exports, rejects go to the macOS Trash, a colliding archive
+    /// name is suffixed instead of refused, an edited RAW-backed keeper is
+    /// archived as its render, and an undecided photo is a keep. Only the queue
+    /// and the session state come from the store, in this order per session:
     ///
-    /// The order is fixed by docs/SLICE-3-PLAN.md ("Mac Finalize"): claim the
-    /// session (`beginFinalize`) → `refuseStillArriving` (shared with the
-    /// server) → the Mac's undecided policy → build the sidecar **from the
-    /// store** and write it → `Finalize.runMultiPartial` with the Mac's default
-    /// hooks plus `beforeMoves` (`FinalizeQueue.stage`, from the archive names
-    /// that run planned) and `allMoved` (`FinalizeQueue.commit`). No sidecar →
-    /// store merge: the Mac no longer writes sidecars, and the one-time import
-    /// already happened at `openInboxFolder`.
+    /// 1. `beginFinalize` claims it: from that instant every edit and upload is
+    ///    refused, so nothing can arrive between the checks below and the moves.
+    /// 2. `FinalizeStorePolicy.stillArriving` - the server's declared-file check,
+    ///    shared with `CoreFinalizer` - runs right after the claim.
+    /// 3. The undecided count is reported, never a refusal (the Mac keeps them).
+    /// 4. The sidecar Finalize reads is built **from the store** and written: it
+    ///    is a write-through of the store's state, never a source (the one-time
+    ///    legacy import happened at `openInboxFolder`).
+    /// 5. `Finalize.run` moves the files with the Mac's default hooks plus
+    ///    `beforeMoves` - `FinalizeQueue.stage`, from the archive names that run
+    ///    planned - and `allMoved` - `FinalizeQueue.commit`, which marks the
+    ///    session `finalized` and its staged rows `pending` in one transaction.
+    /// 6. A refusal that moved nothing calls `abandonFinalize`; a failure that
+    ///    may have moved files calls `markRecovering`.
+    ///
+    /// Several sessions run in order and partially: a later one failing keeps
+    /// the ones already finalized, which `LibraryFinalizeOutcome.failure`
+    /// reports. Only a failure of the first session is thrown.
     public func finalize(_ request: LibraryFinalizeRequest) async throws -> LibraryFinalizeOutcome {
-        guard let first = request.sessionIDs.first else {
+        guard !request.sessionIDs.isEmpty else {
             throw LibraryStoreError.invalidValue("no sessions to finalize")
         }
-        throw LibraryClientError.finalizePendingAppState(sessionID: first)
+        // Blocking file and database work for minutes: its own system thread.
+        return try await Self.runBlocking { try self.runFinalize(request) }
+    }
+
+    public func finalizeSummary(sessionIDs: [String]) async throws -> [LibraryFinalizeSummary] {
+        try await Self.runBlocking { try self.runFinalizeSummary(sessionIDs) }
+    }
+
+    public func discardSessions(ids: [String]) async throws {
+        let discarded = try withStore { store in
+            try ids.filter { try store.discardSession(sessionID: $0) }
+        }
+        // The row is gone, so a listener treats it like a finalized session: no
+        // folder, no photos, nothing to show.
+        for id in discarded { events.publish(.sessionFinalized(id: id)) }
+    }
+
+    private func runFinalizeSummary(_ ids: [String]) throws -> [LibraryFinalizeSummary] {
+        try withStore { store in
+            try ids.map { id in
+                guard let record = try store.session(id: id) else {
+                    throw LibraryStoreError.sessionNotFound(id)
+                }
+                guard record.status != .finalized else {
+                    throw LibraryStoreError.sessionFinalized(id)
+                }
+                let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: record.folderName)
+                let summary = try FinalizeStorePolicy.summary(
+                    cfg: configuration, date: record.folderName, store: store,
+                    sessionID: id, folder: folder)
+                return LibraryFinalizeSummary(session: record, stats: summary.stats,
+                                              consent: summary.consent)
+            }
+        }
+    }
+
+    private func runFinalize(_ request: LibraryFinalizeRequest) throws -> LibraryFinalizeOutcome {
+        try requireSameRoots()
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+
+        // The dump export of a multi-session run lands in one folder named after
+        // the run, exactly as `Finalize.runMultiPartial` names it.
+        var dumpFolder = URL(fileURLWithPath: PCConfig.expandHome(configuration.paths.dump))
+        var total = FinalizeResult(sessions: 0, archived: 0, trashed: 0, dumped: 0, cropped: 0,
+                                   dumpFolder: "")
+        var finalized: [SessionRecord] = []
+        var failure: Error?
+        let dates = try request.sessionIDs.map { id -> String in
+            guard let record = try store.session(id: id) else {
+                throw LibraryStoreError.sessionNotFound(id)
+            }
+            return record.folderName
+        }
+        if request.exportJPGs, !dates.isEmpty {
+            dumpFolder = dumpFolder.appendingPathComponent(Finalize.dumpFolderName(dates: dates))
+        }
+        total.dumpFolder = dumpFolder.path
+
+        for (id, date) in zip(request.sessionIDs, dates) {
+            do {
+                let result = try finalizeOne(store: store, sessionID: id, date: date,
+                                             request: request,
+                                             dumpOverride: request.exportJPGs ? dumpFolder : nil,
+                                             finalized: &finalized)
+                total.sessions += result.sessions; total.archived += result.archived
+                total.trashed += result.trashed; total.dumped += result.dumped
+                total.cropped += result.cropped
+                total.retainedFolders += result.retainedFolders
+                total.archivedEdits += result.archivedEdits
+                total.editFallbacks += result.editFallbacks
+                total.archivedNames.merge(result.archivedNames) { _, new in new }
+                total.completedDates.append(date)
+            } catch {
+                failure = error
+                break
+            }
+        }
+        // A refusal of the first session (nothing moved) is an error like it has
+        // always been; a later one is reported next to what did finalize.
+        if finalized.isEmpty, let failure { throw failure }
+        return LibraryFinalizeOutcome(result: total, finalized: finalized,
+                                      failure: failure?.localizedDescription)
+    }
+
+    /// One session of the run above. Throws for a refusal (nothing moved, the
+    /// session is writable again) or a failure (possibly moved, held for repair).
+    private func finalizeOne(store: LibraryStore, sessionID: String, date: String,
+                             request: LibraryFinalizeRequest, dumpOverride: URL?,
+                             finalized: inout [SessionRecord]) throws -> FinalizeResult {
+        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: date)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw LibraryClientError.sessionFolderMissing(sessionID: sessionID)
+        }
+        // A `recovering` session resumes only once its interrupted moves really
+        // are repaired; it is `finalizing` from there on, so it is not claimed
+        // twice.
+        let resumed = try resumeRepairedSession(store, sessionID: sessionID, date: date)
+        if !resumed { try claim(store, sessionID: sessionID) }
+
+        // Nothing can arrive between these checks and the moves: the session is
+        // claimed, so every write is refused from here.
+        let arriving: Int
+        do {
+            arriving = try FinalizeStorePolicy.stillArriving(store: store, sessionID: sessionID)
+        } catch {
+            reopen(store, sessionID: sessionID, resumed: resumed)
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID,
+                reason: "Cannot read session \(date)'s files: \(error.localizedDescription)")
+        }
+        guard arriving == 0 else {
+            reopen(store, sessionID: sessionID, resumed: resumed)
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID,
+                reason: FinalizeStorePolicy.stillArrivingMessage(sessionID: date, count: arriving))
+        }
+        // The Mac keeps an undecided photo: silence would hide what the owner is
+        // about to archive, so the count is said out loud (never a refusal).
+        if let counts = try? store.cullCounts(sessionID: sessionID), counts.undecided > 0 {
+            log("\(date): \(counts.undecided) undecided photo(s) archived as keep")
+        }
+
+        // What Finalize moves is the store's state, written through as the
+        // sidecar Finalize reads (never merged back).
+        do {
+            try ServerFinalize.writeSidecar(
+                try FinalizeStorePolicy.sidecar(store: store, sessionID: sessionID, folder: folder),
+                cfg: configuration, date: date)
+        } catch {
+            reopen(store, sessionID: sessionID, resumed: resumed)
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID,
+                reason: "Cannot prepare session \(date): \(error.localizedDescription)")
+        }
+
+        // Set once the session lock is held and this run's queue rows are staged:
+        // from that point a failure may have moved a file.
+        var movesMayHaveStarted = false
+        var committed: SessionRecord?
+        let expected = request.expectations[date]
+        do {
+            let result = try Finalize.run(
+                cfg: configuration, date: date, dump: request.exportJPGs,
+                cropMode: request.cropMode, dumpOverride: dumpOverride,
+                hooks: FinalizeHooks(
+                    trash: trash,
+                    prepare: { preparation in
+                        // The owner reviewed a particular set of decisions, files
+                        // and edits: refuse instead of archiving something else.
+                        guard let expected else { return }
+                        guard expected.matches(preparation) else {
+                            throw FinalizeSafetyError(
+                                "Session \(date) changed since Finalize was opened; "
+                                + "please review and confirm again.")
+                        }
+                    },
+                    beforeMoves: { preparation in
+                        if immichConfigured() {
+                            try FinalizeQueue.stage(store: store, sessionID: sessionID,
+                                                    preparation: preparation)
+                        }
+                        movesMayHaveStarted = true
+                    },
+                    allMoved: {
+                        committed = try FinalizeQueue.commit(store: store, sessionID: sessionID)
+                    },
+                    log: { message in log("\(date): \(message)") }))
+            guard let record = committed else {
+                throw LibraryClientError.finalizeRefused(
+                    sessionID: sessionID,
+                    reason: "Finalize of \(date) moved every photo but was not recorded")
+            }
+            finalized.append(record)
+            // Derived data only: the archive is the keepers' only copy.
+            FinalizeQueue.dropDerivedData(cfg: configuration, date: date)
+            events.publish(.sessionFinalized(id: record.id))
+            if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
+                events.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
+            }
+            return result
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            // Another Finalize (or a save) holds the folder: nothing moved.
+            reopen(store, sessionID: sessionID, resumed: resumed)
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID,
+                reason: "Another Finalize owns session \(date); try again")
+        } catch {
+            if !movesMayHaveStarted, !ServerFinalize.interrupted(cfg: configuration, date: date) {
+                // Every refusal is decided under the session lock before a
+                // destination exists, so the session is writable again.
+                reopen(store, sessionID: sessionID, resumed: resumed)
+                if error is FinalizeSafetyError {
+                    throw LibraryClientError.finalizeRefused(
+                        sessionID: sessionID, reason: "\(error)")
+                }
+                throw LibraryClientError.finalizeRefused(
+                    sessionID: sessionID,
+                    reason: "Finalize of \(date) failed: \(error.localizedDescription)")
+            }
+            // It may have stopped between two moves: hold the session for the
+            // repair its recovery record describes.
+            markRecovering(store, sessionID: sessionID)
+            throw LibraryClientError.finalizeFailed(
+                sessionID: sessionID,
+                reason: "Finalize of \(date) stopped after moving files: \(error.localizedDescription). "
+                    + "Inspect \(folder.path)/\(ServerFinalize.recoveryRecordName) and its "
+                    + ".photocull-claims-* folder, repair the moves they describe, then finalize again.")
+        }
+    }
+
+    /// `recovering` -> `finalizing` for a session a crash left behind, or no-op
+    /// for any other status. Throws when the repair it asks for is not done:
+    /// `Finalize.run` has no resume of its own and would only fail again.
+    private func resumeRepairedSession(_ store: LibraryStore, sessionID: String,
+                                       date: String) throws -> Bool {
+        guard let current = try? store.session(id: sessionID), current.status == .recovering else {
+            return false
+        }
+        guard !ServerFinalize.interrupted(cfg: configuration, date: date) else {
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID,
+                reason: "Session \(date) is recovering from an interrupted finalize. Inspect "
+                    + "its \(ServerFinalize.recoveryRecordName) and .photocull-claims-* folder, "
+                    + "repair the moves they describe, then finalize again.")
+        }
+        try store.resumeFinalize(sessionID: sessionID)
+        return true
+    }
+
+    /// `open` -> `finalizing`.
+    private func claim(_ store: LibraryStore, sessionID: String) throws {
+        do {
+            try store.beginFinalize(sessionID: sessionID)
+        } catch let LibraryStoreError.invalidTransition(id, from, _) {
+            throw from == .finalized
+                ? LibraryStoreError.sessionFinalized(id)
+                : LibraryClientError.finalizeRefused(
+                    sessionID: sessionID,
+                    reason: "Session \(id) is \(from.rawValue); retry when it settles.")
+        }
+    }
+
+    /// A refusal that moved nothing makes the session writable again. A resumed
+    /// one may already have moved files in its interrupted run and its staged
+    /// rows describe them: it goes back to `recovering`, never to `open`.
+    private func reopen(_ store: LibraryStore, sessionID: String, resumed: Bool) {
+        if resumed {
+            markRecovering(store, sessionID: sessionID)
+            return
+        }
+        do {
+            try store.abandonFinalize(sessionID: sessionID)
+        } catch {
+            log("finalize: could not reopen \(sessionID) after a refusal: \(error.localizedDescription)")
+        }
+    }
+
+    private func markRecovering(_ store: LibraryStore, sessionID: String) {
+        do {
+            try store.markRecovering(sessionID: sessionID)
+        } catch {
+            log("finalize: could not mark \(sessionID) recovering: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Live changes
@@ -317,12 +609,18 @@ public struct LocalLibraryClient: LibraryClient {
         guard let detail = try store.detail(sessionID: id) else {
             throw LibraryStoreError.sessionNotFound(id)
         }
+        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: detail.session.folderName)
+        var assets: [String: LibraryImageAsset] = [:]
+        for photo in detail.photos {
+            assets[photo.stem] = Self.asset(for: photo, variant: .display, folder: folder)
+        }
         return LibrarySessionSnapshot(
             session: detail.session,
             photos: detail.photos,
             decisions: detail.decisions,
             counts: try store.cullCounts(sessionID: id),
-            upload: try store.uploadProgress(sessionID: id))
+            upload: try store.uploadProgress(sessionID: id),
+            assets: assets.compactMapValues { $0 })
     }
 
     private func notWritable(_ record: SessionRecord) -> LibraryStoreError {

@@ -13,11 +13,14 @@ public struct SessionCullCounts: Sendable, Equatable {
     public var total: Int
     public var keep: Int
     public var reject: Int
+    /// Photos the store holds a saved crop for: the sidebar's crop badge.
+    public var cropped: Int
 
-    public init(total: Int, keep: Int, reject: Int) {
+    public init(total: Int, keep: Int, reject: Int, cropped: Int = 0) {
         self.total = total
         self.keep = keep
         self.reject = reject
+        self.cropped = cropped
     }
 
     public var undecided: Int { max(0, total - keep - reject) }
@@ -53,7 +56,8 @@ extension LibraryStore {
                 }
                 counts[id] = SessionCullCounts(total: Int(statement.int64(at: 1) ?? 0),
                                                keep: Int(statement.int64(at: 2) ?? 0),
-                                               reject: Int(statement.int64(at: 3) ?? 0))
+                                               reject: Int(statement.int64(at: 3) ?? 0),
+                                               cropped: Int(statement.int64(at: 4) ?? 0))
             }
             return counts
         }
@@ -71,7 +75,8 @@ extension LibraryStore {
             }
             return SessionCullCounts(total: Int(statement.int64(at: 1) ?? 0),
                                      keep: Int(statement.int64(at: 2) ?? 0),
-                                     reject: Int(statement.int64(at: 3) ?? 0))
+                                     reject: Int(statement.int64(at: 3) ?? 0),
+                                     cropped: Int(statement.int64(at: 4) ?? 0))
         }
     }
 
@@ -111,7 +116,8 @@ extension LibraryStore {
         SELECT p.session_id,
                COUNT(*),
                COALESCE(SUM(CASE WHEN d.decision = 'keep' THEN 1 ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN d.decision = 'reject' THEN 1 ELSE 0 END), 0)
+               COALESCE(SUM(CASE WHEN d.decision = 'reject' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN d.crop_json IS NOT NULL THEN 1 ELSE 0 END), 0)
         FROM photos p
         LEFT JOIN decisions d
                ON d.session_id = p.session_id AND d.stem = p.stem

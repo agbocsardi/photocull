@@ -49,6 +49,10 @@ let allRunners: [(String, () throws -> Void)] = {
     // The Mac's library behind `LibraryClient` (Slice 3a): list/detail on the
     // store, stamped writes, the shared change stream, mode-gated roots.
     runners.append(("LocalLibraryClient", suiteLocalLibraryClient))
+    // The Mac's Finalize on that store (Slice 3b): the Mac's own file behaviour
+    // (Trash, dump, suffixing, undecided-is-keep) with the store's queue and
+    // session state.
+    runners.append(("MacFinalize", suiteMacFinalize))
     // The finalize route on that store: claim, store-authoritative sidecar,
     // finalized commit, and the reopen/recovering responses to a refusal.
     runners.append(("CoreFinalizer", suiteCoreFinalizer))
