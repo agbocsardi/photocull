@@ -179,7 +179,7 @@ func suiteLibraryStore() throws {
             try other.createSession(id: "skipped", date: "2026-12-09", folderName: "x")
             var illegal = false
             do {
-                try other.finalize(sessionID: "skipped", immich: [])
+                try other.finalize(sessionID: "skipped")
             } catch LibraryStoreError.invalidTransition(id: "skipped", from: .open, to: .finalized) {
                 illegal = true
             }
@@ -192,14 +192,35 @@ func suiteLibraryStore() throws {
             ImmichQueueEntry(stem: "A", kind: .jpg, archivePath: "A.jpg", captureMTime: 900),
             ImmichQueueEntry(stem: "B", kind: .raw, archivePath: "B.RAF", captureMTime: 901),
         ]
-        let finalized = try store.finalize(sessionID: "s", immich: entries, now: 2_000)
+        try store.stageImmichRows(sessionID: "s", entries: entries)
+        let staged = try store.immichQueue(sessionID: "s")
+        checkEqual(staged.map(\.status), [.staged, .staged],
+                   "a finalize stages its rows before it commits them")
+        checkEqual(try store.immichQueueCounts(), ImmichQueueCounts(),
+                   "staged rows are not queue state and are never counted")
+        checkEqual(try store.nextDueImmichRow(), nil, "the uploader cannot pick a staged row")
+
+        // A retried finalize stages the same keeper again: the row is replaced in
+        // place, not duplicated, so the queue never holds two rows for one file.
+        try store.stageImmichRows(sessionID: "s", entries: [
+            ImmichQueueEntry(stem: "a", kind: .jpg, archivePath: "A.jpg", captureMTime: 950),
+        ])
+        let restaged = try store.immichQueue(sessionID: "s")
+        checkEqual(restaged.count, 2, "re-staging a keeper adds no duplicate row")
+        checkEqual(restaged.first?.id, staged.first?.id, "the row keeps its id")
+        checkEqual(restaged.first?.captureMTime, 950, "and takes the newer staging")
+        checkEqual(restaged.first?.stem, "A", "the stem is stored uppercased")
+
+        let finalized = try store.finalize(sessionID: "s", now: 2_000)
         checkEqual(finalized.status, .finalized, "finalize moves to finalized")
         checkEqual(finalized.finalizedAt, 2_000, "finalize records finalized_at")
         checkEqual(finalized.rev, 3, "finalize bumps rev once")
 
         let queue = try store.immichQueue(sessionID: "s")
-        checkEqual(queue.count, 2, "both keepers are queued in the same transaction")
-        checkEqual(queue.first?.status, .pending, "queued keepers are pending")
+        checkEqual(queue.count, 2, "the committed queue holds both staged keepers")
+        checkEqual(queue.first?.status, .pending, "committed rows are pending")
+        checkEqual(queue.first?.id, staged.first?.id,
+                   "the commit publishes the staged row itself, not a copy")
         // The row names the archive folder the uploader resolves its file
         // against — the session's folder, not its display date: a v2 upload
         // session's folder is named after its id.
@@ -266,7 +287,19 @@ func suiteLibraryStore() throws {
 
         checkEqual(try store.beginFinalize(sessionID: "a").status, .finalizing,
                    "a retried finalize is accepted after the refusal")
-        try store.finalize(sessionID: "a", immich: [])
+        // A retried finalize stages its rows again; abandoning it must retract
+        // them, or the queue would hold work for a session that is open again.
+        try store.stageImmichRows(sessionID: "a", entries: [
+            ImmichQueueEntry(stem: "A", kind: .jpg, archivePath: "A.jpg", captureMTime: 10),
+        ])
+        checkEqual(try store.immichQueue(sessionID: "a").count, 1, "the retry staged its row")
+        checkEqual(try store.abandonFinalize(sessionID: "a").status, .open,
+                   "the retried finalize can be abandoned too")
+        checkEqual(try store.immichQueue(sessionID: "a").count, 0,
+                   "abandoning a finalize retracts the rows it staged")
+        checkEqual(try store.beginFinalize(sessionID: "a").status, .finalizing,
+                   "a third finalize is accepted")
+        try store.finalize(sessionID: "a")
         var finalizedRejected = false
         do { _ = try store.abandonFinalize(sessionID: "a") } catch LibraryStoreError.invalidTransition(
             id: "a", from: .finalized, to: .open) { finalizedRejected = true }
@@ -329,11 +362,14 @@ func suiteLibraryStore() throws {
         // Recovery finishes the finalize it interrupted.
         checkEqual(try store.resumeFinalize(sessionID: "r").status, .finalizing,
                    "resumeFinalize moves recovering → finalizing")
-        _ = try store.finalize(sessionID: "r", immich: [
+        try store.stageImmichRows(sessionID: "r", entries: [
             ImmichQueueEntry(stem: "A", kind: .jpg, archivePath: "A.jpg", captureMTime: 1),
         ])
+        _ = try store.finalize(sessionID: "r")
         checkEqual(try store.session(id: "r")?.status, .finalized,
                    "the resumed finalize completes")
+        checkEqual(try store.immichQueue(sessionID: "r").map(\.status), [.pending],
+                   "and publishes its staged row")
 
         // A finished session cannot go back to recovering.
         var refused = false

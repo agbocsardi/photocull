@@ -22,13 +22,14 @@ import PhotoCullServer
 // have moved files marks it `recovering` (the crash-recovery guard), and a
 // `recovering` session resumes only once that repair is really done.
 //
-// When an Immich target is configured (§5) the transaction that marks the
-// session `finalized` also writes its keepers into `immich_queue`, so the host's
-// one `ImmichUploader` has durable work the moment the finalize is recorded.
-// Those rows are built from the store and the session's archive folder
-// (`FinalizeCommit`), never from a list held in memory, so a finalize whose moves
-// finished but whose commit did not can still be completed: this route finishes
-// such a session from that same state instead of answering 404 for it.
+// When an Immich target is configured (§5) the finalize stages its keeper rows
+// under the session-folder lock, from the sidecar and pairs it is about to move,
+// and the transaction that marks the session `finalized` turns them `pending`, so
+// the host's one `ImmichUploader` has durable work the moment the finalize is
+// recorded (§2.4 step 4, `FinalizeQueue`). Nothing about the queue is derived
+// from the store or the archive after the fact, and nothing is completed outside
+// that transaction: a commit that fails leaves Finalize's own recovery record in
+// the folder, which is the repair a `recovering` session asks for.
 //
 // Blocking file and database I/O throughout: the server awaits it from its own
 // tasks.
@@ -36,21 +37,20 @@ import PhotoCullServer
 public struct CoreFinalizer: SessionFinalizer {
     public let cfg: PCConfig
     /// True when an Immich target is configured (§5): the keepers this finalize
-    /// archives are written to `immich_queue` in the same transaction that marks
-    /// the session `finalized`. Without a target nothing is queued.
+    /// is about to move are staged in `immich_queue` and become `pending` in the
+    /// transaction that marks the session `finalized`. Without a target nothing
+    /// is queued.
     private let immichConfigured: Bool
     /// Live-sync notifications (§3.1); nil in a host without one.
     private let events: CullEventBus?
     /// Where a skipped queue entry or archive-edit fallback is reported. Renders
     /// are derived data, so a failure is logged and the finalize goes on (§8).
     private let log: @Sendable (String) -> Void
-    /// Test seam, run once every file has moved and before the transaction that
-    /// records the finalize: throwing here is exactly the state a process death
-    /// or a refused commit leaves (the archive is complete, the session is not
-    /// finalized), which the startup settlement and a retried finalize must
-    /// complete. It runs before the queue rows are built, so a suite can also
-    /// take an archived file away to prove they do not depend on reading the
-    /// archive. A production host never sets it.
+    /// Test seam, run inside `allMoved` — once every file has moved, under the
+    /// recovery record, before the transaction that records the finalize.
+    /// Throwing here is exactly a store that refused the commit: the session goes
+    /// `recovering` with its rows still `staged`, i.e. unuploadable, and its
+    /// recovery record left in place. A production host never sets it.
     private let beforeCommit: (@Sendable () throws -> Void)?
 
     public init(cfg: PCConfig, immichConfigured: Bool = false,
@@ -91,17 +91,6 @@ public struct CoreFinalizer: SessionFinalizer {
         let date = record.folderName
         let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: date)
 
-        // Every file moved and only the commit is missing: Finalize removed the
-        // session folder after its last move, so a `finalizing` (the process
-        // died) or `recovering` (the commit was refused) session with no inbox
-        // folder but a real `archive/<folder>/` is finished here from durable
-        // state — the store's rows plus that archive — rather than left as a
-        // 404 that can never settle (§2.4 step 4). A further call is that 404,
-        // like any other session the folder of which is gone.
-        if record.status == .finalizing || record.status == .recovering,
-           FinalizeCommit.everyFileMoved(cfg: cfg, folderName: date) {
-            return try completeMovedFinalize(store, sessionID: sessionID, date: date)
-        }
         // A session whose folder went away for any other reason has nothing to
         // move, which is what this route has always answered.
         var isDirectory: ObjCBool = false
@@ -170,11 +159,15 @@ public struct CoreFinalizer: SessionFinalizer {
         // still-arriving, collision) has passed, and before any photo moves.
         // RAW-backed edited keepers are rendered there by Finalize itself.
         //
-        // Set by `run`'s `beforeMoves` hook: from that point the session lock is
-        // held and every refusal check has passed, so a failure now may have
+        // Set by `run`'s `beforeMoves` hook, once this finalize's queue rows are
+        // staged: from that point the session lock is held, every refusal check
+        // has passed and the run owns the session's queue, so a failure may have
         // moved a file. An ENOENT before it means the folder (or a source) went
         // away before anything could move.
         var movesMayHaveStarted = false
+        // Set by `run`'s `allMoved` hook: the one transaction that ended the
+        // session, so the answer reports it without a second read.
+        var finalized: SessionRecord?
         let result: ServerFinalizeResult
         do {
             try ServerFinalize.writeSidecar(
@@ -183,7 +176,22 @@ public struct CoreFinalizer: SessionFinalizer {
             result = try ServerFinalize.run(
                 cfg: cfg,
                 date: date,
-                beforeMoves: { _, _ in movesMayHaveStarted = true },
+                beforeMoves: { session, pairs, orphanRAWs in
+                    // §2.4 step 4/§5: the queue rows describe exactly the keepers
+                    // this run is about to move — the sidecar it acts on, the
+                    // files it moves, their mtimes read now — and they are
+                    // staged, invisible to the uploader, until the commit below.
+                    if immichConfigured {
+                        try FinalizeQueue.stage(store: store, sessionID: sessionID,
+                                                session: session, pairs: pairs,
+                                                orphanRAWs: orphanRAWs)
+                    }
+                    movesMayHaveStarted = true
+                },
+                commit: {
+                    try beforeCommit?()
+                    finalized = try FinalizeQueue.commit(store: store, sessionID: sessionID)
+                },
                 log: log)
         } catch let error as ServerFinalizeRefusal {
             // Every refusal is decided under the session lock before a
@@ -228,34 +236,16 @@ public struct CoreFinalizer: SessionFinalizer {
                                                    cfg: cfg)
         }
 
-        // Every file moved: commit the final row before anything derived is
-        // dropped, so a failure here leaves a `finalizing` session that still
-        // knows its folder rather than one that looks open again.
-        //
-        // §2.4 step 4: the keeper rows of `immich_queue` are written by this same
-        // transaction, built from the store and this session's archive folder;
-        // see `FinalizeCommit` for why they are never a list held in memory.
-        let finalized: SessionRecord
-        do {
-            try beforeCommit?()
-            let entries = immichConfigured
-                ? try FinalizeCommit.keeperEntries(store: store, sessionID: sessionID)
-                : []
-            finalized = try FinalizeCommit.commit(store: store, sessionID: sessionID,
-                                                  entries: entries)
-        } catch {
-            markRecovering(store, sessionID: sessionID)
+        // Every file moved and the transaction that records it ran inside
+        // Finalize's `allMoved` hook (see `FinalizeQueue`), so only derived data
+        // and the live-sync notifications are left: the archived date no longer
+        // has a staging folder or a preview cache, and the session is out of
+        // every list with fresh rows for the uploader to drain.
+        guard let finalized else {
             throw CullBackendError.scrubbedFailure(
-                "finalize \(date) moved every photo but could not be recorded: "
-                + "\(error.localizedDescription)", cfg: cfg)
+                "finalize \(date) moved every photo but was not recorded", cfg: cfg)
         }
-
-        // The photos are gone from the inbox and the durable §7 marker is
-        // already written: `ServerFinalize` records it as soon as the last photo
-        // has moved, before the session folder and its sidecar are removed.
-        FinalizeCommit.dropDerivedData(cfg: cfg, date: date)
-        // §3.1: the session is out of every list now, and the uploader has fresh
-        // rows to drain.
+        FinalizeQueue.dropDerivedData(cfg: cfg, date: date)
         events?.publish(.sessionFinalized(id: finalized.id))
         if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
             events?.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
@@ -264,33 +254,6 @@ public struct CoreFinalizer: SessionFinalizer {
                               status: finalized.status.rawValue, rev: finalized.rev,
                               total: result.total, keep: result.keep,
                               reject: result.reject, undecided: 0)
-    }
-
-    /// Finishes a session whose files all moved but whose commit never ran: the
-    /// same commit the normal path makes, from the same durable state (§2.4 step
-    /// 4). The counts come from the store, because Finalize's own run is over.
-    private func completeMovedFinalize(_ store: LibraryStore, sessionID: String,
-                                       date: String) throws -> SessionSummary {
-        let finalized: SessionRecord
-        do {
-            finalized = try FinalizeCommit.commit(store: store, sessionID: sessionID,
-                                                  immichConfigured: immichConfigured)
-        } catch {
-            throw CullBackendError.scrubbedFailure(
-                "session \(sessionID) moved every photo but its finalize could not be recorded: "
-                + "\(error.localizedDescription)", cfg: cfg)
-        }
-        FinalizeCommit.dropDerivedData(cfg: cfg, date: date)
-        events?.publish(.sessionFinalized(id: finalized.id))
-        if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
-            events?.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
-        }
-        let culled = (try? store.cullCounts()[sessionID])
-            ?? SessionCullCounts(total: 0, keep: 0, reject: 0)
-        return SessionSummary(id: finalized.id, date: date,
-                              status: finalized.status.rawValue, rev: finalized.rev,
-                              total: culled.total, keep: culled.keep,
-                              reject: culled.reject, undecided: 0)
     }
 
     /// `recovering` → `finalizing` for a session a crash left behind, or no-op
@@ -514,8 +477,8 @@ public struct CoreFinalizer: SessionFinalizer {
     }
 
     /// The store's record for `sessionID`, or 404. Whether its inbox folder is
-    /// still there is decided by the caller: a gone folder is a 404, unless the
-    /// moves had finished, which `everyFileMoved` turns into the commit below.
+    /// still there is decided by the caller: this route moves files where they
+    /// live, so a gone folder is a 404 whatever the status says.
     private func sessionRecord(_ store: LibraryStore, sessionID: String) throws -> SessionRecord {
         let record: SessionRecord?
         do {

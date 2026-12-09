@@ -46,12 +46,14 @@ private func tempLibrary(_ tag: String) throws -> URL {
 }
 
 /// Creates one open session, finalizes it and enqueues `entries` — the real
-/// path Finalize uses, so the queue rows are whatever the schema allows.
+/// path Finalize uses (stage under the session lock, then commit), so the queue
+/// rows are whatever the schema allows.
 private func queue(_ root: URL, _ entries: [ImmichQueueEntry]) throws -> LibraryStore {
     let store = try LibraryStore(root: root)
     try store.createSession(id: queueSession, date: queueDate, folderName: queueFolder)
     try store.beginFinalize(sessionID: queueSession)
-    try store.finalize(sessionID: queueSession, immich: entries)
+    try store.stageImmichRows(sessionID: queueSession, entries: entries)
+    try store.finalize(sessionID: queueSession)
     return store
 }
 

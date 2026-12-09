@@ -409,10 +409,15 @@ package struct FinalizePreparation {
     package let session: Session
     /// Every scanned source file identity (JPGs, RAWs, orphans) keyed by filename.
     package let identities: [String: FinalizeIdentity]
-    /// Every JPG pair on disk in this session folder (uppercased stem and source
-    /// JPG path). Uses plain value fields so `FinalizeSafety.swift` stays
-    /// standalone for focused check builds.
-    package let jpgPairs: [(stem: String, jpg: URL)]
+    /// Every JPG pair on disk in this session folder (uppercased stem, source
+    /// JPG path, and the RAW that goes with it when there is one). Uses plain
+    /// value fields so `FinalizeSafety.swift` stays standalone for focused check
+    /// builds.
+    package let jpgPairs: [(stem: String, jpg: URL, raw: URL?)]
+    /// Every RAW that has no JPG beside it, keyed by uppercased stem: Finalize
+    /// archives those too (unless the host trashes a rejected one), so a host can
+    /// describe them the way it describes a JPG pair's files.
+    package let orphanRAWs: [(stem: String, raw: URL)]
     /// Every photo on disk, by uppercased stem: JPG pairs and orphan RAWs. A
     /// host adds the upload manifest's stems to get the same photo set the
     /// other API routes serve.
@@ -438,7 +443,9 @@ package struct FinalizeHooks {
     /// Runs under the session lock after every preflight and destination check
     /// (including `strictDestinations`) has passed and before any claims folder
     /// or move starts. A server host renders its edited keepers here so a
-    /// refused finalize never renders and no edit can land in between.
+    /// refused finalize never renders and no edit can land in between; it stages
+    /// the session's Immich queue rows here too, from exactly the sidecar and
+    /// pairs about to move, before a byte does.
     package var beforeMoves: ((FinalizePreparation) throws -> Void)?
     /// Opt-in: refuse a destination name that is already taken instead of
     /// suffixing it with `_2`. Off by default — the Mac suffixes while the
@@ -447,7 +454,9 @@ package struct FinalizeHooks {
     /// Runs once every move succeeded and before the emptied session folder and
     /// its sidecar are removed. A host writes its durable finalized marker here
     /// (`docs/REMOTE-CULL.md` §7/§8), so the window between the last move and
-    /// the marker is as small as it can be.
+    /// the marker is as small as it can be, and a host records its own commit in
+    /// the same breath; a throw from either leaves the recovery record the run
+    /// still holds in place.
     package var allMoved: (() throws -> Void)?
     /// Opt-in: a RAW-only stem decided `reject` goes through the `trash` seam
     /// like any other reject. Off by default — the Mac archives orphan RAWs

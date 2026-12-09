@@ -690,7 +690,7 @@ func suiteUploadSessions() throws {
         checkEqual(try LibraryUploads.status(sessionID: "s-10", in: store).session.status,
                    .finalizing, "status still answers while finalizing")
 
-        try store.finalize(sessionID: "s-10", immich: [], now: 9_000)
+        try store.finalize(sessionID: "s-10", now: 9_000)
         expectStoreError("a finalized session refuses a declaration") {
             try declareUpload(manifest("s-10", [pair()]), in: store)
         } matches: { $0 == .sessionFinalized("s-10") }

@@ -107,15 +107,14 @@ func run(_ options: ServeOptions) async throws {
     let server = CullServer()
     // A crash during an earlier finalize may have left a session `finalizing`,
     // which every list hides and every write refuses: settle it before the
-    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3). A finalize whose
-    // files had all moved is completed here, with the same queue rows this host
-    // would have written, so it too needs to know about the target.
-    LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg,
-                                                   immichConfigured: uploader != nil,
-                                                   log: log)
-    // A host with an Immich target writes the just-archived keepers into
-    // `immich_queue` in the finalize's own transaction (§5); without one the
-    // finalize queues nothing.
+    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3). One that may
+    // have moved files keeps its recovery record and is held `recovering` for a
+    // repair; one that moved nothing is writable again.
+    LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg, log: log)
+    // A host with an Immich target stages the just-archived keepers in
+    // `immich_queue` under the finalize's own lock and hands them to the uploader
+    // in the transaction that ends the session (§5); without one the finalize
+    // queues nothing.
     let finalizer = CoreFinalizer(cfg: library.cfg, immichConfigured: uploader != nil,
                                   events: events, log: log)
     // Both once, at startup: the retention sweep and the listener.

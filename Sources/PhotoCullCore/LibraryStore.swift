@@ -178,6 +178,12 @@ public struct ImmichQueueEntry: Sendable, Equatable {
 public struct ImmichQueueRecord: Sendable, Equatable {
     public enum Status: String, Sendable {
         case pending, done, failed
+        /// Staged by a finalize that is holding its session's folder lock and
+        /// has not committed the session yet (docs/ARCHITECTURE.md §2.4 step 4).
+        /// The uploader never reads a staged row and no count reports one, so a
+        /// row whose files are still moving can never be uploaded; the commit
+        /// that ends the finalize is what makes them `pending`.
+        case staged
     }
 
     public var id: Int64
@@ -476,51 +482,31 @@ public final class LibraryStore {
     /// recovery is owed.
     @discardableResult
     public func abandonFinalize(sessionID: String) throws -> SessionRecord {
-        try transition(sessionID: sessionID, from: [.finalizing], to: .open)
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            guard current.status == .finalizing else {
+                throw transitionError(current, to: .open)
+            }
+            // Nothing moved, so nothing may stay queued: a staged row belongs to
+            // a finalize this session no longer has (§2.4 step 4).
+            try deleteStagedImmichRows(sessionID)
+            return try setStatus(current, .open)
+        }
     }
 
-    /// `finalizing` → `finalized`, inserting the keeper rows of the Immich queue
-    /// in the same transaction. Either both happen or neither does, so a crash
-    /// can never leave a finalized session with an empty queue.
+    /// `finalizing` → `finalized`, making the rows this finalize staged
+    /// `pending` in the same transaction (§2.4 step 4). Either both happen or
+    /// neither does, so a session can never be finalized with work in the queue
+    /// hidden from the uploader.
     @discardableResult
-    public func finalize(sessionID: String, immich entries: [ImmichQueueEntry],
+    public func finalize(sessionID: String,
                          now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionRecord {
         try db.transaction {
             let current = try lockedSession(sessionID)
             guard current.status == .finalizing else {
                 throw transitionError(current, to: .finalized)
             }
-            for entry in entries {
-                guard !entry.stem.isEmpty, !entry.archivePath.isEmpty else {
-                    throw LibraryStoreError.invalidValue("queue entry needs a stem and archive path")
-                }
-                let insert = try db.prepare("""
-                    INSERT INTO immich_queue
-                        (session_id, date, stem, kind, archive_path, capture_mtime,
-                         edit_json, status, attempts, next_retry_at)
-                    VALUES (:session, :date, :stem, :kind, :path, :mtime,
-                            :edit, 'pending', 0, 0)
-                    """)
-                try insert.bindText(sessionID, named: ":session")
-                // The row names the archive folder Finalize archived into, which
-                // is the session's own folder, not its display date: a v2 upload
-                // session's folder is named after its id (the finalize route keys
-                // every file on the folder name), so `archive/<date>/<path>` has
-                // to be built from that name to find the file.
-                try insert.bindText(current.folderName, named: ":date")
-                try insert.bindText(entry.stem.uppercased(), named: ":stem")
-                try insert.bindText(entry.kind.rawValue, named: ":kind")
-                try insert.bindText(entry.archivePath, named: ":path")
-                try insert.bindInt64(entry.captureMTime, named: ":mtime")
-                if let edit = entry.editJSON {
-                    try insert.bindText(edit, named: ":edit")
-                } else {
-                    try insert.bindNull(named: ":edit")
-                }
-                guard try insert.step() == .done else {
-                    throw LibraryStoreError.invalidValue("queue insert returned a row")
-                }
-            }
+            try markStagedImmichRowsPending(sessionID)
             let update = try db.prepare("""
                 UPDATE sessions SET status = 'finalized', finalized_at = :now, rev = rev + 1
                 WHERE id = :id

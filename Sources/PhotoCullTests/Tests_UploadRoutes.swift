@@ -471,7 +471,7 @@ func suiteUploadRoutes() throws {
             checkEqual(status(redeclareWhileFinalizing), 409,
                        "re-declaring a finalizing session is 409")
 
-            _ = try store.finalize(sessionID: "shoot-5", immich: [])
+            _ = try store.finalize(sessionID: "shoot-5")
 
             // A finalized session is gone: its folder and photos are history.
             let statusFinalized = try await client.request("GET", "/api/uploads/sessions/shoot-5")
