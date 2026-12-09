@@ -71,28 +71,52 @@ func run(_ options: ServeOptions) async throws {
         log("inbox \(library.cfg.paths.inbox) does not exist; serving an empty session list")
     }
 
-    // §9: the hand-off is opt-in. Without the flags nothing is queued, no health
-    // field appears, and the finalize route is the plain §8 one.
-    let handoff: ImmichHandoff?
+    // §3.1: one in-process bus. The backends, the upload receiver, the finalizer
+    // and the uploader publish to it; `GET /api/events` reads it. Built before the
+    // uploader so the uploader's own settles (`immich_updated`) reach connected
+    // clients too.
+    let events = CullEventBus()
+
+    // §5: the upload hand-off is opt-in. Without the flags nothing is queued, no
+    // `immich` field appears in health, and `/api/immich/*` does not exist.
+    // One uploader per library root.
+    //
+    // No migration of the retired file queue (`<data root>/.photocull-immich/`,
+    // one record per date) is attempted: this host layout never ran against an
+    // owner's real library, so there is no legacy queue to import. A first run
+    // simply starts with an empty `immich_queue`, and a date that the old
+    // hand-off had queued is not re-uploaded by itself.
+    let uploader: ImmichUploader?
     if let immich {
-        handoff = try ImmichHandoff(cfg: library.cfg, target: immich, log: log)
+        do {
+            uploader = try ImmichUploader(
+                root: URL(fileURLWithPath: library.cfg.paths.inbox).deletingLastPathComponent(),
+                origin: immich.origin, apiKey: immich.apiKey, mode: library.mode,
+                events: events, log: log)
+        } catch {
+            throw StartupError("could not start Immich uploads: \(error)")
+        }
         log("immich uploads to \(immich.origin.absoluteString)")
-        let counts = ImmichQueue.counts(cfg: library.cfg)
-        log("immich queue: \(counts.pending) pending, \(counts.failed) failed")
+        if let counts = try? await uploader?.immichStatus() {
+            log("immich queue: \(counts.pending) pending, \(counts.failed) failed")
+        }
     } else {
-        handoff = nil
+        uploader = nil
     }
 
     let server = CullServer()
     // A crash during an earlier finalize may have left a session `finalizing`,
     // which every list hides and every write refuses: settle it before the
-    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3).
+    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3). One that may
+    // have moved files keeps its recovery record and is held `recovering` for a
+    // repair; one that moved nothing is writable again.
     LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg, log: log)
-    // Edits rendered here are the hand-off's to upload, so only a host without
-    // one deletes them as part of the finalize cleanup (§7/§9). A host with a
-    // hand-off renders them itself, from the authoritative sidecar it finalizes (§8).
-    let core = CoreFinalizer(cfg: library.cfg, keepsEditsForImmich: handoff != nil, log: log)
-    let finalizer: any SessionFinalizer = handoff.map { ImmichFinalizer(base: core, handoff: $0) } ?? core
+    // A host with an Immich target stages the just-archived keepers in
+    // `immich_queue` under the finalize's own lock and hands them to the uploader
+    // in the transaction that ends the session (§5); without one the finalize
+    // queues nothing.
+    let finalizer = CoreFinalizer(cfg: library.cfg, immichConfigured: uploader != nil,
+                                  events: events, log: log)
     // Both once, at startup: the retention sweep and the listener.
     TrashRetention.sweep(cfg: library.cfg, days: options.trashRetentionDays, log: log)
     do {
@@ -101,19 +125,22 @@ func run(_ options: ServeOptions) async throws {
                                token: token,
                                staticRoot: pwa,
                                backend: LibraryCullBackend(cfg: library.cfg,
-                                                           hostName: ProcessInfo.processInfo.hostName),
+                                                           hostName: ProcessInfo.processInfo.hostName,
+                                                           events: events),
                                // This host receives a Mac's library (§7) and
                                // finalizes sessions where they live (§8); the
                                // app's API does neither.
                                sync: CoreSyncReceiver(cfg: library.cfg),
                                // §3.2: the v2 upload routes exist only here.
-                               upload: CoreUploadReceiver(cfg: library.cfg),
-                               finalize: finalizer)
+                               upload: CoreUploadReceiver(cfg: library.cfg, events: events),
+                               finalize: finalizer,
+                               events: events,
+                               immich: uploader)
     } catch {
         throw StartupError("could not start the server: \(error)")
     }
     // Resume whatever the last run left queued, then keep watching for more.
-    handoff?.start()
+    await uploader?.start()
 
     let boundPort = await server.boundPort ?? options.port
     log("listening on http://\(CullServer.defaultHost):\(boundPort)")
@@ -126,7 +153,7 @@ func run(_ options: ServeOptions) async throws {
     await termination.wait()
     log("stopping")
     // Stop uploading first: a running transfer must not outlive the host.
-    await handoff?.stop()
+    await uploader?.stop()
     await server.stop()
 }
 

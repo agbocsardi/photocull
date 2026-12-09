@@ -776,4 +776,38 @@ func suiteCoreFinalizer() throws {
         checkEqual(onDisk.get("DSCF0180"), .reject, "the Mac's newer reject is kept")
         checkEqual(onDisk.stamp("DSCF0180", .decision), 200, "with its stamp")
     }
+
+    // MARK: - a resumed session's refusal goes back to recovering, rows kept
+
+    asyncBlock("resumed-refusal") {
+        let (root, cfg) = try tempLibrary("resumed-refusal")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-08"
+        try writeFile(sessionFile(root, date, "DSCF0190.JPG"), Data(repeating: 0x58, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0190", value: .decision(.keep), at: LibraryStore.nowMilliseconds()),
+        ])
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: id)
+        // The interrupted run had already archived and staged another keeper.
+        try store.stageImmichRows(sessionID: id, entries: [
+            ImmichQueueEntry(stem: "DSCF0001", kind: .jpg, archivePath: "DSCF0001.JPG", captureMTime: 1),
+        ])
+        try store.markRecovering(sessionID: id)
+        store.close()
+        // The retry hits a collision before moving anything.
+        try writeFile(archived(root, date, "DSCF0190.JPG"), Data([1]))
+        do {
+            _ = try await CoreFinalizer(cfg: cfg, immichConfigured: true).finalize(sessionID: id)
+            check(false, "the collision refuses the retry")
+        } catch {}
+        checkEqual(try status(root, id), .recovering,
+                   "a resumed session's refusal returns it to recovering, not open")
+        let after = try LibraryStore(root: root)
+        defer { after.close() }
+        checkEqual(try after.immichQueue(sessionID: id).map(\.stem), ["DSCF0001"],
+                   "the earlier run's staged row survives the refusal")
+    }
 }

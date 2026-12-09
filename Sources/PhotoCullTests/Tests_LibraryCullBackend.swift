@@ -280,7 +280,7 @@ func suiteLibraryCullBackend() throws {
             else { check(false, "recovering is 409 (got \(error))") }
         }
 
-        try store.finalize(sessionID: finalizingID, immich: [])
+        try store.finalize(sessionID: finalizingID)
         do {
             _ = try await backend.applyChanges(id: finalizingID, changes: change)
             check(false, "a finalized session refuses changes")

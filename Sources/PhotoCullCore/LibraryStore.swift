@@ -178,6 +178,12 @@ public struct ImmichQueueEntry: Sendable, Equatable {
 public struct ImmichQueueRecord: Sendable, Equatable {
     public enum Status: String, Sendable {
         case pending, done, failed
+        /// Staged by a finalize that is holding its session's folder lock and
+        /// has not committed the session yet (docs/ARCHITECTURE.md §2.4 step 4).
+        /// The uploader never reads a staged row and no count reports one, so a
+        /// row whose files are still moving can never be uploaded; the commit
+        /// that ends the finalize is what makes them `pending`.
+        case staged
     }
 
     public var id: Int64
@@ -476,46 +482,31 @@ public final class LibraryStore {
     /// recovery is owed.
     @discardableResult
     public func abandonFinalize(sessionID: String) throws -> SessionRecord {
-        try transition(sessionID: sessionID, from: [.finalizing], to: .open)
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            guard current.status == .finalizing else {
+                throw transitionError(current, to: .open)
+            }
+            // Nothing moved, so nothing may stay queued: a staged row belongs to
+            // a finalize this session no longer has (§2.4 step 4).
+            try deleteStagedImmichRows(sessionID)
+            return try setStatus(current, .open)
+        }
     }
 
-    /// `finalizing` → `finalized`, inserting the keeper rows of the Immich queue
-    /// in the same transaction. Either both happen or neither does, so a crash
-    /// can never leave a finalized session with an empty queue.
+    /// `finalizing` → `finalized`, making the rows this finalize staged
+    /// `pending` in the same transaction (§2.4 step 4). Either both happen or
+    /// neither does, so a session can never be finalized with work in the queue
+    /// hidden from the uploader.
     @discardableResult
-    public func finalize(sessionID: String, immich entries: [ImmichQueueEntry],
+    public func finalize(sessionID: String,
                          now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionRecord {
         try db.transaction {
             let current = try lockedSession(sessionID)
             guard current.status == .finalizing else {
                 throw transitionError(current, to: .finalized)
             }
-            for entry in entries {
-                guard !entry.stem.isEmpty, !entry.archivePath.isEmpty else {
-                    throw LibraryStoreError.invalidValue("queue entry needs a stem and archive path")
-                }
-                let insert = try db.prepare("""
-                    INSERT INTO immich_queue
-                        (session_id, date, stem, kind, archive_path, capture_mtime,
-                         edit_json, status, attempts, next_retry_at)
-                    VALUES (:session, :date, :stem, :kind, :path, :mtime,
-                            :edit, 'pending', 0, 0)
-                    """)
-                try insert.bindText(sessionID, named: ":session")
-                try insert.bindText(current.date, named: ":date")
-                try insert.bindText(entry.stem.uppercased(), named: ":stem")
-                try insert.bindText(entry.kind.rawValue, named: ":kind")
-                try insert.bindText(entry.archivePath, named: ":path")
-                try insert.bindInt64(entry.captureMTime, named: ":mtime")
-                if let edit = entry.editJSON {
-                    try insert.bindText(edit, named: ":edit")
-                } else {
-                    try insert.bindNull(named: ":edit")
-                }
-                guard try insert.step() == .done else {
-                    throw LibraryStoreError.invalidValue("queue insert returned a row")
-                }
-            }
+            try markStagedImmichRowsPending(sessionID)
             let update = try db.prepare("""
                 UPDATE sessions SET status = 'finalized', finalized_at = :now, rev = rev + 1
                 WHERE id = :id
@@ -533,6 +524,8 @@ public final class LibraryStore {
     /// is refused until `resumeFinalize` + `finalize` complete. Idempotent.
     @discardableResult
     public func markRecovering(sessionID: String) throws -> SessionRecord {
+        // Staged rows are kept: a recovering session may already have moved the
+        // files they describe, and only its eventual commit may publish them.
         try db.transaction {
             let current = try lockedSession(sessionID)
             if current.status == .recovering { return current }
@@ -544,12 +537,12 @@ public final class LibraryStore {
     }
 
     /// `recovering` → `finalizing`, once the interrupted file moves were
-    /// repaired. Idempotent while already finalizing.
+    /// repaired. Not idempotent: exactly one request wins the resume, so a
+    /// second one can't treat a live finalize as its own.
     @discardableResult
     public func resumeFinalize(sessionID: String) throws -> SessionRecord {
         try db.transaction {
             let current = try lockedSession(sessionID)
-            if current.status == .finalizing { return current }
             guard current.status == .recovering else {
                 throw transitionError(current, to: .finalizing)
             }

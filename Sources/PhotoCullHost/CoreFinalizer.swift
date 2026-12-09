@@ -1,5 +1,6 @@
 import Foundation
 import PhotoCullCore
+import PhotoCullImmich
 import PhotoCullServer
 
 // CoreFinalizer.swift — the `/api/sessions/{id}/finalize` side of a host that
@@ -21,24 +22,46 @@ import PhotoCullServer
 // have moved files marks it `recovering` (the crash-recovery guard), and a
 // `recovering` session resumes only once that repair is really done.
 //
+// When an Immich target is configured (§5) the finalize stages its keeper rows
+// under the session-folder lock, from the sidecar and pairs it is about to move,
+// and the transaction that marks the session `finalized` turns them `pending`, so
+// the host's one `ImmichUploader` has durable work the moment the finalize is
+// recorded (§2.4 step 4, `FinalizeQueue`). Nothing about the queue is derived
+// from the store or the archive after the fact, and nothing is completed outside
+// that transaction: a commit that fails leaves Finalize's own recovery record in
+// the folder, which is the repair a `recovering` session asks for.
+//
 // Blocking file and database I/O throughout: the server awaits it from its own
 // tasks.
 
 public struct CoreFinalizer: SessionFinalizer {
     public let cfg: PCConfig
-    /// True when a §9 Immich hand-off is configured: it uploads this date's
-    /// rendered edits after the finalize, so the server renders them itself
-    /// (from the authoritative sidecar) and they must survive the cleanup.
-    private let keepsEditsForImmich: Bool
-    /// Where a skipped render or archive-edit fallback is reported. Renders are
-    /// derived data, so a failure is logged and the finalize goes on (§8).
+    /// True when an Immich target is configured (§5): the keepers this finalize
+    /// is about to move are staged in `immich_queue` and become `pending` in the
+    /// transaction that marks the session `finalized`. Without a target nothing
+    /// is queued.
+    private let immichConfigured: Bool
+    /// Live-sync notifications (§3.1); nil in a host without one.
+    private let events: CullEventBus?
+    /// Where a skipped queue entry or archive-edit fallback is reported. Renders
+    /// are derived data, so a failure is logged and the finalize goes on (§8).
     private let log: @Sendable (String) -> Void
+    /// Test seam, run inside `allMoved` — once every file has moved, under the
+    /// recovery record, before the transaction that records the finalize.
+    /// Throwing here is exactly a store that refused the commit: the session goes
+    /// `recovering` with its rows still `staged`, i.e. unuploadable, and its
+    /// recovery record left in place. A production host never sets it.
+    private let beforeCommit: (@Sendable () throws -> Void)?
 
-    public init(cfg: PCConfig, keepsEditsForImmich: Bool = false,
-                log: @escaping @Sendable (String) -> Void = { _ in }) {
+    public init(cfg: PCConfig, immichConfigured: Bool = false,
+                events: CullEventBus? = nil,
+                log: @escaping @Sendable (String) -> Void = { _ in },
+                beforeCommit: (@Sendable () throws -> Void)? = nil) {
         self.cfg = cfg
-        self.keepsEditsForImmich = keepsEditsForImmich
+        self.immichConfigured = immichConfigured
+        self.events = events
         self.log = log
+        self.beforeCommit = beforeCommit
     }
 
     /// `<parent of inbox>`: the library root that holds `.photocull/state.db`.
@@ -68,6 +91,14 @@ public struct CoreFinalizer: SessionFinalizer {
         let date = record.folderName
         let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: date)
 
+        // A session whose folder went away for any other reason has nothing to
+        // move, which is what this route has always answered.
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
+        }
+
         // A `recovering` session resumes only once its interrupted moves really
         // are repaired (`resumeRepairedSession`); it is `finalizing` from there
         // on, so it must not be claimed a second time.
@@ -94,7 +125,7 @@ public struct CoreFinalizer: SessionFinalizer {
         // the upload answered 410 forever: the original would never reach the
         // archive. Runs after the claim and for a resumed session too, before
         // anything moves.
-        try refuseStillArriving(store, sessionID: sessionID)
+        try refuseStillArriving(store, sessionID: sessionID, resumed: resumed)
 
         // §2.4: the store's own undecided count — now the merged one — decides
         // whether there is anything to move. Read after the claim, so no edit
@@ -110,10 +141,10 @@ public struct CoreFinalizer: SessionFinalizer {
                         + "undecided photo(s); decide every photo before finalizing")
                 }
             } catch let error as CullBackendError {
-                reopen(store, sessionID: sessionID)
+                reopen(store, sessionID: sessionID, resumed: resumed)
                 throw error
             } catch {
-                reopen(store, sessionID: sessionID)
+                reopen(store, sessionID: sessionID, resumed: resumed)
                 throw CullBackendError.scrubbedFailure("cannot count session \(sessionID): "
                     + "\(error.localizedDescription)", cfg: cfg)
             }
@@ -123,16 +154,20 @@ public struct CoreFinalizer: SessionFinalizer {
         // (still only fields whose store stamp is at least the sidecar's, so no
         // Mac edit is overwritten and no stamp is lowered), through the same
         // pinned, no-follow folder Finalize will open.
-        // Rendering runs inside `run`'s `beforeMoves` hook — under the session
-        // lock, after every refusal check (locked, undecided, still-arriving,
-        // collision) has passed, from the exact locked sidecar and scanned
-        // pairs, and before any photo moves.
-        var rendered: EditRenderPlan?
-        // Set by `run`'s `beforeMoves` hook: from that point the session lock is
-        // held and every refusal check has passed, so a failure now may have
+        // The §8 policy runs inside `run`'s `beforeMoves` hook — under the
+        // session lock, after every refusal check (locked, undecided,
+        // still-arriving, collision) has passed, and before any photo moves.
+        // RAW-backed edited keepers are rendered there by Finalize itself.
+        //
+        // Set by `run`'s `beforeMoves` hook, once this finalize's queue rows are
+        // staged: from that point the session lock is held, every refusal check
+        // has passed and the run owns the session's queue, so a failure may have
         // moved a file. An ENOENT before it means the folder (or a source) went
         // away before anything could move.
         var movesMayHaveStarted = false
+        // Set by `run`'s `allMoved` hook: the one transaction that ended the
+        // session, so the answer reports it without a second read.
+        var finalized: SessionRecord?
         let result: ServerFinalizeResult
         do {
             try ServerFinalize.writeSidecar(
@@ -141,18 +176,28 @@ public struct CoreFinalizer: SessionFinalizer {
             result = try ServerFinalize.run(
                 cfg: cfg,
                 date: date,
-                beforeMoves: { session, jpgPairs in
-                    movesMayHaveStarted = true
-                    if keepsEditsForImmich {
-                        rendered = renderEdits(session: session, jpgPairs: jpgPairs, date: date)
+                beforeMoves: { session, pairs, orphanRAWs in
+                    // §2.4 step 4/§5: the queue rows describe exactly the keepers
+                    // this run is about to move — the sidecar it acts on, the
+                    // files it moves, their mtimes read now — and they are
+                    // staged, invisible to the uploader, until the commit below.
+                    if immichConfigured {
+                        try FinalizeQueue.stage(store: store, sessionID: sessionID,
+                                                session: session, pairs: pairs,
+                                                orphanRAWs: orphanRAWs)
                     }
+                    movesMayHaveStarted = true
+                },
+                commit: {
+                    try beforeCommit?()
+                    finalized = try FinalizeQueue.commit(store: store, sessionID: sessionID)
                 },
                 log: log)
         } catch let error as ServerFinalizeRefusal {
             // Every refusal is decided under the session lock before a
             // destination exists, so nothing moved and the session is writable
             // again.
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             switch error {
             case .locked(let message):
                 throw CullBackendError.locked(message)
@@ -164,7 +209,7 @@ public struct CoreFinalizer: SessionFinalizer {
             // Nothing could have moved yet, so the session is writable again. A
             // folder that is gone has nothing to finalize; any other vanished
             // file is a plain failure.
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             guard FileManager.default.fileExists(atPath: folder.path) else {
                 throw CullBackendError.notFound("unknown session \(sessionID)")
             }
@@ -179,7 +224,7 @@ public struct CoreFinalizer: SessionFinalizer {
             if ServerFinalize.interrupted(cfg: cfg, date: date) {
                 markRecovering(store, sessionID: sessionID)
             } else {
-                reopen(store, sessionID: sessionID)
+                reopen(store, sessionID: sessionID, resumed: resumed)
             }
             if let error = error as? SyncError {
                 throw CullBackendError.scrubbedFailure(error.description, cfg: cfg)
@@ -191,32 +236,20 @@ public struct CoreFinalizer: SessionFinalizer {
                                                    cfg: cfg)
         }
 
-        // Every file moved: commit the final row before anything derived is
-        // dropped, so a failure here leaves a `finalizing` session that still
-        // knows its folder rather than one that looks open again.
-        let finalized: SessionRecord
-        do {
-            // The §9 Immich queue switch is a later slice: the file-based
-            // hand-off keeps enqueueing the date after this returns, so the
-            // store's own queue rows are left empty.
-            finalized = try store.finalize(sessionID: sessionID, immich: [])
-        } catch {
-            markRecovering(store, sessionID: sessionID)
+        // Every file moved and the transaction that records it ran inside
+        // Finalize's `allMoved` hook (see `FinalizeQueue`), so only derived data
+        // and the live-sync notifications are left: the archived date no longer
+        // has a staging folder or a preview cache, and the session is out of
+        // every list with fresh rows for the uploader to drain.
+        guard let finalized else {
             throw CullBackendError.scrubbedFailure(
-                "finalize \(date) moved every photo but could not be recorded: "
-                + "\(error.localizedDescription)", cfg: cfg)
+                "finalize \(date) moved every photo but was not recorded", cfg: cfg)
         }
-
-        // The photos are gone from the inbox and the durable §7 marker is
-        // already written: `ServerFinalize` records it as soon as the last photo
-        // has moved, before the session folder and its sidecar are removed.
-        // Only now is the server's render set final: prune stems that no longer
-        // carry an edit and key the surviving renders on the archive names
-        // Finalize gave each source.
-        if keepsEditsForImmich, let rendered {
-            finishEdits(rendered, date: date, archivedNames: result.archivedNames)
+        FinalizeQueue.dropDerivedData(cfg: cfg, date: date)
+        events?.publish(.sessionFinalized(id: finalized.id))
+        if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
+            events?.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
         }
-        dropDerivedData(date: date)
         return SessionSummary(id: finalized.id, date: date,
                               status: finalized.status.rawValue, rev: finalized.rev,
                               total: result.total, keep: result.keep,
@@ -246,6 +279,9 @@ public struct CoreFinalizer: SessionFinalizer {
         }
         do {
             try store.resumeFinalize(sessionID: sessionID)
+        } catch LibraryStoreError.invalidTransition(let id, let from, _) {
+            // Another request resumed it first and owns the finalize now.
+            throw CullBackendError.locked("session \(id) is \(from.rawValue); retry later")
         } catch let error as LibraryStoreError {
             throw Self.backendError(error, cfg: cfg)
         } catch {
@@ -275,7 +311,14 @@ public struct CoreFinalizer: SessionFinalizer {
     /// Returns a session whose finalize was refused before it moved anything.
     /// Best effort: the refusal is the answer the caller gets, and a session
     /// left `finalizing` is reported as such by every later request.
-    private func reopen(_ store: LibraryStore, sessionID: String) {
+    private func reopen(_ store: LibraryStore, sessionID: String, resumed: Bool) {
+        // A resumed session may already have moved files in its interrupted
+        // run, and its staged rows describe them: a refusal sends it back to
+        // `recovering` with those rows kept, never to `open`.
+        if resumed {
+            markRecovering(store, sessionID: sessionID)
+            return
+        }
         do {
             try store.abandonFinalize(sessionID: sessionID)
         } catch {
@@ -287,7 +330,7 @@ public struct CoreFinalizer: SessionFinalizer {
     /// store's equivalent of the legacy manifest's still-arriving check (§3.2):
     /// a declared slot (`*_name` set) that is `missing` or `partial` is an
     /// upload in flight, and moving the session now would strand it.
-    private func refuseStillArriving(_ store: LibraryStore, sessionID: String) throws {
+    private func refuseStillArriving(_ store: LibraryStore, sessionID: String, resumed: Bool) throws {
         let rows: [PhotoRecord]
         let rejected: Set<String>
         do {
@@ -295,7 +338,7 @@ public struct CoreFinalizer: SessionFinalizer {
             rejected = Set(try store.decisions(sessionID: sessionID)
                 .filter { $0.decision == .reject }.map(\.stem))
         } catch {
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             throw CullBackendError.scrubbedFailure("cannot read session \(sessionID)'s files: "
                 + "\(error.localizedDescription)", cfg: cfg)
         }
@@ -307,7 +350,7 @@ public struct CoreFinalizer: SessionFinalizer {
                    && !rejected.contains(row.stem) ? 1 : 0)
         }
         guard arriving == 0 else {
-            reopen(store, sessionID: sessionID)
+            reopen(store, sessionID: sessionID, resumed: resumed)
             throw CullBackendError.conflict("session \(sessionID) has \(arriving) file(s) "
                 + "still arriving; finish the upload before finalizing")
         }
@@ -443,8 +486,9 @@ public struct CoreFinalizer: SessionFinalizer {
         return session
     }
 
-    /// The store's record for `sessionID`, or 404. Also refuses a session whose
-    /// inbox folder is gone, the same way the date lookup used to.
+    /// The store's record for `sessionID`, or 404. Whether its inbox folder is
+    /// still there is decided by the caller: this route moves files where they
+    /// live, so a gone folder is a 404 whatever the status says.
     private func sessionRecord(_ store: LibraryStore, sessionID: String) throws -> SessionRecord {
         let record: SessionRecord?
         do {
@@ -455,12 +499,6 @@ public struct CoreFinalizer: SessionFinalizer {
         }
         guard let record else {
             throw CullBackendError.notFound("unknown session \(sessionID)")
-        }
-        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: record.folderName)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
         }
         return record
     }
@@ -485,94 +523,5 @@ public struct CoreFinalizer: SessionFinalizer {
             return .scrubbedFailure("state.db schema \(found) is newer than this host supports "
                                     + "(\(supported)); update the host", cfg: cfg)
         }
-    }
-
-    // MARK: - Edited keepers (§8/§9)
-
-    private struct EditRenderPlan {
-        /// Renders present on disk to key on `archivedNames`: everything this
-        /// finalize rendered.
-        var rekeyJobs: [ImmichEdits.Job]
-        /// Filenames expected for edited keepers in `.photocull-edits/<date>/`.
-        /// Any other file (cleared edit, rejected photo) is pruned once the
-        /// moves finish.
-        var keepingNames: Set<String>
-    }
-
-    /// Renders every edited keeper this date finalizes, straight into the folder
-    /// the §9 hand-off uploads from, so nothing has to be copied there later.
-    /// Runs under the session lock from the locked sidecar snapshot. A failed
-    /// render is reported and skipped: that keeper's original uploads without
-    /// an edit.
-    private func renderEdits(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String) -> EditRenderPlan? {
-        guard SyncStore.validDate(date) else {
-            log("immich edits: \(date): not a dated session folder; no edited keepers rendered")
-            return nil
-        }
-        do {
-            // Check whether anything needs a render before creating the folder.
-            guard jpgPairs.contains(where: { ImmichEdits.isEdited(session: session, stem: $0.stem) }) else {
-                return EditRenderPlan(rekeyJobs: [], keepingNames: [])
-            }
-            let folder = try SyncStore.prepareEditsDirectory(cfg: cfg, date: date)
-            let jobs = ImmichEdits.plan(session: session, jpgPairs: jpgPairs, date: date,
-                                        destinationFolder: folder)
-            var rekeyJobs: [ImmichEdits.Job] = []
-            var keepingNames = Set<String>()
-            for job in jobs {
-                let fileName = job.destination.lastPathComponent
-                guard fileName.utf8.count <= 255 else {
-                    log("immich edits: \(date): skipping \(job.stem): render name exceeds 255 bytes")
-                    continue
-                }
-                do {
-                    try ImmichEdits.render(job)
-                    // Only a fresh render is kept: a failed one must not leave
-                    // an older `-edit.jpg` for the Immich queue to upload.
-                    keepingNames.insert(fileName)
-                    rekeyJobs.append(job)
-                } catch {
-                    log("immich edits: \(date): could not render \(job.stem): "
-                        + "\(error.localizedDescription) — its original uploads without an edit")
-                }
-            }
-            return EditRenderPlan(rekeyJobs: rekeyJobs, keepingNames: keepingNames)
-        } catch {
-            log("immich edits: \(date): could not prepare the renders: \(error.localizedDescription)")
-            return nil
-        }
-    }
-
-    /// After a successful finalize: drop renders for stems that no longer carry
-    /// an edit (using pinned descriptors, never path-based recursive removal),
-    /// then key the surviving renders on the archive names Finalize reported. A
-    /// render whose source was not archived is removed by `rekey` — an edit is
-    /// never attached to another photo's group.
-    private func finishEdits(_ plan: EditRenderPlan, date: String,
-                             archivedNames: [String: String]) {
-        do {
-            try SyncStore.pruneEdits(cfg: cfg, date: date, keeping: plan.keepingNames)
-        } catch {
-            log("immich edits: \(date): could not prune stale renders: \(error.localizedDescription)")
-        }
-        guard !plan.rekeyJobs.isEmpty else { return }
-        do {
-            try ImmichEdits.rekey(plan.rekeyJobs, archivedNames: archivedNames)
-        } catch {
-            log("immich edits: \(date): \(error.localizedDescription)")
-        }
-    }
-
-    /// Nothing derived survives a finalized date: this date's upload staging
-    /// (§7: manifest, partials, receipts) and its preview cache are disposable.
-    /// The rendered edited keepers are the exception while a §9 hand-off is
-    /// configured — it uploads them with the archived originals, then deletes
-    /// them — so a host without a hand-off deletes them here. Best effort: a
-    /// leftover folder is inert, and the host never fails a finalize that
-    /// already moved the photos for it.
-    private func dropDerivedData(date: String) {
-        try? SyncStore.removeIncoming(cfg: cfg, date: date)
-        try? PreviewStore.remove(cfg: cfg, date: date)
-        if !keepsEditsForImmich { try? SyncStore.removeEdits(cfg: cfg, date: date) }
     }
 }

@@ -3,14 +3,19 @@ import Foundation
 // LibraryStore+ImmichQueue.swift — the durable Immich queue's write side
 // (docs/ARCHITECTURE.md §2.3, §5).
 //
-// Finalize inserts the rows (`LibraryStore.finalize(immich:)`, in the same
-// transaction that marks the session `finalized`). Every move after that goes
-// through here, one row at a time:
+// A finalize stages its rows (`stageImmichRows`, under its session-folder lock
+// and before its first move) and commits them (`finalize`, one transaction that
+// also records the session as finalized):
 //
-//   pending ──nextDueImmichRow──▶ the row to upload ──markImmichUploaded──▶ done
-//                                   │
-//                                   ├──scheduleImmichRetry────▶ pending, due at failure + backoff
-//                                   └──markImmichFailedPermanently──▶ failed (permanent, last_error)
+//   staged ──finalize──▶ pending ──nextDueImmichRow──▶ the row to upload
+//                                     │
+//                                     ├──scheduleImmichRetry────▶ pending, due at failure + backoff
+//                                     └──markImmichFailedPermanently──▶ failed (permanent, last_error)
+//
+// A `staged` row is invisible on purpose: `nextDueImmichRow` reads `pending`
+// only, no count reports it and a retry never touches it, so a photo whose file
+// is still being moved can never be uploaded. A refusal retracts the rows that
+// never became work (`LibraryStore.abandonFinalize`).
 //
 // Exactly one uploader drains a library's queue: `ImmichUploader` holds an
 // `flock` on `<root>/.photocull/immich.lock` for its whole lifetime
@@ -85,6 +90,111 @@ extension LibraryStore {
             remaining -= 1
         }
         return delay
+    }
+
+    // MARK: - Staging a finalize's rows
+
+    /// Writes the rows `entries` as `staged` for a `finalizing` session, in one
+    /// transaction. The uploader cannot see them until `finalize` commits them.
+    ///
+    /// A re-staged row (the same session, stem and kind) is replaced in place, so
+    /// a retried finalize — a resumed `recovering` session re-running Finalize on
+    /// what is left of its folder — keeps the rows an earlier run staged for the
+    /// files it already moved, instead of dropping keepers from the queue. A row
+    /// that is no longer `staged` is never touched, so staging can never
+    /// downgrade work that was already committed.
+    ///
+    /// The row's `date` is the session's own folder name: Finalize keys every
+    /// file on it, and a v2 upload session's folder is named after its id, so
+    /// `archive/<date>/<archive_path>` has to be built from that name.
+    /// `plannedStems` are every stem this run is about to move (keepers and
+    /// rejects): their earlier staged rows are dropped first, so a stem a
+    /// repaired session moves again is described by this run's decision only.
+    /// Rows for stems outside the plan (already archived by an interrupted run)
+    /// are kept.
+    public func stageImmichRows(sessionID: String, entries: [ImmichQueueEntry],
+                                plannedStems: Set<String> = []) throws {
+        for entry in entries where entry.stem.isEmpty || entry.archivePath.isEmpty {
+            throw LibraryStoreError.invalidValue("queue entry needs a stem and archive path")
+        }
+        try withDatabase(immediate: true) { db in
+            guard let current = try session(id: sessionID) else {
+                throw LibraryStoreError.sessionNotFound(sessionID)
+            }
+            // Staging is part of a finalize: only the claim that owns the
+            // session's files may describe its queue.
+            guard current.status == .finalizing else {
+                throw LibraryStoreError.invalidTransition(id: sessionID, from: current.status,
+                                                          to: .finalized)
+            }
+            let drop = try db.prepare(
+                "DELETE FROM immich_queue WHERE session_id = :session AND stem = :stem AND status = 'staged'")
+            for stem in plannedStems {
+                drop.reset()
+                drop.clearBindings()
+                try drop.bindText(sessionID, named: ":session")
+                try drop.bindText(stem.uppercased(), named: ":stem")
+                guard try drop.step() == .done else {
+                    throw LibraryStoreError.invalidValue("immich stage drop returned a row")
+                }
+            }
+            for entry in entries {
+                let insert = try db.prepare("""
+                    INSERT INTO immich_queue
+                        (session_id, date, stem, kind, archive_path, capture_mtime,
+                         edit_json, status, attempts, next_retry_at)
+                    VALUES (:session, :date, :stem, :kind, :path, :mtime,
+                            :edit, 'staged', 0, 0)
+                    ON CONFLICT(session_id, stem, kind) DO UPDATE SET
+                        date = excluded.date, archive_path = excluded.archive_path,
+                        capture_mtime = excluded.capture_mtime, edit_json = excluded.edit_json
+                    WHERE immich_queue.status = 'staged'
+                    """)
+                try insert.bindText(sessionID, named: ":session")
+                try insert.bindText(current.folderName, named: ":date")
+                try insert.bindText(entry.stem.uppercased(), named: ":stem")
+                try insert.bindText(entry.kind.rawValue, named: ":kind")
+                try insert.bindText(entry.archivePath, named: ":path")
+                try insert.bindInt64(entry.captureMTime, named: ":mtime")
+                if let edit = entry.editJSON {
+                    try insert.bindText(edit, named: ":edit")
+                } else {
+                    try insert.bindNull(named: ":edit")
+                }
+                guard try insert.step() == .done else {
+                    throw LibraryStoreError.invalidValue("queue insert returned a row")
+                }
+            }
+        }
+    }
+
+    /// `staged` → `pending`: the finalize committed, so its rows are work now.
+    /// Called inside `finalize`'s transaction, never on its own.
+    func markStagedImmichRowsPending(_ sessionID: String) throws {
+        try withDatabase { db in
+            let update = try db.prepare("""
+                UPDATE immich_queue
+                SET status = 'pending', next_retry_at = 0
+                WHERE session_id = :session AND status = 'staged'
+                """)
+            try update.bindText(sessionID, named: ":session")
+            guard try update.step() == .done else {
+                throw LibraryStoreError.invalidValue("immich stage commit returned a row")
+            }
+        }
+    }
+
+    /// Retracts whatever a finalize staged for a session it no longer has
+    /// (`abandonFinalize`): nothing moved, so nothing may stay queued.
+    func deleteStagedImmichRows(_ sessionID: String) throws {
+        try withDatabase { db in
+            let delete = try db.prepare(
+                "DELETE FROM immich_queue WHERE session_id = :session AND status = 'staged'")
+            try delete.bindText(sessionID, named: ":session")
+            guard try delete.step() == .done else {
+                throw LibraryStoreError.invalidValue("immich stage retraction returned a row")
+            }
+        }
     }
 
     // MARK: - Reading the next row
@@ -192,6 +302,8 @@ extension LibraryStore {
     // MARK: - Reading the queue
 
     /// Pending/done/failed counts, one query (`GET /api/health`, the UI badge).
+    /// A `staged` row is a finalize in flight, not queue state, so it is never
+    /// reported: the session it belongs to is not finalized yet.
     public func immichQueueCounts() throws -> ImmichQueueCounts {
         try withDatabase { db in
             let statement = try db.prepare(
@@ -205,6 +317,7 @@ extension LibraryStore {
                 case .pending: counts.pending = count
                 case .done: counts.done = count
                 case .failed: counts.failed = count
+                case .staged: break
                 }
             }
             return counts
@@ -240,6 +353,24 @@ extension LibraryStore {
                 "SELECT MIN(next_retry_at) FROM immich_queue WHERE status = 'pending'")
             guard try statement.step() == .row, !statement.isNull(at: 0) else { return nil }
             return statement.int64(at: 0)
+        }
+    }
+
+    /// Every `failed` row, oldest first (`GET /api/immich/status`): what the
+    /// queue gave up on and why, so an owner can see it from the UI. Read-only,
+    /// and a status body is a diagnostic, not an archive of every failure.
+    public func immichFailedRows(limit: Int = 200) throws -> [ImmichQueueRecord] {
+        try withDatabase { db in
+            let statement = try db.prepare("""
+                SELECT id FROM immich_queue WHERE status = 'failed'
+                ORDER BY date, stem, id LIMIT :limit
+                """)
+            try statement.bindInt64(Int64(max(0, limit)), named: ":limit")
+            var ids: [Int64] = []
+            while try statement.step() == .row {
+                if let id = statement.int64(at: 0) { ids.append(id) }
+            }
+            return ids.compactMap { try? immichRow(db, id: $0) }
         }
     }
 

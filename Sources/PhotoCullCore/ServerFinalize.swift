@@ -54,18 +54,12 @@ public struct ServerFinalizeResult: Sendable, Equatable {
     public var reject: Int
     /// Session folders kept because they still hold more than a sidecar.
     public var retainedFolders: [String]
-    /// Inbox file name → the name it was given in `archive/<date>/`, so the
-    /// host can key an edited keeper's render on the name the archive really
-    /// holds (§8, `FinalizeResult.archivedNames`).
-    public var archivedNames: [String: String]
 
-    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String],
-                archivedNames: [String: String] = [:]) {
+    public init(total: Int, keep: Int, reject: Int, retainedFolders: [String]) {
         self.total = total
         self.keep = keep
         self.reject = reject
         self.retainedFolders = retainedFolders
-        self.archivedNames = archivedNames
     }
 }
 
@@ -139,13 +133,23 @@ public enum ServerFinalize {
     /// `beforeMoves`, when provided, runs under the session lock after every
     /// refusal check (readiness, trash destinations and strict archive
     /// destinations) has passed and before any photo moves, with the exact
-    /// sidecar and pairs Finalize is about to move.
+    /// sidecar and files Finalize is about to move: its JPG pairs (each with its
+    /// RAW when it has one) and every RAW-only stem. Throwing refuses the
+    /// finalize with nothing moved.
+    ///
+    /// `commit`, when provided, runs from `allMoved`: once every file has moved,
+    /// after the durable §7 marker and before the emptied session folder and its
+    /// sidecar are removed. Throwing leaves the recovery record this run still
+    /// holds in place, which is the state a repair is asked for.
     ///
     /// `log` reports decisions that are not errors — such as an edited keeper
     /// whose render failed or could not preserve EXIF, so its original JPG
     /// stayed in the archive (docs/REMOTE-CULL.md §8).
     public static func run(cfg: PCConfig, date: String,
-                           beforeMoves: ((_ session: Session, _ jpgPairs: [(stem: String, jpg: URL)]) -> Void)? = nil,
+                           beforeMoves: ((_ session: Session,
+                                          _ jpgPairs: [(stem: String, jpg: URL, raw: URL?)],
+                                          _ orphanRAWs: [(stem: String, raw: URL)]) throws -> Void)? = nil,
+                           commit: (() throws -> Void)? = nil,
                            log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
         try FinalizeDirectory.basename(date)
         let mover = TrashMover(root: try trashRoot(cfg: cfg), date: date)
@@ -169,10 +173,16 @@ public enum ServerFinalize {
                 try mover.verifyDestinations(names)
             },
             beforeMoves: beforeMoves.map { callback in
-                { preparation in callback(preparation.session, preparation.jpgPairs) }
+                { preparation in
+                    try callback(preparation.session, preparation.jpgPairs,
+                                 preparation.orphanRAWs)
+                }
             },
             strictDestinations: true,
-            allMoved: { try recordFinalized(cfg: cfg, date: date) },
+            allMoved: {
+                try recordFinalized(cfg: cfg, date: date)
+                try commit?()
+            },
             rejectOrphanRAWs: true,
             log: { message in log("\(date): \(message)") })
         let result: FinalizeResult
@@ -196,10 +206,12 @@ public enum ServerFinalize {
         if result.editFallbacks > 0 {
             log("\(date): \(result.editFallbacks) edited keeper(s) kept their original JPG")
         }
+        // The archived names are not reported onward: this run staged its queue
+        // rows from the sidecar and pairs it moved (PhotoCullHost's
+        // `FinalizeQueue`), so nothing here has to describe the archive again.
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
-                                    retainedFolders: result.retainedFolders,
-                                    archivedNames: result.archivedNames[date] ?? [:])
+                                    retainedFolders: result.retainedFolders)
     }
 
     /// The durable §7 marker, written by `FinalizeHooks.allMoved` the moment the

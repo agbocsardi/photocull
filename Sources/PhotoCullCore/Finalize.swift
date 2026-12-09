@@ -164,7 +164,8 @@ public enum Finalize {
             date: date,
             session: session,
             identities: identities,
-            jpgPairs: pairs.map { ($0.stem, $0.jpg) },
+            jpgPairs: pairs.map { ($0.stem, $0.jpg, $0.raw) },
+            orphanRAWs: orphans.map { (stem(of: $0), $0) },
             stems: pairs.map(\.stem) + orphans.map(stem(of:)),
             rejectedNames: pairs.filter { session.get($0.stem) == .reject }
                 .flatMap { [$0.jpg.lastPathComponent] + ($0.raw.map { [$0.lastPathComponent] } ?? []) }

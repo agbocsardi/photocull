@@ -377,7 +377,7 @@ func suiteSidecarImport() throws {
 
         let first = try store.openInboxFolder("2026-11-12", now: t0)
         try store.beginFinalize(sessionID: first.session.id)
-        try store.finalize(sessionID: first.session.id, immich: [], now: t0 + 1)
+        try store.finalize(sessionID: first.session.id, now: t0 + 1)
         checkEqual(try store.session(id: first.session.id)?.status, .finalized,
                    "the first session is finalized")
 

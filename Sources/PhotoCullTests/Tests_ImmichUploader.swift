@@ -3,6 +3,7 @@ import PhotoCullCore
 import PhotoCullHost
 import PhotoCullImage
 import PhotoCullImmich
+import PhotoCullServer
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -23,12 +24,17 @@ import Glibc
 
 /// A real baseline JPEG, 32×24, encoded once and embedded so the render path is
 /// exercised the same way on macOS and Linux (image-core decodes it in both).
-private let baselineJPEG = Data(base64Encoded: """
+/// Shared with `FinalizeImmichQueue`, which finalizes a RAW-backed edited keeper
+/// to prove its archived JPG is already the render.
+let baselineJPEG = Data(base64Encoded: """
 /9j/4AAQSkZJRgABAQAASABIAAD/4QBARXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAIKADAAQAAAABAAAAGAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAGAAgAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAQEBAQEBAgEBAgMCAgIDBAMDAwMEBQQEBAQEBQYFBQUFBQUGBgYGBgYGBgcHBwcHBwgICAgICQkJCQkJCQkJCf/bAEMBAQEBAgICBAICBAkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCf/dAAQAAv/aAAwDAQACEQMRAD8A+2KK/nP/AOH/AJ/1Sb/yvf8A3uo/4f8An/VJv/K9/wDe6v5P/wCJMfEr/oW/+VaH/wAsP+VH/in54u/9Cj/yvhv/AJcf6UFFfgf/AMPwf+qYf+Vr/wC4KP8Ah+D/ANUw/wDK1/8AcFf5E/8AEp3iB/0L/wDyrR/+WH/ex/xI14pf9Cv/AMrYf/5af//Q/h3ooor/AEwPy8/rwooor/Ec/wC5A//Z
 """)!
 
 private let queueDate = "2024-05-03"
 private let queueSession = "session-1"
+/// The session folder (what Finalize archives into); its display date differs on
+/// purpose, so a row keyed on the date instead of the folder would not resolve.
+private let queueFolder = "2024-05-03-shoot"
 /// Fixed clock for the queue and backoff checks: 2024-05-03T00:00:00Z.
 private let queueNow: Int64 = 1_714_694_400_000
 private let immichOrigin = URL(string: "http://127.0.0.1:2283")!
@@ -40,18 +46,22 @@ private func tempLibrary(_ tag: String) throws -> URL {
 }
 
 /// Creates one open session, finalizes it and enqueues `entries` — the real
-/// path Finalize uses, so the queue rows are whatever the schema allows.
+/// path Finalize uses (stage under the session lock, then commit), so the queue
+/// rows are whatever the schema allows.
 private func queue(_ root: URL, _ entries: [ImmichQueueEntry]) throws -> LibraryStore {
     let store = try LibraryStore(root: root)
-    try store.createSession(id: queueSession, date: queueDate, folderName: "2024-05-03-shoot")
+    try store.createSession(id: queueSession, date: queueDate, folderName: queueFolder)
     try store.beginFinalize(sessionID: queueSession)
-    try store.finalize(sessionID: queueSession, immich: entries)
+    try store.stageImmichRows(sessionID: queueSession, entries: entries)
+    try store.finalize(sessionID: queueSession)
     return store
 }
 
+/// `archive/<folder>/`, keyed like `LibraryStore.finalize` keys a queue row: the
+/// session's folder name, which is what Finalize archived into.
 private func archiveURL(_ root: URL, _ name: String) -> URL {
     root.appendingPathComponent("archive", isDirectory: true)
-        .appendingPathComponent(queueDate, isDirectory: true)
+        .appendingPathComponent(queueFolder, isDirectory: true)
         .appendingPathComponent(name)
 }
 
@@ -573,7 +583,7 @@ func suiteImmichUploader() throws {
         let gone = try row(store, "GONE")
         checkEqual(gone?.status, .failed, "a missing archived file fails its row")
         checkEqual(gone?.attempts, 0, "a permanent failure charges no retry attempt")
-        check(gone?.lastError?.contains("archive/\(queueDate)/GONE.JPG") == true,
+        check(gone?.lastError?.contains("archive/\(queueFolder)/GONE.JPG") == true,
               "the failure names the missing file")
         checkEqual(try row(store, "TERMINAL")?.status, .failed, "a 400 fails the row for good")
         check(try row(store, "TERMINAL")?.lastError?.contains("400") == true,
@@ -993,5 +1003,42 @@ func suiteImmichUploader() throws {
         checkEqual(outer.uploaded, 1, "the outer pass uploads the row")
         checkEqual(inner.snapshot(), 0, "a pass started meanwhile claims nothing")
         checkEqual(sender.uploaded().count, 1, "the row went up exactly once")
+    }
+
+    // MARK: a settle publishes the queue's new depth on the host's bus
+
+    do {
+        let root = try tempLibrary("events")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeArchive(root, "IMG_0009.JPG", bytes: baselineJPEG)
+        _ = try queue(root, [entry("IMG_0009", file: "IMG_0009.JPG")])
+        // `photocull-serve` builds the bus before the uploader and hands it to
+        // both (main.swift): a settle must reach `/api/events`, not just the
+        // store, or a connected UI only sees the depth when it polls.
+        let bus = CullEventBus()
+        let seen = LockedBox<[CullEvent]>([])
+        let stream = bus.subscribe()
+        let reader = Task.detached {
+            for await event in stream { seen.update { $0.append(event) } }
+        }
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: StubSender(), mode: .dev,
+                                          clock: TestClock().read, events: bus)
+        let result = try awaitAsync("events") { try await uploader.uploadDue() }
+        checkEqual(result.uploaded, 1, "the row uploaded")
+
+        var published: CullEvent?
+        let deadline = Date().addingTimeInterval(10)
+        repeat {
+            published = seen.snapshot().last { event in
+                if case .immichUpdated = event { return true }
+                return false
+            }
+            if published != nil { break }
+            usleep(20_000)
+        } while Date() < deadline
+        reader.cancel()
+        checkEqual(published, .immichUpdated(pending: 0, failed: 0),
+                   "the settle published immich_updated with the drained depth")
     }
 }

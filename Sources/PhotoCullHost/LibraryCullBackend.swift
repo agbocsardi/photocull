@@ -26,13 +26,18 @@ import PhotoCullServer
 public struct LibraryCullBackend: CullBackend {
     /// Sessions a crash left `finalizing` are hidden from every list and refuse
     /// every write, so nothing would ever resolve them. Called once where the
-    /// host is created (docs/ARCHITECTURE.md §2.4 step 3): a finalize whose own
-    /// record says it may have moved files is held `recovering` (read-only until
-    /// the owner repairs it, and resumable from the finalize route once it is),
-    /// and one that moved nothing is `open` again, writable and finalizable.
+    /// host is created (docs/ARCHITECTURE.md §2.4 step 3): a finalize that may
+    /// have moved files keeps its recovery record or claims folder, so it is held
+    /// `recovering` until the owner repairs it (read-only, resumable from the
+    /// finalize route once it is), and one that moved nothing is `open` again.
     ///
-    /// Idempotent: only `finalizing` rows are touched, and the same folder keeps
-    /// answering the same way until it is repaired. A store that cannot be
+    /// Nothing here decides anything about the files: whether every photo of a
+    /// session happens to be archived is not a fact the store keeps, so it is
+    /// never inferred from a folder on disk. A finalize that moved every file but
+    /// could not record it left its recovery record behind, which is a repair.
+    ///
+    /// Idempotent: a settled row is never `finalizing` again, and the same folder
+    /// keeps answering the same way until it is repaired. A store that cannot be
     /// opened or a row that cannot be updated is logged and skipped — startup is
     /// not the place to fail hard for one session.
     @discardableResult
@@ -103,13 +108,18 @@ public struct LibraryCullBackend: CullBackend {
     /// where sessions' folders live. It is not assumed to be named `inbox` — the
     /// owner sets that path, so the host reads the folders PhotoCull itself reads.
     public let inboxURL: URL
+    /// Live-sync notifications (§3.1); nil in a host without one.
+    private let events: CullEventBus?
 
     /// - Parameters:
     ///   - hostName: shown by `GET /api/health`.
     ///   - cfg: the mode-gated configuration whose `inbox` names the library.
-    public init(cfg: PCConfig, hostName: String) {
+    ///   - events: the host's bus, notified after a write commits so a connected
+    ///     client sees the new `rev` instead of polling for it.
+    public init(cfg: PCConfig, hostName: String, events: CullEventBus? = nil) {
         self.cfg = cfg
         self.hostName = hostName
+        self.events = events
         let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
         self.inboxURL = inbox
         self.rootURL = inbox.deletingLastPathComponent()
@@ -268,6 +278,10 @@ public struct LibraryCullBackend: CullBackend {
             throw CullBackendError.scrubbedFailure("could not save session \(id): \(error.localizedDescription)",
                                                    cfg: cfg)
         }
+        // §3.1: the write is committed, so tell connected clients the session's
+        // new revision. A listener compares it with what it holds and refetches
+        // only when it is behind.
+        events?.publish(.sessionUpdated(id: record.id, rev: record.rev))
         return try wireDetail(store, id: record.id)
     }
 

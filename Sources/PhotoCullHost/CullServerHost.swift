@@ -37,6 +37,10 @@ public actor CullServerHost {
     private var desired: Desired?
     private var transition: Task<Void, Error>?
     private let hostName: String
+    /// One bus for this host's whole lifetime, so `GET /api/events` keeps
+    /// working across a reconfigure: the backends of every listener it starts
+    /// publish into it (docs/ARCHITECTURE.md §3.1).
+    private let events = CullEventBus()
 
     public init(hostName: String = ProcessInfo.processInfo.hostName) {
         self.hostName = hostName
@@ -111,7 +115,9 @@ public actor CullServerHost {
                                    port: expected.port,
                                    token: expected.token,
                                    staticRoot: expected.staticRoot ?? PWAStaticRoot.resolve(),
-                                   backend: LibraryCullBackend(cfg: expected.cfg, hostName: hostName))
+                                   backend: LibraryCullBackend(cfg: expected.cfg, hostName: hostName,
+                                                               events: events),
+                                   events: events)
         } catch {
             // Nothing is serving: a later `reconfigure` must not resurrect a
             // listener the owner was told failed to start.

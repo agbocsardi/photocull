@@ -18,9 +18,12 @@ import PhotoCullServer
 
 public struct CoreUploadReceiver: UploadReceiver {
     public let cfg: PCConfig
+    /// Live-sync notifications (§3.1); nil in a host without one.
+    private let events: CullEventBus?
 
-    public init(cfg: PCConfig) {
+    public init(cfg: PCConfig, events: CullEventBus? = nil) {
         self.cfg = cfg
+        self.events = events
     }
 
     public var maxFileBytes: Int64 { SyncStore.maxFileBytes }
@@ -98,7 +101,8 @@ public struct CoreUploadReceiver: UploadReceiver {
                 try LibraryUploads.beginWrite(sessionID: sessionID, name: name,
                                               offset: offset, in: store)
             }
-            return Sink(writer: writer, cfg: cfg)
+            return Sink(writer: writer, sessionID: sessionID, cfg: cfg, rootURL: rootURL,
+                        events: events)
         } catch {
             // The writer is what keeps the store alive for the rest of the
             // request; with no writer there is nothing to hold it.
@@ -188,11 +192,19 @@ public struct CoreUploadReceiver: UploadReceiver {
     /// store open for as long as this sink lives.
     private final class Sink: UploadSink {
         private let writer: UploadWriter
+        private let sessionID: String
         private let cfg: PCConfig
+        /// `<parent of inbox>`: opened only to count the session's progress.
+        private let rootURL: URL
+        private let events: CullEventBus?
 
-        init(writer: UploadWriter, cfg: PCConfig) {
+        init(writer: UploadWriter, sessionID: String, cfg: PCConfig, rootURL: URL,
+             events: CullEventBus?) {
             self.writer = writer
+            self.sessionID = sessionID
             self.cfg = cfg
+            self.rootURL = rootURL
+            self.events = events
         }
 
         func write(_ bytes: UnsafeRawBufferPointer) throws {
@@ -201,7 +213,25 @@ public struct CoreUploadReceiver: UploadReceiver {
 
         func finish() throws -> UploadFileStatusResponse {
             let status = try mapped { try writer.finish() }
+            publishProgress()
             return CoreUploadReceiver.fileStatus(status)
+        }
+
+        /// §3.1: `upload_progress` with how many of the session's declared files
+        /// are verified. Best effort — a progress notification that cannot be
+        /// counted costs a notification, never the file that just landed.
+        private func publishProgress() {
+            guard let events, let store = try? LibraryStore(root: rootURL) else { return }
+            defer { store.close() }
+            guard let progress = try? LibraryUploads.status(sessionID: sessionID, in: store) else { return }
+            var verified = 0, required = 0
+            for photo in progress.photos {
+                for file in [photo.jpg, photo.raw].compactMap({ $0 }) {
+                    required += 1
+                    if file.state == .complete { verified += 1 }
+                }
+            }
+            events.publish(.uploadProgress(id: sessionID, verified: verified, required: required))
         }
 
         private func mapped<T>(_ body: () throws -> T) throws -> T {

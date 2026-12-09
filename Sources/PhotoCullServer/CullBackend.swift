@@ -152,14 +152,21 @@ public protocol SessionFinalizer: Sendable {
     /// what moved (the folder itself is gone afterwards). The host resolves the
     /// id to its session itself, like every other backend call.
     func finalize(sessionID: String) async throws -> SessionSummary
-
-    /// The Immich hand-off's queue depth, when this host has one (§9). A host
-    /// without one returns nil, and `GET /api/health` omits the field (§3).
-    func immichHealth() async -> ImmichHealth?
 }
 
-public extension SessionFinalizer {
-    func immichHealth() async -> ImmichHealth? { nil }
+/// The Immich uploader's queue, as the API asks about it
+/// (docs/ARCHITECTURE.md §3.1, §5). Handed to the server only by a host with a
+/// configured Immich target, so `/api/immich/*` and the `immich` health field
+/// exist exactly where uploads do.
+///
+/// `ImmichUploader` is the production implementation: it owns the queue and the
+/// worker, so a retry triggered here becomes a real attempt rather than a queue
+/// edit nobody drains.
+public protocol ImmichQueueHost: Sendable {
+    /// Pending/done/failed counts plus the failed rows and their reasons.
+    func immichStatus() async throws -> ImmichStatusResponse
+    /// Requeues every failed row and returns how many are pending again.
+    func retryFailedImmich() async throws -> Int
 }
 
 /// One upload request's destination. Owned by one request; blocking writes.

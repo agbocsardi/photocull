@@ -124,7 +124,7 @@ CREATE TABLE immich_queue (
     archive_path    TEXT NOT NULL,       -- relative to archive/<date>/
     capture_mtime   INTEGER NOT NULL,    -- Unix ms for Immich fileCreatedAt
     edit_json       TEXT,                -- non-null for JPG-only edited keepers needing render
-    status          TEXT NOT NULL,       -- 'pending' | 'done' | 'failed'
+    status          TEXT NOT NULL,       -- 'staged' | 'pending' | 'done' | 'failed'
     immich_asset_id TEXT,                -- enables future RAW+JPG /api/stacks
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_retry_at   INTEGER NOT NULL DEFAULT 0,
@@ -145,8 +145,8 @@ CREATE TABLE immich_queue (
 - **Finalize atomicity boundary:** SQLite cannot participate in POSIX `rename()`. Therefore:
   1. In SQLite, atomically transition `sessions.status` from `open` → `finalizing` (immediately rejecting concurrent edits and uploads with `409`, no cross-directory `flock` chains needed).
   2. Run `FinalizeSafety` for the physical file moves (exclusive renames, `O_NOFOLLOW`/pinned descriptors, identity checks, recovery journal). For edited keepers with a RAW, render via `image-core` into the claims folder and move the original JPG to trash.
-  3. If a crash happens mid-move, startup detects the recovery journal and sets `sessions.status = 'recovering'`, blocking all writes/uploads to that session until recovered.
-  4. Once every file has moved, run **one atomic SQLite transaction**: set `sessions.status = 'finalized'`, `finalized_at = now`, and insert all keeper rows into `immich_queue`. Then delete the emptied inbox folder and that session's preview/staging cache.
+  3. If a crash happens mid-move, startup detects the recovery journal and sets `sessions.status = 'recovering'`, blocking all writes/uploads to that session until recovered. Nothing about the files is inferred at startup: a `finalizing` session whose folder still holds Finalize's recovery record or a claims folder is held `recovering` for the owner's repair, and one that left neither moved nothing and is `open` again. A folder on disk (an `archive/<folder>/` day folder, a missing inbox folder) never decides whether a finalize completed.
+  4. **Queue first, then commit.** Under the session-folder lock, Finalize's `beforeMoves` hook stages the session's `immich_queue` rows as `staged` in one transaction, built from exactly the sidecar Finalize acts on and the files it is about to move (keep decisions, JPG/RAW presence, `edit_json` for a JPG-only edited keeper, a RAW-only keeper as its RAW) with `capture_mtime` from an `lstat` of each source — a source that cannot be read throws and refuses the finalize with nothing moved. A `staged` row is invisible: the uploader only reads `pending`, and no count or retry reports it. Once every file has moved, **one atomic SQLite transaction** in Finalize's `allMoved` hook sets `sessions.status = 'finalized'`, `finalized_at = now`, and flips this session's `staged` rows to `pending`; the host then only drops the archived date's derived data (preview cache, upload staging) and publishes its events, with no second store transaction and nothing re-derived from the archive. If that transaction fails, Finalize's recovery record is still in place, so the session is `recovering` with its rows still `staged` — a repair, never a guessed completion. Any refusal or reopen (`abandonFinalize`) retracts the rows that finalize staged.
 
 ---
 
@@ -251,7 +251,7 @@ Replace the six overlapping tabs with a clear top-level **Library** choice:
 
 One `ImmichUploader` actor in `PhotoCullHost` (or `PhotoCullCore` + `PhotoCullImmich`) drives the `immich_queue` table identically in both `photocull-serve` and Local Mac mode:
 
-- **Atomic enqueue:** Finalize writes `immich_queue` rows in the same SQLite transaction that marks the session `finalized`.
+- **Atomic enqueue:** Finalize stages the `immich_queue` rows of its keepers while it holds the session-folder lock, from the sidecar it is moving on and the pairs it is about to move (`PhotoCullHost/FinalizeQueue.swift`), and the one SQLite transaction in its `allMoved` hook both marks the session `finalized` and flips those rows to `pending` (docs/ARCHITECTURE.md §2.4 step 4). A `staged` row is never uploaded and never counted, so rows describing files still in transit cannot reach Immich, and a commit that fails leaves the session `recovering` with its rows still staged rather than a finalized session with a half-built queue. A file that disappears from the archive after the moves still has its row: the uploader records a retryable `failed` row, which is visible in `/api/immich/status`, instead of the keeper disappearing silently.
 - **Exactly one uploader per library root:** it holds a non-blocking `flock` on `<root>/.photocull/immich.lock` for its lifetime, and a second uploader — in any process — fails to start (`Refusal.alreadyRunning`) instead of racing the first. That is what the queue rests on: a row needs no lease, no ownership token and no renewal, so reading the next due row *is* the claim and a settle is a plain update by id. A stopped run has nothing to hand back, and a crash leaves a pending row the next uploader reads at once. Because `immich-tmp/` is nobody else's while the lock is held, every start wipes it and recreates it.
 - **Attempts count failures, not claims:** `attempts` is charged by the settle that records a failure, and the retry delay runs from the failure itself, so an upload that works first time, an idle pass or a stopped run never inflates a row's backoff.
 - **Edited keepers:**
