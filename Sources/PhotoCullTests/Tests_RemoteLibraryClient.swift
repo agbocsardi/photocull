@@ -1,0 +1,734 @@
+#if canImport(Darwin)
+import Foundation
+import PhotoCullCore
+import PhotoCullHost
+import PhotoCullServer
+
+// Covers `RemoteLibraryClient` (docs/ARCHITECTURE.md §4.2, Slice 4b): the Mac's
+// Home Server mode against a real `CullServer` on loopback. Everything the
+// client does over HTTP is exercised here — the health/mode gate, the session
+// list/detail mapping (including the additive `folder` key), the change outbox
+// and its offline/refused paths, the preview and original caches with their
+// ETag/LRU rules, the SSE listener, and Mac-triggered Finalize — with a
+// throwaway library and a throwaway `client.db`, both under the harness temp
+// root. Nothing here names a real library, a real server or Immich.
+
+/// A 32×24 JPEG, embedded so previews and originals need no ImageIO and no
+/// fixture folder.
+private let tinyJPEG = Data(base64Encoded: """
+    /9j/4AAQSkZJRgABAQAASABIAAD/4QBARXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAIKADAAQAAAABAAAAGAAAAAD/wAARCAAYACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIDAgIDBQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/9sAQwECAgIEBAQHBAQHEAsJCxAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ/90ABAAC/9oADAMBAAIRAxEAPwD0Siiiv7MP4PCiiigD/9D0Siiiv7MP4PCiiigD/9k=
+    """.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: " ", with: ""), options: [])!
+
+private struct TestFailure: Error, LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// Runs one async test block on its own thread and waits for it (the harness's
+/// `check` counters are not thread-safe, so only one block runs at a time).
+private func asyncBlock(_ label: String, _ body: @escaping @Sendable () async throws -> Void) {
+    let outcome = LockedBox<Result<Void, any Error>?>(nil)
+    let done = DispatchSemaphore(value: 0)
+    Task.detached {
+        let result: Result<Void, any Error>
+        do {
+            try await body()
+            result = .success(())
+        } catch {
+            result = .failure(error)
+        }
+        outcome.update { $0 = result }
+        done.signal()
+    }
+    done.wait()
+    if case let .failure(error)? = outcome.snapshot() {
+        check(false, "\(label) threw: \(error)")
+    }
+}
+
+/// A temp library root with the folders a `PCConfig` points at.
+private func tempLibrary(_ tag: String) throws -> (root: URL, cfg: PCConfig) {
+    let root = try makeTempDir("remote-client-\(tag)")
+    for name in ["inbox", "archive", "dump"] {
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(name),
+                                                withIntermediateDirectories: true)
+    }
+    let cfg = PCConfig(paths: PathsConfig(inbox: root.appendingPathComponent("inbox").path,
+                                          archive: root.appendingPathComponent("archive").path,
+                                          dump: root.appendingPathComponent("dump").path),
+                       files: PCConfig.defaultConfig().files)
+    return (root, cfg)
+}
+
+@discardableResult
+private func writeFile(_ url: URL, _ bytes: Data = Data(repeating: 0x41, count: 8)) throws -> URL {
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                            withIntermediateDirectories: true)
+    try bytes.write(to: url)
+    return url
+}
+
+private let sessionFolder = "2026-05-01"
+
+/// The three-photo library every test culls: two keepers (one with a RAW) and
+/// one reject (with a RAW), plus a crop on the JPG-only keeper. The decisions
+/// and stamps arrive through the one-time `.photocull.json` import, so the
+/// store owns them from the first read; the last stem has no decision stamp,
+/// which must read as 0.
+private func writeThreePhotoSession(_ root: URL) throws {
+    let dir = root.appendingPathComponent("inbox").appendingPathComponent(sessionFolder)
+    for (stem, raw) in [("DSCF0001", true), ("DSCF0002", true), ("DSCF0003", false)] {
+        try writeFile(dir.appendingPathComponent("\(stem).JPG"), tinyJPEG)
+        if raw {
+            try writeFile(dir.appendingPathComponent("\(stem).RAF"),
+                          Data(repeating: 0x52, count: 512))
+        }
+    }
+    try Data("""
+        {"version":1,"last_index":0,
+         "decisions":{"DSCF0001":"keep","DSCF0002":"reject","DSCF0003":"keep"},
+         "crops":{"DSCF0003":{"x":0.1,"y":0.2,"w":0.5,"h":0.6}},
+         "stamps":{"DSCF0001":{"decision":111},"DSCF0002":{"decision":222},
+                   "DSCF0003":{"crop":333}}}
+        """.utf8).write(to: dir.appendingPathComponent(".photocull.json"))
+}
+
+/// One server process's worth of state: a real `CullServer` on loopback, its
+/// bearer token, its event bus and the library it serves.
+private final class RemoteTestServer: @unchecked Sendable {
+    let token = "remote-test-\(UUID().uuidString)"
+    let bus = CullEventBus()
+    let cfg: PCConfig
+    private let server = CullServer()
+    private(set) var port = 0
+
+    init(cfg: PCConfig) { self.cfg = cfg }
+
+    /// Starts (or restarts) the listener. `backend` overrides the library one
+    /// for the health-mismatch check; a library host also gets a finalizer.
+    func start(port: Int = 0, backend: (any CullBackend)? = nil) async throws {
+        if let backend {
+            try await server.start(host: "127.0.0.1", port: port, token: token,
+                                   backend: backend, events: bus)
+        } else {
+            try await server.start(host: "127.0.0.1", port: port, token: token,
+                                   backend: LibraryCullBackend(cfg: cfg, hostName: "remote-test",
+                                                               events: bus),
+                                   finalize: CoreFinalizer(cfg: cfg, events: bus),
+                                   events: bus)
+        }
+        self.port = await server.boundPort ?? port
+    }
+
+    func stop() async { await server.stop() }
+
+    var url: String { "http://127.0.0.1:\(port)" }
+}
+
+/// A temp library, a live server and cleanup for one async test block.
+private func withLibrary(_ tag: String,
+                         _ body: @escaping @Sendable (URL, PCConfig, RemoteTestServer) async throws -> Void
+) async throws {
+    let (root, cfg) = try tempLibrary(tag)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let server = RemoteTestServer(cfg: cfg)
+    try await server.start()
+    do {
+        try await body(root, cfg, server)
+    } catch {
+        await server.stop()
+        throw error
+    }
+    await server.stop()
+}
+
+/// A `client.db` in its own temp root; the caller removes the root.
+private func makeClientStore(_ tag: String) throws -> (store: RemoteClientStore, root: URL) {
+    let root = try makeTempDir("remote-client-store-\(tag)")
+    return (try RemoteClientStore(root: root), root)
+}
+
+private func makeClient(_ server: RemoteTestServer, _ cfg: PCConfig, _ store: RemoteClientStore,
+                        originalsCapBytes: Int64 = 2 << 30) throws -> RemoteLibraryClient {
+    try RemoteLibraryClient(server: server.url, token: server.token, mode: .dev,
+                            configuration: cfg, store: store,
+                            originalsCapBytes: originalsCapBytes)
+}
+
+private func firstSessionID(_ client: RemoteLibraryClient) async throws -> String {
+    guard let summary = try await client.sessions().first else {
+        throw TestFailure("the host listed no session")
+    }
+    return summary.session.id
+}
+
+/// Minimal HTTP for the few assertions that read the server directly.
+private struct Loopback {
+    let base: String
+    let token: String
+
+    func get(_ path: String) async throws -> (status: Int, data: Data) {
+        guard let url = URL(string: base + path) else { throw TestFailure("bad URL \(path)") }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw TestFailure("not HTTP") }
+        return (http.statusCode, data)
+    }
+
+    func detail(_ id: String) async throws -> SessionDetail {
+        let reply = try await get("/api/sessions/\(id)")
+        return try JSONDecoder().decode(SessionDetail.self, from: reply.data)
+    }
+}
+
+/// A host that claims REAL while the client opened DEV: the health gate must
+/// refuse it before any request can land in the wrong library.
+private struct RealModeBackend: CullBackend {
+    var hostName: String { "real-mode-stub" }
+    var libraryMode: String { "real" }
+    func listSessions() async throws -> [SessionSummary] { [] }
+    func sessionDetail(id: String) async throws -> SessionDetail {
+        throw CullBackendError.notFound("no sessions")
+    }
+    func preview(id: String, stem: String) async throws -> PreviewAsset {
+        throw CullBackendError.notFound("no sessions")
+    }
+    func original(id: String, stem: String) async throws -> PreviewAsset {
+        throw CullBackendError.notFound("no sessions")
+    }
+    func applyChanges(id: String,
+                      changes: [PhotoCullServer.SessionChange]) async throws -> SessionDetail {
+        throw CullBackendError.notFound("no sessions")
+    }
+}
+
+private func decision(_ stem: String, in snapshot: LibrarySessionSnapshot) -> Decision {
+    snapshot.decision(stem)?.decision ?? .undecided
+}
+
+private func change(_ stem: String, _ field: SessionField,
+                    _ value: PhotoCullCore.SessionChange.Value,
+                    at stamp: Int64) -> PhotoCullCore.SessionChange {
+    PhotoCullCore.SessionChange(stem: stem, field: field, value: value, at: stamp)
+}
+
+// MARK: - Suite
+
+func suiteRemoteLibraryClient() throws {
+    // MARK: origin, mode and health
+
+    asyncBlock("mode, origin and health gate") {
+        let (root, cfg) = try tempLibrary("gate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, storeRoot) = try makeClientStore("gate")
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+        defer { store.close() }
+
+        // Fixture runs never own a server.
+        do {
+            _ = try RemoteLibraryClient(server: "https://photos.example.test", token: "t",
+                                        mode: .fixture, configuration: cfg, store: store)
+            check(false, "fixture mode is refused")
+        } catch let error as RemoteLibraryError {
+            checkEqual(error, .fixtureUnsupported, "fixture mode is refused")
+        }
+
+        // A path, a query or a non-loopback HTTP origin is not an origin.
+        for typed in ["https://photos.example.test/day", "https://photos.example.test?a=1",
+                      "http://10.1.2.3:8723", "ftp://photos.example.test"] {
+            do {
+                _ = try RemoteLibraryClient(server: typed, token: "t", mode: .dev,
+                                            configuration: cfg, store: store)
+                check(false, "refuses \(typed)")
+            } catch let error as RemoteLibraryError {
+                if case .invalidServer = error {
+                    check(true, "refuses \(typed)")
+                } else {
+                    check(false, "refuses \(typed) (got \(error))")
+                }
+            }
+        }
+        // REAL refuses plain HTTP even on loopback.
+        do {
+            _ = try RemoteLibraryClient(server: "http://127.0.0.1:8723", token: "t",
+                                        mode: .real, configuration: cfg, store: store)
+            check(false, "REAL refuses HTTP")
+        } catch let error as RemoteLibraryError {
+            if case .invalidServer = error {
+                check(true, "REAL refuses HTTP")
+            } else {
+                check(false, "REAL refuses HTTP (got \(error))")
+            }
+        }
+
+        // The mode gate: a host that claims REAL is not a DEV library.
+        let server = RemoteTestServer(cfg: cfg)
+        try await server.start(backend: RealModeBackend())
+        do {
+            let client = try makeClient(server, cfg, store)
+            do {
+                try await client.checkHealth()
+                check(false, "a mode mismatch is refused")
+            } catch let error as RemoteLibraryError {
+                if case .healthMismatch = error {
+                    check(true, "a mode mismatch is refused")
+                } else {
+                    check(false, "a mode mismatch is refused (got \(error))")
+                }
+            }
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
+    // MARK: list and detail
+
+    asyncBlock("sessions and session map ids, folder, counts and stamps") {
+        try await withLibrary("list") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("list")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            try await client.checkHealth()
+
+            let sessions = try await client.sessions()
+            checkEqual(sessions.count, 1, "the host lists one session")
+            guard let summary = sessions.first else { throw TestFailure("no session") }
+            check(!summary.session.id.isEmpty, "the session has the host's opaque id")
+            check(summary.session.id != sessionFolder, "the id is not the folder name")
+            checkEqual(summary.session.folderName, sessionFolder,
+                       "the session carries its folder name")
+            checkEqual(summary.session.date, sessionFolder, "the date is display-only")
+            checkEqual(summary.session.status, .open, "a fresh session is open")
+            check(summary.session.rev >= 1, "the session has a revision")
+            checkEqual(summary.counts.total, 3, "three photos")
+            checkEqual(summary.counts.keep, 2, "two keepers")
+            checkEqual(summary.counts.reject, 1, "one reject")
+            checkEqual(summary.counts.undecided, 0, "nothing undecided")
+            checkEqual(summary.counts.cropped, 0,
+                       "the list body has no crop count, so the summary carries 0")
+            checkEqual(summary.upload.verified, 5, "three JPGs and two RAWs are on the host")
+            checkEqual(summary.upload.required, 4, "a rejected photo's RAW is not required")
+
+            let snapshot = try await client.session(id: summary.session.id)
+            checkEqual(snapshot.session.id, summary.session.id, "the detail is the same session")
+            checkEqual(snapshot.session.folderName, sessionFolder,
+                       "the detail carries the folder name too")
+            checkEqual(snapshot.photos.map(\.stem),
+                       ["DSCF0001", "DSCF0002", "DSCF0003"], "the stems, uppercased, ascending")
+            checkEqual(snapshot.decisions.count, 3, "one decision row per photo")
+            checkEqual(decision("DSCF0001", in: snapshot), .keep, "DSCF0001 is a keeper")
+            checkEqual(decision("DSCF0002", in: snapshot), .reject, "DSCF0002 is rejected")
+            checkEqual(decision("DSCF0003", in: snapshot), .keep, "DSCF0003 is a keeper")
+            checkEqual(snapshot.decision("DSCF0001")?.decisionAt, 111,
+                       "the imported decision stamp comes through")
+            checkEqual(snapshot.decision("DSCF0003")?.decisionAt, 0,
+                       "a missing stamp reads as 0")
+            checkEqual(snapshot.decision("DSCF0003")?.cropAt, 333, "the crop stamp comes through")
+            checkEqual(snapshot.decision("DSCF0003")?.crop?.w ?? 0, 0.5, "the crop rectangle is mapped")
+            checkEqual(snapshot.decision("DSCF0001")?.rotation, 0, "no rotation is set")
+            checkEqual(snapshot.decision("DSCF0001")?.tilt, 0, "no tilt is set")
+            check(snapshot.decision("DSCF0001")?.crop == nil, "no crop on a keeper")
+            checkEqual(snapshot.counts.keep, 2, "the detail's counts match the list")
+            checkEqual(snapshot.counts.cropped, 1, "the detail knows the crop")
+            checkEqual(snapshot.upload.verified, 5, "the detail's upload rollup matches the list")
+        }
+    }
+
+    // MARK: outbox round trip
+
+    asyncBlock("apply round-trips to the server and empties the outbox") {
+        try await withLibrary("apply") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("apply")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+
+            let snapshot = try await client.apply(
+                changes: [change("DSCF0003", .decision, .decision(.reject),
+                                 at: RemoteClientStore.nowMilliseconds())],
+                sessionID: id)
+            checkEqual(decision("DSCF0003", in: snapshot), .reject,
+                       "the answer shows the new decision")
+            checkEqual(snapshot.counts.keep, 1, "the counts follow the decision")
+            checkEqual(snapshot.counts.reject, 2, "two rejects now")
+            checkEqual(try store.pendingChanges(sessionID: id).count, 0,
+                       "the acknowledged change left the outbox")
+
+            let detail = try await Loopback(base: server.url, token: server.token).detail(id)
+            checkEqual(detail.photos.first { $0.stem == "DSCF0003" }?.decision,
+                       DecisionValue.reject, "the host stored the decision")
+            checkEqual(detail.rev, snapshot.session.rev, "the answer carries the host's revision")
+        }
+    }
+
+    // MARK: offline, and the retry that lands later
+
+    asyncBlock("offline apply answers from memory and the retry lands it") {
+        try await withLibrary("offline") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("offline")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+            // One online read: this is the snapshot the offline edit is shown on.
+            _ = try await client.session(id: id)
+            let port = server.port
+            await server.stop()
+
+            let offline = try await client.apply(
+                changes: [change("DSCF0003", .decision, .decision(.reject),
+                                 at: RemoteClientStore.nowMilliseconds())],
+                sessionID: id)
+            checkEqual(decision("DSCF0003", in: offline), .reject,
+                       "the edit is shown without the host")
+            checkEqual(offline.counts.reject, 2, "the counts are recomputed from the overlay")
+            checkEqual(try store.pendingChanges(sessionID: id).count, 1,
+                       "the edit is still queued")
+
+            // Same port, so the queued retry can reach the host it lost.
+            try await server.start(port: port)
+            var landed = false
+            for _ in 0..<80 {
+                if (try? store.pendingChanges(sessionID: id))?.isEmpty ?? false {
+                    landed = true
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            check(landed, "the retry task drained the outbox")
+            let detail = try await Loopback(base: server.url, token: server.token).detail(id)
+            checkEqual(detail.photos.first { $0.stem == "DSCF0003" }?.decision,
+                       DecisionValue.reject, "the host has the edit the retry sent")
+        }
+    }
+
+    // MARK: a refusal drops the rows
+
+    asyncBlock("a refused session throws and drops the queued row") {
+        try await withLibrary("refused") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("refused")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+            // Claim the session the way a finalize does: writes are refused now.
+            let library = try LibraryStore(root: root)
+            do {
+                try library.beginFinalize(sessionID: id)
+                library.close()
+            } catch {
+                library.close()
+                throw error
+            }
+
+            do {
+                _ = try await client.apply(
+                    changes: [change("DSCF0001", .decision, .decision(.reject),
+                                     at: RemoteClientStore.nowMilliseconds())],
+                    sessionID: id)
+                check(false, "a 409 throws")
+            } catch let error as LibraryClientError {
+                guard case .finalizeRefused = error else {
+                    check(false, "a 409 throws a refusal (got \(error))")
+                    return
+                }
+                check(true, "a 409 throws a refusal")
+            }
+            checkEqual(try store.pendingChanges(sessionID: id).count, 0,
+                       "the rows the host will never accept are gone")
+        }
+    }
+
+    // MARK: another writer, live over SSE
+
+    asyncBlock("a second writer reaches changes() within five seconds") {
+        try await withLibrary("events") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("events")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+
+            let stream = client.changes()
+            let collected = LockedBox<[LibraryChange]>([])
+            let consumer = Task {
+                for await change in stream { collected.update { $0.append(change) } }
+            }
+            defer { consumer.cancel() }
+            // The stream is connected once the host's bus has a subscriber.
+            var connected = false
+            for _ in 0..<100 where !connected {
+                connected = server.bus.subscriberCount > 0
+                if !connected { try? await Task.sleep(nanoseconds: 50_000_000) }
+            }
+            check(connected, "the client subscribed to GET /api/events")
+            guard connected else { return }
+
+            /// A change matching `predicate`, or nil once `timeout` is up.
+            func waitFor(_ predicate: (LibraryChange) -> Bool,
+                         timeout: Double = 5) async -> LibraryChange? {
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    if let found = collected.snapshot().first(where: predicate) { return found }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                return nil
+            }
+
+            // A writer outside this client — the phone's edits, on the host.
+            let writer = LibraryCullBackend(cfg: cfg, hostName: "second-writer", events: server.bus)
+            let updated = try await writer.applyChanges(
+                id: id, changes: [PhotoCullServer.SessionChange(
+                    stem: "DSCF0001", value: .decision(.reject),
+                    at: RemoteClientStore.nowMilliseconds())])
+            guard case let .sessionChanged(changedID, rev)? =
+                    await waitFor({
+                        if case .sessionChanged = $0 { return true }
+                        return false
+                    }) else {
+                check(false, "the change stream delivered a session change")
+                return
+            }
+            checkEqual(changedID, id, "the event names the session")
+            checkEqual(rev, updated.rev, "the event carries the writer's revision")
+
+            // The other three frames map onto the other three cases.
+            server.bus.publish(.uploadProgress(id: id, verified: 4, required: 5))
+            let upload = await waitFor {
+                if case .uploadProgress = $0 { return true }
+                return false
+            }
+            checkEqual(upload, .uploadProgress(id: id, verified: 4, required: 5),
+                       "upload_progress is mapped")
+
+            server.bus.publish(.immichUpdated(pending: 2, failed: 1))
+            let immich = await waitFor {
+                if case .immichChanged = $0 { return true }
+                return false
+            }
+            checkEqual(immich, .immichChanged(pending: 2, failed: 1),
+                       "immich_updated is mapped (it has no session id)")
+
+            server.bus.publish(.sessionFinalized(id: "finished-session"))
+            let finalized = await waitFor {
+                if case .sessionFinalized = $0 { return true }
+                return false
+            }
+            checkEqual(finalized, .sessionFinalized(id: "finished-session"),
+                       "session_finalized is mapped")
+        }
+    }
+
+    // MARK: preview cache
+
+    asyncBlock("previews are cached and served without a request") {
+        try await withLibrary("preview") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("preview")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+
+            let snapshot = try await client.session(id: id)
+            checkEqual(snapshot.assets.count, 3, "every photo has display bytes")
+            for stem in snapshot.photos.map(\.stem) {
+                let expected = store.cacheDirectory(for: .preview)
+                    .appendingPathComponent(id).appendingPathComponent("\(stem).jpg")
+                checkEqual(snapshot.assets[stem]?.url.path, expected.path,
+                           "\(stem) is served from the preview cache")
+                check(FileManager.default.fileExists(atPath: expected.path),
+                      "\(stem)'s preview file exists")
+                check(((try? store.cacheEntry(kind: .preview, sessionID: id, stem: stem))
+                        ?? nil) != nil, "\(stem)'s preview is indexed")
+            }
+            await server.stop()
+            // A request now would fail: the asset can only come from the cache.
+            let cached = try await client.image(sessionID: id, stem: "DSCF0001", variant: .display)
+            checkEqual(cached.url.path,
+                       store.cacheDirectory(for: .preview)
+                           .appendingPathComponent(id).appendingPathComponent("DSCF0001.jpg").path,
+                       "the cached preview is served with the host down")
+            check(!(try Data(contentsOf: cached.url).isEmpty), "the cached preview has bytes")
+        }
+    }
+
+    // MARK: originals, hash and LRU
+
+    asyncBlock("an original is sha-verified and LRU-evicted under a tiny cap") {
+        try await withLibrary("original") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("original")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            // One original fits, two do not.
+            let client = try makeClient(server, cfg, store,
+                                        originalsCapBytes: Int64(tinyJPEG.count * 3 / 2))
+            let id = try await firstSessionID(client)
+            // Make the host name the bytes by their hash, which is the branch
+            // that verifies a download before it enters the cache.
+            let digest = SyncHash.hex(tinyJPEG)
+            let library = try LibraryStore(root: root)
+            do {
+                for stem in ["DSCF0001", "DSCF0003"] {
+                    guard var row = try library.photos(sessionID: id)
+                        .first(where: { $0.stem == stem }) else { continue }
+                    row.jpgSHA256 = digest
+                    try library.upsertPhoto(row)
+                }
+                library.close()
+            } catch {
+                library.close()
+                throw error
+            }
+
+            let first = try await client.image(sessionID: id, stem: "DSCF0001", variant: .original)
+            checkEqual(first.etag, "sha256-\(digest)", "the original's ETag is its hash")
+            checkEqual(try Data(contentsOf: first.url), tinyJPEG,
+                       "the verified bytes are exactly the JPG")
+            check(((try? store.cacheEntry(kind: .original, sessionID: id, stem: "DSCF0001"))
+                    ?? nil) != nil, "the original is indexed")
+
+            let second = try await client.image(sessionID: id, stem: "DSCF0003", variant: .original)
+            checkEqual(try Data(contentsOf: second.url), tinyJPEG,
+                       "the second original is verified too")
+            check(((try? store.cacheEntry(kind: .original, sessionID: id, stem: "DSCF0003"))
+                    ?? nil) != nil, "the newest original is cached")
+            check(((try? store.cacheEntry(kind: .original, sessionID: id, stem: "DSCF0001"))
+                    ?? nil) == nil, "the older original was evicted")
+            check(!FileManager.default.fileExists(atPath: first.url.path),
+                  "the evicted original's bytes are gone")
+        }
+    }
+
+    // MARK: finalize
+
+    asyncBlock("finalize refuses a stale baseline, succeeds, and purges the caches") {
+        try await withLibrary("finalize") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("finalize")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+            // Cache the previews, so the purge has something to prove.
+            _ = try await client.session(id: id)
+            check(((try? store.cacheEntry(kind: .preview, sessionID: id, stem: "DSCF0001"))
+                    ?? nil) != nil, "a preview is cached before finalizing")
+
+            guard let summary = try await client.finalizeSummary(sessionIDs: [id]).first else {
+                throw TestFailure("no finalize summary")
+            }
+            checkEqual(summary.stats.keep, 2, "the sheet counts the keepers")
+            checkEqual(summary.stats.reject, 1, "the sheet counts the rejects")
+            checkEqual(summary.stats.undecided, 0, "nothing is undecided")
+            checkEqual(summary.stats.keepRAW, 1, "one keeper has a RAW")
+            checkEqual(summary.stats.rejectRAW, 1, "the reject has a RAW too")
+            checkEqual(summary.consent.date, sessionFolder, "the consent is keyed by folder")
+            checkEqual(summary.consent.decisions["DSCF0002"], .reject,
+                       "the consent carries the reviewed decisions")
+            checkEqual(summary.consent.edits.count, 1, "the one cropped stem has an edit")
+            check(summary.consent.edits["DSCF0003"] != nil, "the crop reached the consent")
+            check(summary.consent.fileIdentities.isEmpty,
+                  "the Mac cannot describe files it does not hold")
+
+            // A baseline whose edits differ is refused with nothing moved.
+            let staleEdits = FinalizeConsentSnapshot(
+                date: summary.consent.date, decisions: summary.consent.decisions,
+                fileIdentities: [:], edits: [:])
+            do {
+                _ = try await client.finalize(LibraryFinalizeRequest(
+                    sessionIDs: [id], exportJPGs: false, cropMode: .original,
+                    expectations: [sessionFolder: staleEdits]))
+                check(false, "a stale edit baseline is refused")
+            } catch let error as LibraryClientError {
+                guard case .finalizeRefused = error else {
+                    check(false, "a stale edit baseline is refused (got \(error))")
+                    return
+                }
+                check(true, "a stale edit baseline is refused")
+            }
+
+            // A baseline overtaken by another writer is refetched and refused.
+            let writer = LibraryCullBackend(cfg: cfg, hostName: "second-writer", events: server.bus)
+            _ = try await writer.applyChanges(
+                id: id, changes: [PhotoCullServer.SessionChange(
+                    stem: "DSCF0003", value: .decision(.reject),
+                    at: RemoteClientStore.nowMilliseconds())])
+            do {
+                _ = try await client.finalize(LibraryFinalizeRequest(
+                    sessionIDs: [id], exportJPGs: true, cropMode: .applyCrop,
+                    expectations: [sessionFolder: summary.consent]))
+                check(false, "a decision changed after the sheet is refused")
+            } catch let error as LibraryClientError {
+                guard case .finalizeRefused = error else {
+                    check(false, "a decision changed after the sheet is refused (got \(error))")
+                    return
+                }
+                check(true, "a decision changed after the sheet is refused")
+            }
+            check(FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent("inbox/\(sessionFolder)/DSCF0001.JPG").path),
+                  "a refusal moved nothing")
+
+            // Fresh consent, then the real thing. `exportJPGs`/`cropMode` are the
+            // client's to ignore: the host owns the files.
+            guard let fresh = try await client.finalizeSummary(sessionIDs: [id]).first else {
+                throw TestFailure("no fresh summary")
+            }
+            let outcome = try await client.finalize(LibraryFinalizeRequest(
+                sessionIDs: [id], exportJPGs: true, cropMode: .applyCrop,
+                expectations: [sessionFolder: fresh.consent]))
+            checkEqual(outcome.failure, nil, "the finalize reported no failure")
+            checkEqual(outcome.finalized.count, 1, "one session finalized")
+            checkEqual(outcome.finalized.first?.status, .finalized, "the session is finalized")
+            checkEqual(outcome.result.archived, 1, "the server summary's one keeper")
+            checkEqual(outcome.result.trashed, 2, "the server summary's two rejects")
+            check(!FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent("inbox/\(sessionFolder)").path),
+                  "the inbox folder is gone")
+            check(FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent("archive/\(sessionFolder)/DSCF0001.JPG").path),
+                  "the keeper is archived at the host")
+
+            // The caches of a session the host no longer has must be gone.
+            check(((try? store.cacheEntry(kind: .preview, sessionID: id, stem: "DSCF0001"))
+                    ?? nil) == nil, "the finalized session's preview row is gone")
+            check(!FileManager.default.fileExists(
+                    atPath: store.cacheDirectory(for: .preview)
+                        .appendingPathComponent(id).appendingPathComponent("DSCF0001.jpg").path),
+                  "the finalized session's preview file is gone")
+        }
+    }
+
+    // MARK: ingest
+
+    asyncBlock("ingest refuses in Home Server mode") {
+        try await withLibrary("ingest") { _, cfg, server in
+            let (store, storeRoot) = try makeClientStore("ingest")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            do {
+                _ = try await client.ingest(source: nil, progress: { _ in })
+                check(false, "ingest throws")
+            } catch let error as RemoteLibraryError {
+                checkEqual(error, .ingestUnsupported, "ingest throws the Slice 4c error")
+                check((error.errorDescription ?? "").contains("Slice 4c"),
+                      "the error says where ingest is")
+            }
+        }
+    }
+}
+#endif

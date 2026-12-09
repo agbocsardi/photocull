@@ -148,6 +148,37 @@ func suiteCoreFinalizer() throws {
         }
     }
 
+    // MARK: - a reviewed revision is checked in the claim
+
+    asyncBlock("expected-rev") {
+        let (root, cfg) = try tempLibrary("expected-rev")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFile(sessionFile(root, "2026-01-03", "DSCF0005.JPG"), Data(repeating: 0x45, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        let reviewed = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0005", value: .decision(.keep), at: at),
+        ]).rev
+        // Another writer (the phone) after the review.
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0005", value: .decision(.reject), at: at + 1),
+        ])
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id, expectedRev: reviewed)
+            check(false, "a finalize for a stale reviewed rev is refused")
+        } catch let error as CullBackendError {
+            if case .conflict = error { check(true, "a stale reviewed rev is a 409") }
+            else { check(false, "a stale reviewed rev is a 409 (got \(error))") }
+        }
+        checkEqual(try status(root, id), .open, "the refused session stays open")
+        check(exists(sessionFile(root, "2026-01-03", "DSCF0005.JPG")), "nothing moved")
+        let current = try await backend.sessionDetail(id: id).rev
+        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id, expectedRev: current)
+        checkEqual(summary.status, "finalized", "the current reviewed rev finalizes")
+        check(exists(trashed(root, "2026-01-03", "DSCF0005.JPG")), "the phone's later reject is what moved")
+    }
+
     // MARK: - an undecided photo is counted from the store
 
     asyncBlock("undecided-from-store") {

@@ -367,6 +367,8 @@ enum UploadMapping {
         case let .invalidTransition(id, from, to):
             return CullBackendError.conflict(
                 "session \(id) cannot go from \(from.rawValue) to \(to.rawValue)")
+        case let .revisionChanged(id, _, _):
+            return CullBackendError.conflict("session \(id) changed since it was reviewed; review it again")
         case let .schemaTooNew(found, supported):
             return CullBackendError.scrubbedFailure(
                 "library database schema \(found) is newer than this build (\(supported))", cfg: cfg)

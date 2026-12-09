@@ -203,8 +203,8 @@ extension CullServer {
         if let finalize {
             router.post("api/sessions/:id/finalize") { request, context in
                 let id = try requiredParameter("id", context)
-                try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
-                return try jsonResponse(try await finalize.finalize(sessionID: id))
+                let expectedRev = try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
+                return try jsonResponse(try await finalize.finalize(sessionID: id, expectedRev: expectedRev))
             }
         }
 
@@ -516,15 +516,23 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
     }
 }
 
-/// `POST /api/sessions/{id}/finalize` carries no data: the body is absent, or
-/// it says exactly `{"confirm": true}` (§8). Strict on purpose: an unknown field
-/// would be a client that expects something this route does not do.
-private func confirmFinalize(_ data: Data) throws {
-    guard !data.isEmpty else { return }
+/// `POST /api/sessions/{id}/finalize`: the body is absent, `{"confirm": true}`
+/// (§8), or `{"confirm": true, "rev": N}` — the session revision the client
+/// reviewed, which the host checks in the same transaction that claims the
+/// session, so an edit made after the review refuses the finalize instead of
+/// being archived unseen. Strict on purpose: an unknown field would be a client
+/// that expects something this route does not do. Returns the expected rev.
+private func confirmFinalize(_ data: Data) throws -> Int64? {
+    guard !data.isEmpty else { return nil }
     let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    guard object?.count == 1, object?["confirm"] as? Bool == true else {
-        throw HTTPError(.badRequest, message: "finalize body must be {\"confirm\": true} or no body at all")
+    let rev = object?["rev"] as? NSNumber
+    let allowed = rev == nil ? 1 : 2
+    guard object?.count == allowed, object?["confirm"] as? Bool == true,
+          rev.map({ CFNumberIsFloatType($0) == false && $0.int64Value >= 0 }) ?? true else {
+        throw HTTPError(.badRequest,
+                        message: "finalize body must be {\"confirm\": true[, \"rev\": N]} or no body at all")
     }
+    return rev?.int64Value
 }
 
 private func decodingMessage(_ error: DecodingError) -> String {

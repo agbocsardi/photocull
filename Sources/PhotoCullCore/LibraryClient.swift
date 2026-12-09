@@ -303,3 +303,85 @@ public protocol LibraryClient: Sendable {
     /// ends when the caller stops iterating.
     func changes() -> AsyncStream<LibraryChange>
 }
+
+// MARK: - Change relay
+
+/// The bounded queue behind both clients' `changes()`.
+///
+/// The bus pushes and this relay holds at most `limit` changes for a consumer
+/// that has not asked for them yet. A consumer further behind than that would
+/// refetch everything anyway, so the whole backlog collapses to a single
+/// `.resync`: an overflow is reported, never silent. Changes published after it
+/// are queued normally — they postdate the refetch the consumer is about to do,
+/// and `rev` makes a stale one harmless.
+///
+/// `AsyncStream(unfolding:)` pulls one element at a time, so only one `next()`
+/// is ever suspended; `push`/`finish` resume it directly or queue behind it.
+public final class ChangeRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var pending: [LibraryChange] = []
+    private var waiter: CheckedContinuation<LibraryChange?, Never>?
+    private var finished = false
+
+    public init(limit: Int) { self.limit = limit }
+
+    public func push(_ change: LibraryChange) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        if let waiter {
+            self.waiter = nil
+            lock.unlock()
+            waiter.resume(returning: change)
+            return
+        }
+        pending.append(change)
+        if pending.count > limit { pending = [.resync] }
+        lock.unlock()
+    }
+
+    public func finish() {
+        lock.lock()
+        finished = true
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        waiter?.resume(returning: nil)
+    }
+
+    public func next() async -> LibraryChange? {
+        if let ready = drain() { return ready }
+        if isFinished() { return nil }
+        return await withCheckedContinuation { continuation in
+            // Locked again here (a synchronous closure): a push between the two
+            // checks above and this point must not be lost.
+            lock.lock()
+            if !pending.isEmpty {
+                let change = pending.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: change)
+                return
+            }
+            if finished {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+
+    /// One queued change, or nil. Synchronous, so the lock never spans an `await`.
+    private func drain() -> LibraryChange? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.isEmpty ? nil : pending.removeFirst()
+    }
+
+    private func isFinished() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+}

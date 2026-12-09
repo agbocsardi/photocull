@@ -74,7 +74,7 @@ public struct CoreFinalizer: SessionFinalizer {
         URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
     }
 
-    public func finalize(sessionID: String) async throws -> SessionSummary {
+    public func finalize(sessionID: String, expectedRev: Int64? = nil) async throws -> SessionSummary {
         let store: LibraryStore
         do {
             store = try LibraryStore(root: libraryRoot)
@@ -115,7 +115,7 @@ public struct CoreFinalizer: SessionFinalizer {
         // §2.4 step 1: claim the session. Only an `open` one can be finalized, so
         // this is also the guard that keeps a second finalize (and every edit or
         // upload) out while the files move.
-        if !resumed { try claim(store, sessionID: sessionID) }
+        if !resumed { try claim(store, sessionID: sessionID, expectedRev: expectedRev) }
 
         // §2.4/§3.2: every file a v2 upload declared must have landed before
         // the session can be archived. A preview lets a photo be decided while
@@ -253,7 +253,8 @@ public struct CoreFinalizer: SessionFinalizer {
         return SessionSummary(id: finalized.id, date: date,
                               status: finalized.status.rawValue, rev: finalized.rev,
                               total: result.total, keep: result.keep,
-                              reject: result.reject, undecided: 0)
+                              reject: result.reject, undecided: 0,
+                              folder: date)
     }
 
     /// `recovering` → `finalizing` for a session a crash left behind, or no-op
@@ -293,9 +294,12 @@ public struct CoreFinalizer: SessionFinalizer {
 
     /// `open` → `finalizing`, mapped onto the route's status codes: a session
     /// that is already finalizing is a retryable 409, a finalized one is gone.
-    private func claim(_ store: LibraryStore, sessionID: String) throws {
+    private func claim(_ store: LibraryStore, sessionID: String, expectedRev: Int64?) throws {
         do {
-            try store.beginFinalize(sessionID: sessionID)
+            try store.beginFinalize(sessionID: sessionID, expectedRev: expectedRev)
+        } catch LibraryStoreError.revisionChanged {
+            throw CullBackendError.conflict("session \(sessionID) changed since it was reviewed; "
+                + "review it again before finalizing")
         } catch let LibraryStoreError.invalidTransition(id, from, _) {
             throw from == .finalized
                 ? CullBackendError.gone("session \(id) is finalized")
@@ -455,6 +459,8 @@ public struct CoreFinalizer: SessionFinalizer {
             return .badRequest(message)
         case let .invalidTransition(id, _, to):
             return .conflict("session \(id) cannot become \(to.rawValue)")
+        case let .revisionChanged(id, _, _):
+            return .conflict("session \(id) changed since it was reviewed; review it again")
         case let .schemaTooNew(found, supported):
             return .scrubbedFailure("state.db schema \(found) is newer than this host supports "
                                     + "(\(supported)); update the host", cfg: cfg)

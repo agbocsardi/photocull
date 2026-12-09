@@ -48,8 +48,10 @@ public enum RemoteSpoolFileState: String, Sendable, CaseIterable {
 public enum RemoteCacheKind: String, Sendable, CaseIterable {
     case preview, original
 
-    /// The folder under `cache/` this kind's files live in.
-    var directoryName: String {
+    /// The folder under `cache/` this kind's files live in. Public because the
+    /// client that fetches and evicts those bytes records their `rel_path`
+    /// relative to `cache/`.
+    public var directoryName: String {
         switch self {
         case .preview: return "previews"
         case .original: return "originals"
