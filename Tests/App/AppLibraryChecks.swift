@@ -43,6 +43,29 @@ private final class Flag: @unchecked Sendable {
     func raise() { lock.lock(); raised = true; lock.unlock() }
 }
 
+/// A client factory that answers a different client per call — and can refuse
+/// one — for the Home Server switch's `reloadClient`. The app calls it from the
+/// main actor only.
+private final class ClientSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private let clients: [LibraryClient?]
+    private var calls = 0
+
+    init(_ clients: [LibraryClient?]) { self.clients = clients }
+
+    func next() throws -> LibraryClient {
+        lock.lock()
+        let index = min(calls, clients.count - 1)
+        calls += 1
+        lock.unlock()
+        guard let client = clients[index] else {
+            throw NSError(domain: "AppLibraryChecks", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "the Home Server refused this client (check)"])
+        }
+        return client
+    }
+}
+
 private struct Fixture {
     let root: URL
     let cfg: PCConfig
@@ -570,6 +593,98 @@ private func runAppLibraryChecks() async throws {
         app.redo()
         expect(app.toast == "Nothing to redo", "the refused edit is not resurrected as a redo")
         expect(app.decision(for: "P00") == .undecided, "and the view still does not show it")
+    }
+
+    // MARK: - the Home Server switch (Slice 4d)
+
+    // `reloadClient` rebuilds the library client for the same config without
+    // saving anything: the sidebar lists the library the new client serves.
+    do {
+        let mac = try fixture("reload-mac"), server = try fixture("reload-server")
+        defer { try? FileManager.default.removeItem(at: mac.root)
+                try? FileManager.default.removeItem(at: server.root) }
+        try addSession(mac, "2026-07-01", count: 1)
+        try addSession(server, "2026-07-02", count: 2)
+        try addSession(server, "2026-07-03", count: 1)
+        let factory = ClientSequence([TestLibraryClient(configuration: mac.cfg),
+                                      TestLibraryClient(configuration: server.cfg)])
+        let app = AppState(cfg: mac.cfg, makeClient: { _ in try factory.next() },
+                           initializeAppearance: false, openInitialSession: false)
+        await until("this Mac's library listed") { app.sessions.count == 1 }
+        expect(app.sessions.first?.date == "2026-07-01", "the window starts on this Mac's library")
+        app.reloadClient()
+        await until("the Home Server's list") { app.sessions.count == 2 }
+        expect(app.sessions.map(\.date) == ["2026-07-03", "2026-07-02"],
+               "reloading the client lists the library it now serves")
+        expect(app.cfg == mac.cfg, "the switch rebuilds the client without saving a config")
+    }
+
+    // A client that cannot be built leaves the old one serving the window, and
+    // the reason is visible instead of a silently empty sidebar.
+    do {
+        let mac = try fixture("reload-fail")
+        defer { try? FileManager.default.removeItem(at: mac.root) }
+        try addSession(mac, "2026-07-04", count: 1)
+        let factory = ClientSequence([TestLibraryClient(configuration: mac.cfg), nil])
+        let app = AppState(cfg: mac.cfg, makeClient: { _ in try factory.next() },
+                           initializeAppearance: false, openInitialSession: false)
+        await until("this Mac's library listed") { app.sessions.count == 1 }
+        app.reloadClient()
+        await until("the failure is reported") { app.errorMessage != nil }
+        expect(app.sessions.map(\.date) == ["2026-07-04"],
+               "a refused client leaves the old library serving the window")
+        expect(app.errorMessage?.isEmpty == false, "and the failure is visible")
+    }
+
+    // A write already queued belongs to the library it was made in: the switch
+    // waits for it, so the window never swaps underneath a batch still on its
+    // way to the old client.
+    do {
+        let mac = try fixture("reload-flush"), server = try fixture("reload-flush-server")
+        defer { try? FileManager.default.removeItem(at: mac.root)
+                try? FileManager.default.removeItem(at: server.root) }
+        try addSession(mac, "2026-07-05", count: 1)
+        try addSession(server, "2026-07-06", count: 1)
+        let control = TestWriteControl()
+        let factory = ClientSequence([TestLibraryClient(configuration: mac.cfg, control: control),
+                                      TestLibraryClient(configuration: server.cfg)])
+        let app = AppState(cfg: mac.cfg, makeClient: { _ in try factory.next() },
+                           initializeAppearance: false, openInitialSession: false)
+        await until("this Mac's library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-07-05")
+        await until("session open") { app.pairs.count == 1 }
+        let macID = app.openSessionID ?? ""
+        control.hold()
+        app.mark(.keep)
+        await until("write in flight") { control.entered == 1 }
+        app.reloadClient()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        expect(app.sessions.map(\.date) == ["2026-07-05"],
+               "the client is not swapped while a write is still on its way")
+        control.release()
+        await until("the Home Server's list") { app.sessions.map(\.date) == ["2026-07-06"] }
+        expect((try? storeRows(mac, macID))?.first?.decision == .keep,
+               "the queued write landed in the library it was written against")
+    }
+
+    // Home Server mode owns the session folders, so the window must not offer to
+    // remove them; the flag comes from the entry point, which is the only place
+    // that can see the Host types.
+    do {
+        let f = try fixture("home-server")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-07-07", count: 1)
+        let (app, _) = makeApp(f)
+        await until("library listed") { app.sessions.count == 1 }
+        expect(app.canRemoveEmptySessions, "a local library offers removing empty sessions")
+        app.isHomeServer = true
+        expect(!app.canRemoveEmptySessions, "the Home Server owns its folders, so removal is off")
+        app.beginRemoveEmptySessions()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        expect(app.modal == nil && app.emptySessionDates.isEmpty,
+               "and the removal sheet never opens behind the server's back")
+        app.isHomeServer = false
+        expect(app.canRemoveEmptySessions, "switching back to the Mac's library restores it")
     }
 
     print("AppLibraryChecks: \(checks) checks passed")

@@ -44,15 +44,19 @@ struct PhotoCullApp: App {
         // One library client per config, on the bus the phone server serves, so
         // a phone edit reaches this window as an event (docs/SLICE-3-PLAN.md,
         // Wiring). The client is a Host type; the entry point is the only file
-        // that may name it.
+        // that may name it. Home Server mode picks a different client for the
+        // same window, so the Home Server wiring is installed first.
         let state = StartupConfiguration.current.makeAppState { cfg in
-            try LocalLibraryClient(
-                cfg: cfg, server: RemoteCullWiring.server, mode: LibraryMode.current,
-                immichConfigured: { RemoteCullWiring.immichUploaderRunning },
-                log: { message in RemoteCullWiring.log(message) })
+            try HomeServerWiring.libraryClient(for: cfg) {
+                try LocalLibraryClient(
+                    cfg: cfg, server: RemoteCullWiring.server, mode: LibraryMode.current,
+                    immichConfigured: { RemoteCullWiring.immichUploaderRunning },
+                    log: { message in RemoteCullWiring.log(message) })
+            }
         }
         _app = StateObject(wrappedValue: state)
         AppDelegate.operationState = state
+        HomeServerWiring.installOnce(app: state)
         RemoteCullWiring.installOnce(app: state)
     }
 
@@ -203,6 +207,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// The two libraries this Mac may cull, and the Settings ▸ Home Server switch
+/// that picks between them (docs/ARCHITECTURE.md §4.2, §4.3).
+///
+/// Lives in the entry-point file on purpose: `RemoteLibraryClient` is a Host
+/// type, and the headless check harnesses compile every other app source
+/// against PhotoCullCore only.
+@MainActor
+enum HomeServerWiring {
+    /// One client database per process. A second `RemoteClientStore` on the same
+    /// `client.db` — and a second URLSession, outbox retry task and uploader with
+    /// it — is pointless, so the store lazily outlives a client swap.
+    private static var store: RemoteClientStore?
+
+    /// The client the window serves: `RemoteLibraryClient` when the owner turned
+    /// Home Server mode on, otherwise the client the entry point hands in (this
+    /// Mac's library, built there because its Seams are Host-side).
+    static func libraryClient(
+        for cfg: PCConfig,
+        local: () throws -> LibraryClient) throws -> LibraryClient {
+        guard let target = HomeServerSettings.shared.target else { return try local() }
+        return try remoteClient(server: target.server, token: target.token, cfg: cfg,
+                                originalsCapBytes: target.cacheBytes)
+    }
+
+    /// Wire Settings ▸ Home Server once: the switch rebuilds the library client
+    /// and hands the folders, the Mac's Immich uploader and the phone server back
+    /// and forth between the Mac and the server.
+    static func installOnce(app: AppState) {
+        let settings = HomeServerSettings.shared
+        app.isHomeServer = settings.target != nil
+        settings.onChange = { [weak app] in
+            guard let app else { return }
+            app.isHomeServer = settings.target != nil
+            app.reloadClient()
+            RemoteCullWiring.setHomeServerMode(app.isHomeServer)
+        }
+        settings.probe = { server, token in
+            do {
+                let client = try remoteClient(server: server, token: token, cfg: app.cfg,
+                                              originalsCapBytes: settings.cacheBytes)
+                try await client.checkHealth()
+                return HomeServerProbe(ok: true,
+                                       message: "The Home Server answered and serves API 2.")
+            } catch {
+                return HomeServerProbe(ok: false,
+                                       message: "The Home Server did not answer: "
+                                           + error.localizedDescription)
+            }
+        }
+        // The spool is the running client's, so the panel asks the client the
+        // window actually culls through (nil while this Mac's library is open).
+        settings.loadSpool = { [weak app] in
+            guard let client = app?.client as? RemoteLibraryClient else { return [] }
+            let statuses = (try? await Task.detached { try client.spoolStatus() }.value) ?? []
+            return statuses.map {
+                HomeServerSpoolRow(id: $0.id, date: $0.date, uploaded: $0.uploaded,
+                                   files: $0.files, pausedReason: $0.pausedError)
+            }
+        }
+        settings.resumeSpool = { [weak app] id in
+            guard let client = app?.client as? RemoteLibraryClient else {
+                return "The Home Server client is not open."
+            }
+            do {
+                try await Task.detached { try client.resumeSpoolSession(id: id) }.value
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+    }
+
+    private static func remoteClient(server: String, token: String, cfg: PCConfig,
+                                     originalsCapBytes: Int64) throws -> RemoteLibraryClient {
+        guard let root = RemoteClientStore.defaultRoot(mode: LibraryMode.current) else {
+            throw RemoteLibraryError.fixtureUnsupported
+        }
+        let database: RemoteClientStore
+        if let store {
+            database = store
+        } else {
+            database = try RemoteClientStore(root: root)
+            store = database
+        }
+        return try RemoteLibraryClient(
+            server: server, token: token, mode: LibraryMode.current, configuration: cfg,
+            store: database, originalsCapBytes: originalsCapBytes,
+            log: { message in RemoteCullWiring.log(message) })
+    }
+}
+
 /// Brings the embedded HTTP API up behind the "Cull from phone" panel.
 ///
 /// Lives in the entry-point file on purpose: the headless check harnesses
@@ -219,12 +314,16 @@ enum RemoteCullWiring {
     /// The app's current, mode-gated config — the server's only library.
     private static var config: PCConfig?
     private(set) static var installed = false
+    /// True while this Mac culls a Home Server: the server owns the library, so
+    /// this Mac starts neither its Immich uploader nor its own phone listener.
+    private(set) static var homeServerMode = false
 
     /// Called once from `PhotoCullApp.init`; starts serving again if the
     /// owner left "Cull from phone" on.
     static func installOnce(app: AppState) {
         guard !installed, !app.fixtureMode, Snapshot.requestedPath == nil else { return }
         installed = true
+        homeServerMode = app.isHomeServer
         config = app.cfg
         // The entry point owns the client, like the phone server itself, so the
         // app shell stays free of the Immich module.
@@ -235,11 +334,18 @@ enum RemoteCullWiring {
         // §5: the Mac's one Immich uploader for this library root. Finalize
         // stages the keeper rows and commits them `pending`; this drains them,
         // and nothing here is derived from the archive after the fact.
-        MacImmich.update(libraryRoot: LibraryMode.uploaderRoot(forInbox: app.cfg.paths.inbox),
-                         target: ImmichUploads.shared.target,
-                         server: server)
+        if homeServerMode {
+            // The server uploads its own keepers; a Mac uploader would race it
+            // for the queue it does not own.
+            MacImmich.update(libraryRoot: nil, target: nil, server: server)
+        } else {
+            MacImmich.update(libraryRoot: LibraryMode.uploaderRoot(forInbox: app.cfg.paths.inbox),
+                             target: ImmichUploads.shared.target,
+                             server: server)
+        }
         app.immichDidQueue = { MacImmich.kick() }
         ImmichUploads.shared.targetDidChange = {
+            guard !homeServerMode else { return }
             MacImmich.update(
                 libraryRoot: config.map { LibraryMode.uploaderRoot(forInbox: $0.paths.inbox) },
                 target: ImmichUploads.shared.target,
@@ -256,6 +362,9 @@ enum RemoteCullWiring {
         app.configDidApply = { [weak app] applied in
             config = applied
             ImmichUploads.shared.updateConfig(applied)
+            // Home Server mode: the Mac uploads nothing and serves nothing, so
+            // there is no uploader and no listener to repoint.
+            guard !homeServerMode else { return }
             MacImmich.update(libraryRoot: LibraryMode.uploaderRoot(forInbox: applied.paths.inbox),
                              target: ImmichUploads.shared.target,
                              server: server)
@@ -268,7 +377,31 @@ enum RemoteCullWiring {
                 }
             }
         }
-        Task { await RemoteCull.shared.resumeIfEnabled() }
+        if homeServerMode {
+            Task { await RemoteCull.shared.suspend() }
+        } else {
+            Task { await RemoteCull.shared.resumeIfEnabled() }
+        }
+    }
+
+    /// Hand the library to a Home Server, or take it back. The owner's saved
+    /// settings are untouched, so switching back to Local mode restarts the
+    /// Mac's Immich uploader and phone server exactly as they were
+    /// (docs/ARCHITECTURE.md §4.3: no 3-way Mac↔server↔phone loop).
+    static func setHomeServerMode(_ on: Bool) {
+        let wasOn = homeServerMode
+        guard on != wasOn else { return }
+        homeServerMode = on
+        guard installed else { return }
+        if on {
+            MacImmich.update(libraryRoot: nil, target: nil, server: server)
+            Task { await RemoteCull.shared.suspend() }
+        } else {
+            MacImmich.update(
+                libraryRoot: config.map { LibraryMode.uploaderRoot(forInbox: $0.paths.inbox) },
+                target: ImmichUploads.shared.target, server: server)
+            Task { await RemoteCull.shared.resumeIfEnabled() }
+        }
     }
 
     static func shutdown() async {
