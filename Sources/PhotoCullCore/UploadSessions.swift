@@ -41,13 +41,19 @@ import Glibc
 //     flock in staging that is held from `beginWrite` through the commit and
 //     is never unlinked (so every request contends on the same inode). The
 //     lock is not the staging inode: it survives the move that frees `.part`.
-//   • A file the store records `complete` is never unlinked here. A commit
-//     that the store refuses takes the landed bytes back out only when the
-//     slot is still not complete.
+//   • Nothing in the inbox is ever unlinked here. A commit the store refuses
+//     (the session stopped accepting writes, say) leaves the landed file in
+//     the session folder and returns the store's error: the bytes are the
+//     client's original, a retried request adopts them, and nothing in this
+//     file can lose them.
 //   • A declaration never supplies the hash of a file that is already on disk:
 //     the bytes are read and hashed first, and other bytes are a conflict. A
 //     slot is never reported complete on an unverified hash, because the
 //     client may then evict its only verified copy.
+//   • Hashing never happens under the store's write lock: the bytes are hashed
+//     through a descriptor before the transaction, and the transaction records
+//     the hash only after checking that the name still resolves to that very
+//     dev+inode, size and mtime. Other bytes are a conflict, nothing recorded.
 //   • Every step is ordered write → fsync → verify → mtime → fsync → rename →
 //     fsync of the destination directory, and a directory this file creates is
 //     flushed in its parent.
@@ -254,17 +260,58 @@ public enum LibraryUploads {
         // The session is the truth; the folder is what makes the files land.
         let folder = try pinnedInboxFolder(in: store, folderName: session.folderName)
 
+        // Read the manifest's on-disk files before the write lock is taken: a
+        // hash taken inside `updatePhotos` would hold the store's write lock
+        // for the whole read of a RAW, far past the 5 s other writers wait.
+        let hashes = try onDiskHashes(of: manifest, sessionID: session.id,
+                                      in: store, folder: folder)
+        LibraryUploads.beforeCommit?()
+
         try store.updatePhotos(sessionID: session.id) { rows in
             var upserts: [PhotoRecord] = []
             for photo in manifest.photos {
                 var row = rows[photo.stem] ?? PhotoRecord(sessionID: session.id, stem: photo.stem)
-                try declare(.jpg, photo.jpg, in: &row, folder: folder)
-                try declare(.raw, photo.raw, in: &row, folder: folder)
+                try declare(.jpg, photo.jpg, in: &row, folder: folder, hashes: hashes)
+                try declare(.raw, photo.raw, in: &row, folder: folder, hashes: hashes)
                 upserts.append(row)
             }
             return (upserts, [])
         }
         return try status(sessionID: session.id, in: store)
+    }
+
+    /// Test seam: called after the bytes are hashed and before the transaction
+    /// that records them (a declaration's on-disk files, and a finished
+    /// upload's move or adoption), so a test can change a name — or the
+    /// session — in between. Never set in production.
+    package nonisolated(unsafe) static var beforeCommit: (() -> Void)?
+
+    /// The hash of every file this declaration is about to record one for, read
+    /// outside the store's write lock. Keyed by the row and slot that declared
+    /// it; the transaction re-checks each name against the identity held here.
+    private static func onDiskHashes(of manifest: UploadManifest, sessionID: String,
+                                     in store: LibraryStore,
+                                     folder: FinalizeDirectory) throws -> [OnDiskHashKey: OnDiskHash] {
+        let rows = try store.photos(sessionID: sessionID)
+        var hashes: [OnDiskHashKey: OnDiskHash] = [:]
+        for photo in manifest.photos {
+            guard let row = rows.first(where: { $0.stem == photo.stem }) else { continue }
+            for (slot, file) in [(UploadSlot.jpg, photo.jpg), (.raw, photo.raw)] {
+                guard let file else { continue }
+                let stored = row[slot]
+                // Only a file a scan found complete can need a hash the scan
+                // could not know; everything else is declared or refused.
+                guard stored.name == file.name, stored.state == .complete,
+                      stored.sha256 == nil, stored.size == file.size,
+                      stored.mtimeNS == file.mtimeNS else { continue }
+                // A file that cannot be read as declared gets no claim, and the
+                // transaction refuses the declaration as a conflict.
+                if let hash = hashOnDisk(file, in: folder) {
+                    hashes[OnDiskHashKey(stem: photo.stem, slot: slot)] = hash
+                }
+            }
+        }
+        return hashes
     }
 
     /// `declare` with the running configuration's extension sets.
@@ -490,11 +537,13 @@ public enum LibraryUploads {
     /// A hash is recorded for a file a scan already found `complete` (it cannot
     /// know the hash) only once the bytes in `folder` have been read and hashed:
     /// the client evicts its spool copy on a reported hash, so a hash the disk
-    /// does not have would lose the only verified copy. Other bytes are a
-    /// conflict, which leaves the slot exactly as it was. (That read happens
-    /// inside the store's transaction, once per discovered file.)
+    /// does not have would lose the only verified copy. The read happened
+    /// before this transaction (`onDiskHashes`); `hashes` holds its result, and
+    /// it is only used while `folder/name` still resolves to the very file that
+    /// was hashed.
     private static func declare(_ slot: UploadSlot, _ file: UploadFile?,
-                                in row: inout PhotoRecord, folder: FinalizeDirectory) throws {
+                                in row: inout PhotoRecord, folder: FinalizeDirectory,
+                                hashes: [OnDiskHashKey: OnDiskHash]) throws {
         let stored = row[slot]
         guard let file else {
             guard stored.name == nil else {
@@ -522,7 +571,11 @@ public enum LibraryUploads {
                     throw UploadError.conflict("\(file.name) is on record with another SHA-256")
                 }
             } else {
-                guard try hashesTo(file, in: folder) else {
+                let key = OnDiskHashKey(stem: row.stem, slot: slot)
+                guard let hash = hashes[key], hash.stillNames(file.name, in: folder) else {
+                    throw UploadError.conflict("\(file.name) changed on disk; retry the declaration")
+                }
+                guard hash.sha256 == file.sha256 else {
                     throw UploadError.conflict(
                         "\(file.name) is on disk with other bytes than the declared SHA-256")
                 }
@@ -537,20 +590,24 @@ public enum LibraryUploads {
         }
     }
 
-    /// True when `folder/name` is a regular non-symlink file of the declared size
-    /// whose bytes hash to the declared SHA-256. An unreadable or vanished file
-    /// is not a match: a hash is only recorded from bytes that were read.
-    private static func hashesTo(_ file: UploadFile, in folder: FinalizeDirectory) throws -> Bool {
+    /// Hashes `folder/name` through a descriptor — never through the path twice —
+    /// and records the descriptor's identity. Nil when the name is not a regular
+    /// file of the declared size: a hash is only taken from bytes that were read.
+    private static func hashOnDisk(_ file: UploadFile, in folder: FinalizeDirectory) -> OnDiskHash? {
         var before = stat()
         guard fstatat(folder.fd, file.name, &before, AT_SYMLINK_NOFOLLOW) == 0,
-              isRegularFile(before), Int64(before.st_size) == file.size else { return false }
+              isRegularFile(before), Int64(before.st_size) == file.size else { return nil }
         let fd = openat(folder.fd, file.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
-        var opened = stat()
-        guard fstat(fd, &opened) == 0, isRegularFile(opened),
-              FinalizeIdentity(before).sameObject(FinalizeIdentity(opened)) else { return false }
-        return (try? SyncHash.hex(fd: fd)) == file.sha256
+        guard let sha256 = try? SyncHash.hex(fd: fd) else { return nil }
+        // Read the identity back after the hash: it is what the committing
+        // transaction must find at the name.
+        var after = stat()
+        guard fstat(fd, &after) == 0, isRegularFile(after),
+              FinalizeIdentity(before).sameObject(FinalizeIdentity(after)),
+              Int64(after.st_size) == file.size else { return nil }
+        return OnDiskHash(identity: FinalizeIdentity(after), sha256: sha256)
     }
 
     // MARK: Manifest validation
@@ -681,6 +738,30 @@ extension PhotoRecord {
                 rawReceived = newValue.received
             }
         }
+    }
+}
+
+// MARK: - On-disk hashes
+
+/// The row and slot a hash read from disk belongs to.
+struct OnDiskHashKey: Hashable {
+    var stem: String
+    var slot: UploadSlot
+}
+
+/// A SHA-256 read from a file already on disk — outside the store's write lock —
+/// together with the identity of the file it was read from.
+struct OnDiskHash {
+    var identity: FinalizeIdentity
+    var sha256: String
+
+    /// True when `name` in `folder` still resolves to that very file, i.e. to
+    /// the bytes that were hashed: the same device and inode with the same size
+    /// and mtime. A name that was replaced, unlinked or rewritten does not.
+    func stillNames(_ name: String, in folder: FinalizeDirectory) -> Bool {
+        var now = stat()
+        return fstatat(folder.fd, name, &now, AT_SYMLINK_NOFOLLOW) == 0
+            && FinalizeIdentity(now) == identity
     }
 }
 
@@ -817,101 +898,84 @@ public final class UploadWriter {
             // but an earlier request may have moved these very bytes and died
             // before the commit below: then the destination is the file, and
             // the staged copy is a duplicate.
-            guard let adopted = try openExistingMatch(inbox) else {
+            guard let adopted = try adoptExisting(in: inbox) else {
                 throw UploadError.conflict(
                     "\(file.name) already exists in the session folder with other bytes and is never overwritten")
             }
-            defer { close(adopted) }
-            // The row records the declared mtime, so the adopted file must carry
-            // it too: otherwise the next reconcile sees a change and drops the
-            // hash it just recorded.
-            try applyDeclaredMTime(fd: adopted)
-            try PosixIO.fsyncFD(adopted, action: "adopted \(file.name)")
             try PosixIO.fsyncFD(inbox.fd, action: "directory \(session.folderName)")
             try? staging.unlink(partName)
-            return try commitComplete(inbox: inbox, movedHere: false, staged: openStat)
+            return try commitComplete(inbox: inbox, hashed: adopted)
         }
         try PosixIO.fsyncFD(inbox.fd, action: "directory \(session.folderName)")
-        return try commitComplete(inbox: inbox, movedHere: true, staged: openStat)
+        return try commitComplete(inbox: inbox, hashed: OnDiskHash(identity: FinalizeIdentity(openStat),
+                                                                 sha256: hash))
     }
 
     // MARK: Steps
 
     /// Records the landed file `complete` in one transaction (which bumps
-    /// `rev`). A refusal from the store leaves the file alone whenever the slot
-    /// is `complete` — a file the store records complete is never unlinked here
-    /// — and takes the bytes this request moved back out only when the slot is
-    /// still not complete (`movedHere`). The per-file flock is held across all
-    /// of this, so no other request can be mid-commit on the same name.
-    private func commitComplete(inbox: FinalizeDirectory, movedHere: Bool,
-                               staged: stat) throws -> UploadFileStatus {
-        do {
-            try store.updatePhotos(sessionID: sessionID) { rows in
-                guard var row = rows[stem] else {
-                    throw UploadError.conflict("\(stem) disappeared while uploading \(file.name)")
-                }
-                let stored = row[slot]
-                guard stored.name == file.name, stored.size == file.size,
-                      stored.sha256 == file.sha256 else {
-                    throw UploadError.conflict(
-                        "the declaration of \(file.name) changed while it was uploaded")
-                }
-                guard stored.state != .complete else {
-                    throw UploadError.conflict("\(file.name) is already complete")
-                }
-                row[slot] = SlotValue(name: file.name, size: file.size, sha256: file.sha256,
-                                      mtimeNS: file.mtimeNS, state: .complete,
-                                      received: file.size)
-                return ([row], [])
+    /// `rev`). `hashed` is the file whose bytes were verified: the transaction
+    /// refuses unless the name still resolves to that very file, so the row
+    /// never records a hash for other bytes. A store refusal is thrown as it
+    /// is and nothing is unlinked: the landed bytes are the client's original,
+    /// so they stay in the session folder for a retry (or a scan) to find. The
+    /// per-file flock is held across all of this, so no other request can be
+    /// mid-commit on the same name.
+    private func commitComplete(inbox: FinalizeDirectory, hashed: OnDiskHash) throws -> UploadFileStatus {
+        LibraryUploads.beforeCommit?()
+        try store.updatePhotos(sessionID: sessionID) { rows in
+            guard var row = rows[stem] else {
+                throw UploadError.conflict("\(stem) disappeared while uploading \(file.name)")
             }
-        } catch {
-            // What the store now says decides whether the bytes may be taken
-            // back out: a committed slot owns its file, so a completed one is
-            // left alone (and is reported as this request's success when it
-            // recorded these very bytes), while a slot that is still missing or
-            // partial (the session started finalizing, say) lets the bytes this
-            // request moved go again.
-            let completed = (try? store.photos(sessionID: sessionID))?
-                .first { $0.stem == stem }?[slot]
-            if let completed, completed.state == .complete {
-                if completed.name == file.name, completed.size == file.size,
-                   completed.sha256 == file.sha256 {
-                    return UploadFileStatus(slot: slot, name: file.name, size: file.size,
-                                            state: .complete, received: file.size)
-                }
-                throw error
+            let stored = row[slot]
+            guard stored.name == file.name, stored.size == file.size,
+                  stored.sha256 == file.sha256 else {
+                throw UploadError.conflict(
+                    "the declaration of \(file.name) changed while it was uploaded")
             }
-            if movedHere {
-                var landed = stat()
-                if fstatat(inbox.fd, file.name, &landed, AT_SYMLINK_NOFOLLOW) == 0,
-                   FinalizeIdentity(landed).sameObject(FinalizeIdentity(staged)) {
-                    try? inbox.unlink(file.name)
-                }
+            guard stored.state != .complete else {
+                throw UploadError.conflict("\(file.name) is already complete")
             }
-            throw error
+            guard hashed.sha256 == file.sha256, hashed.stillNames(file.name, in: inbox) else {
+                throw UploadError.conflict(
+                    "\(file.name) changed on disk while it was uploaded; retry")
+            }
+            row[slot] = SlotValue(name: file.name, size: file.size, sha256: file.sha256,
+                                  mtimeNS: file.mtimeNS, state: .complete,
+                                  received: file.size)
+            return ([row], [])
         }
         return UploadFileStatus(slot: slot, name: file.name, size: file.size,
                                 state: .complete, received: file.size)
     }
 
-    /// The open session-folder file of this name when it already holds the
+    /// Hashes the session-folder file of this name when it already holds the
     /// declared bytes (a regular file of the declared size whose SHA-256 is the
-    /// declared one), or nil. The caller closes the descriptor; `finish` stamps
-    /// the declared mtime through it.
-    private func openExistingMatch(_ inbox: FinalizeDirectory) throws -> Int32? {
+    /// declared one), and returns the identity the commit must find at the name;
+    /// nil when it holds anything else.
+    ///
+    /// The declared mtime is stamped through the descriptor, so the adopted file
+    /// is `(size, mtime)`-identical to the client's spool copy — the row records
+    /// that mtime, and a stamp the file did not have would make the next scan
+    /// drop the hash just recorded. The identity is re-read from the descriptor
+    /// after the stamp, so a file replaced or unlinked meanwhile cannot be
+    /// blessed with these bytes' hash.
+    private func adoptExisting(in inbox: FinalizeDirectory) throws -> OnDiskHash? {
         var before = stat()
         guard fstatat(inbox.fd, file.name, &before, AT_SYMLINK_NOFOLLOW) == 0,
               isRegularFile(before), Int64(before.st_size) == file.size else { return nil }
         let destination = openat(inbox.fd, file.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard destination >= 0 else { return nil }
-        var opened = stat()
-        guard fstat(destination, &opened) == 0, isRegularFile(opened),
-              FinalizeIdentity(before).sameObject(FinalizeIdentity(opened)),
-              try SyncHash.hex(fd: destination) == file.sha256 else {
-            close(destination)
-            return nil
+        defer { close(destination) }
+        guard let sha256 = try? SyncHash.hex(fd: destination), sha256 == file.sha256 else { return nil }
+        try applyDeclaredMTime(fd: destination)
+        try PosixIO.fsyncFD(destination, action: "adopted \(file.name)")
+        var stamped = stat()
+        guard fstat(destination, &stamped) == 0, isRegularFile(stamped),
+              FinalizeIdentity(before).sameObject(FinalizeIdentity(stamped)) else {
+            throw UploadError.conflict("\(file.name) changed in the session folder; retry")
         }
-        return destination
+        return OnDiskHash(identity: FinalizeIdentity(stamped), sha256: sha256)
     }
 
     /// Applies the manifest's mtime to a file, so the landed (or adopted) file

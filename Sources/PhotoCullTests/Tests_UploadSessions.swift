@@ -109,6 +109,17 @@ private func isConflict(_ error: UploadError) -> Bool {
     return false
 }
 
+/// The process's open file descriptors, for the leak checks below. -1 when the
+/// platform exposes neither `/dev/fd` nor `/proc/self/fd`.
+private func openDescriptors() -> Int {
+    for path in ["/dev/fd", "/proc/self/fd"] {
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: path) {
+            return names.count
+        }
+    }
+    return -1
+}
+
 // MARK: - Suite
 
 func suiteUploadSessions() throws {
@@ -902,6 +913,251 @@ func suiteUploadSessions() throws {
                    "the hash read from disk is accepted")
         checkEqual(try row(store, id, stem)?.jpgSHA256, sha(jpegBytes),
                    "the recorded hash is the one the bytes on disk have")
+    }
+
+    // MARK: bytes that change between the hash and the commit are never recorded
+
+    do {
+        // The hash is read before the committing transaction (`beforeCommit` is
+        // the seam that stands in for a scan or another host writing the name in
+        // the meantime). The transaction must not bless the name with the hash
+        // of bytes it no longer holds: the client evicts its spool copy on a
+        // reported hash.
+        let root = try uploadRoot("declare-replaced")
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { LibraryUploads.beforeCommit = nil }
+        let folder = sessionFolder(root, "2026-05-04")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.appendingPathComponent("\(stem).JPG")
+        try jpegBytes.write(to: path)
+        let untouched = "DSCF9002"
+        try jpegBytes.write(to: folder.appendingPathComponent("\(untouched).JPG"))
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+
+        let opened = try store.openInboxFolder("2026-05-04", now: 1_000)
+        _ = try InboxReconcile.reconcile(
+            store: store, sessionID: opened.session.id, folder: folder,
+            jpgExtensions: jpgExtensions, rawExtensions: rawExtensions)
+        let id = opened.session.id
+        let onDisk = try row(store, id, stem)
+        checkEqual(onDisk?.jpgState, .complete, "the scan discovers the file")
+        checkEqual(onDisk?.jpgSHA256, nil, "the scan knows no hash")
+        let rev = try store.session(id: id)?.rev
+        let mtime = onDisk?.jpgMTimeNS ?? 0
+
+        func declaration(_ sha256: String) -> UploadManifest {
+            manifest(id, "2026-05-04", [
+                UploadPhoto(stem: stem, jpg: UploadFile(
+                    name: "\(stem).JPG", size: Int64(jpegBytes.count),
+                    sha256: sha256, mtimeNS: mtime)),
+            ])
+        }
+
+        func refuses(_ label: String, replacing replace: @escaping () -> Void) throws {
+            LibraryUploads.beforeCommit = replace
+            expectUploadError(label) {
+                try declareUpload(declaration(sha(jpegBytes)), in: store)
+            } matches: { isConflict($0) }
+            LibraryUploads.beforeCommit = nil
+            checkEqual(try row(store, id, stem)?.jpgSHA256, nil,
+                       "\(label): no hash is recorded")
+            checkEqual(try store.session(id: id)?.rev, rev, "\(label): no rev is bumped")
+        }
+
+        // The same inode rewritten in place: other bytes, another mtime.
+        try refuses("bytes rewritten in place before the commit are not recorded") {
+            try? bytes(jpegBytes.count, seed: 8).write(to: path)
+        }
+        try jpegBytes.write(to: path)
+
+        // A new inode holding the very same bytes: the name no longer means the
+        // file that was hashed, so its identity decides.
+        try refuses("a file replaced before the commit is not recorded") {
+            try? jpegBytes.write(to: path, options: .atomic)
+        }
+
+        // Nothing replaced: the same declaration now records the hash.
+        let declared = try declareUpload(declaration(sha(jpegBytes)), in: store)
+        checkEqual(declared.photos.first?.jpg?.state, .complete,
+                   "an unchanged file is declared complete")
+        checkEqual(try row(store, id, stem)?.jpgSHA256, sha(jpegBytes),
+                   "its hash is recorded")
+        checkEqual(declared.session.rev, (rev ?? -1) + 1, "recording the hash bumps rev once")
+
+        // The refusal is about the replacement, not the file: a second file the
+        // scan found in the same folder still gets its hash.
+        let kept = try declareUpload(
+            manifest(id, "2026-05-04", [
+                UploadPhoto(stem: untouched, jpg: UploadFile(
+                    name: "\(untouched).JPG", size: Int64(jpegBytes.count),
+                    sha256: sha(jpegBytes), mtimeNS: try row(store, id, untouched)?.jpgMTimeNS ?? 0)),
+            ]), in: store)
+        checkEqual(kept.photos.first?.jpg?.state, .complete,
+                   "an untouched discovered file is declared complete")
+        checkEqual(try row(store, id, untouched)?.jpgSHA256, sha(jpegBytes),
+                   "an untouched discovered file keeps its hash")
+    }
+
+    // MARK: every disk-discovered hash of a manifest is read before the lock
+
+    do {
+        // A manifest can describe many files a scan already found complete.
+        // Their hashes are read before the transaction, which then re-checks
+        // every name and writes all the rows at once.
+        let root = try uploadRoot("declare-discovered-many")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = sessionFolder(root, "2026-05-04")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stems = ["DSCF9101", "DSCF9102", "DSCF9103"]
+        var onDiskBytes: [String: (jpg: Data, raw: Data)] = [:]
+        for (index, name) in stems.enumerated() {
+            let jpgData = bytes(2_000 + index, seed: UInt8(20 + index))
+            let rawData = bytes(4_000 + index, seed: UInt8(30 + index))
+            try jpgData.write(to: folder.appendingPathComponent("\(name).JPG"))
+            try rawData.write(to: folder.appendingPathComponent("\(name).RAF"))
+            onDiskBytes[name] = (jpgData, rawData)
+        }
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+
+        let opened = try store.openInboxFolder("2026-05-04", now: 1_000)
+        _ = try InboxReconcile.reconcile(
+            store: store, sessionID: opened.session.id, folder: folder,
+            jpgExtensions: jpgExtensions, rawExtensions: rawExtensions)
+        let id = opened.session.id
+        let rev = try store.session(id: id)?.rev ?? -1
+
+        var photos: [UploadPhoto] = []
+        for name in stems {
+            let row = try row(store, id, name)
+            checkEqual(row?.jpgState, .complete, "the scan discovers \(name).JPG")
+            checkEqual(row?.rawState, .complete, "the scan discovers \(name).RAF")
+            checkEqual(row?.jpgSHA256, nil, "the scan knows no JPG hash")
+            checkEqual(row?.rawSHA256, nil, "the scan knows no RAW hash")
+            let data = onDiskBytes[name]!
+            photos.append(UploadPhoto(
+                stem: name,
+                jpg: UploadFile(name: "\(name).JPG", size: Int64(data.jpg.count),
+                                sha256: sha(data.jpg), mtimeNS: row?.jpgMTimeNS ?? 0),
+                raw: UploadFile(name: "\(name).RAF", size: Int64(data.raw.count),
+                                sha256: sha(data.raw), mtimeNS: row?.rawMTimeNS ?? 0)))
+        }
+
+        let declared = try declareUpload(manifest(id, "2026-05-04", photos), in: store)
+        checkEqual(declared.session.rev, rev + 1, "one transaction records every hash")
+        for name in stems {
+            let data = onDiskBytes[name]!
+            checkEqual(try row(store, id, name)?.jpgSHA256, sha(data.jpg),
+                       "\(name).JPG gets the hash its bytes have")
+            checkEqual(try row(store, id, name)?.rawSHA256, sha(data.raw),
+                       "\(name).RAF gets the hash its bytes have")
+            checkEqual(declared.photos.first { $0.stem == name }?.jpg?.state, .complete,
+                       "\(name) is reported complete")
+        }
+    }
+
+    // MARK: a store refusal after the move leaves the landed original in the inbox
+
+    do {
+        // Nothing in the inbox is ever unlinked here. A session that stops
+        // accepting writes between the move and the commit makes the commit
+        // fail with the store's own error, and the bytes — a client's original —
+        // stay where they landed, where a retried upload adopts them.
+        let root = try uploadRoot("refused-after-move")
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { LibraryUploads.beforeCommit = nil }
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        let other = try LibraryStore(root: root)
+        defer { other.close() }
+
+        try declareUpload(manifest("s-18", [
+            UploadPhoto(stem: "R", jpg: file("R.JPG", jpegBytes, mtimeNS: jpegMTime)),
+        ]), in: store)
+        let writer = try LibraryUploads.beginWrite(sessionID: "s-18", name: "R.JPG",
+                                                   offset: 0, in: store)
+        try writer.write(jpegBytes)
+
+        LibraryUploads.beforeCommit = { _ = try? other.beginFinalize(sessionID: "s-18") }
+        expectStoreError("a session that stopped accepting writes refuses the commit") {
+            try writer.finish()
+        } matches: { $0 == .sessionNotWritable(id: "s-18", status: .finalizing) }
+
+        let landed = sessionFolder(root, "s-18").appendingPathComponent("R.JPG")
+        checkEqual(try Data(contentsOf: landed), jpegBytes,
+                   "the moved original stays in the session folder")
+        checkEqual(try SyncHash.stamp(fileAt: landed.path).mtimeNs, jpegMTime,
+                   "the landed original keeps its declared mtime")
+        checkEqual(try row(store, "s-18", "R")?.jpgState, .missing,
+                   "the refused slot is left as it was")
+        checkEqual(stagingEntries(store), [], "the staged copy was consumed by the move")
+    }
+
+    // MARK: a refused hash leaks no descriptor
+
+    do {
+        // Every refusal below opens a file, hashes it and gives up. The fd count
+        // must come back to where it was: a descriptor leaked on these paths
+        // would accumulate once per retried request.
+        let root = try uploadRoot("fd-leak")
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { LibraryUploads.beforeCommit = nil }
+        let folder = sessionFolder(root, "2026-05-04")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try jpegBytes.write(to: folder.appendingPathComponent("DSCF9001.JPG"))
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+
+        let opened = try store.openInboxFolder("2026-05-04", now: 1_000)
+        _ = try InboxReconcile.reconcile(
+            store: store, sessionID: opened.session.id, folder: folder,
+            jpgExtensions: jpgExtensions, rawExtensions: rawExtensions)
+        let id = opened.session.id
+        let mtime = try row(store, id, stem)?.jpgMTimeNS ?? 0
+
+        // A destination that blocks the move and holds other bytes of the same
+        // size, so the adoption path opens and hashes it before giving up.
+        try declareUpload(manifest("s-19", [
+            UploadPhoto(stem: "F", jpg: file("F.JPG", jpegBytes, mtimeNS: 0)),
+        ]), in: store)
+        try bytes(jpegBytes.count, seed: 4).write(
+            to: sessionFolder(root, "s-19").appendingPathComponent("F.JPG"))
+
+        let before = openDescriptors()
+        expectUploadError("a hash the disk does not have is refused") {
+            try declareUpload(manifest(id, "2026-05-04", [
+                UploadPhoto(stem: stem, jpg: UploadFile(
+                    name: "\(stem).JPG", size: Int64(jpegBytes.count),
+                    sha256: sha(bytes(jpegBytes.count, seed: 9)), mtimeNS: mtime)),
+            ]), in: store)
+        } matches: { isConflict($0) }
+        checkEqual(openDescriptors(), before, "a refused declaration leaks no descriptor")
+
+        let staged = try LibraryUploads.beginWrite(sessionID: "s-19", name: "F.JPG",
+                                                   offset: 0, in: store)
+        try staged.write(jpegBytes)
+        expectUploadError("a destination with other bytes is refused") {
+            try staged.finish()
+        } matches: { isConflict($0) }
+        checkEqual(stagingEntries(store).count, 1, "the staged bytes are kept for a retry")
+
+        // A writer holds the staging directory while it lives, so the descriptor
+        // count is compared between two identical refusals — each resuming at
+        // the staged size — instead of against a count from outside: a
+        // descriptor leaked per attempt would show up between them.
+        func refusesToAdopt() throws {
+            let writer = try LibraryUploads.beginWrite(sessionID: "s-19", name: "F.JPG",
+                                                       offset: Int64(jpegBytes.count), in: store)
+            expectUploadError("a retried adoption is refused as well") {
+                try writer.finish()
+            } matches: { isConflict($0) }
+        }
+
+        try refusesToAdopt()
+        let afterFirst = openDescriptors()
+        try refusesToAdopt()
+        checkEqual(openDescriptors(), afterFirst, "a refused adoption leaks no descriptor")
     }
 
     // MARK: sessions on one calendar day never collide
