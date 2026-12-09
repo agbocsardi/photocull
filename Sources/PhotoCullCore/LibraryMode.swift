@@ -59,11 +59,66 @@ public enum LibraryMode: Equatable, Sendable {
     /// dev root fail this test. Used to reject dev configs or Settings saves
     /// that would point at real (or any outside) folders.
     public static func devContains(_ path: String) -> Bool {
-        let root = canonical(devRoot) ?? devRoot
+        contains(path, root: canonical(devRoot) ?? devRoot)
+    }
+
+    /// The real library (`~/Pictures/PhotoCull`) and the real config folder
+    /// (`~/.config/photocull`): the two places a disposable run never opens.
+    static func realDataRoots() -> [String] {
+        [NSHomeDirectory() + "/Pictures/PhotoCull", NSHomeDirectory() + "/.config/photocull"]
+    }
+
+    /// Whether `path` is (or resolves into) the real library or the real config
+    /// folder. Read-only: it stats ancestors, it never creates anything.
+    public static func realDataContains(_ path: String) -> Bool {
+        realDataRoots().contains { contains(path, root: canonical($0) ?? $0) }
+    }
+
+    /// Whether a library root may be opened in this mode, throwing instead of
+    /// returning a Bool so a caller cannot forget the check.
+    ///
+    /// This is the gate every store-opening client calls *before* it touches
+    /// the disk — `LibraryStore(root:)` creates `<root>/.photocull/`, so a root
+    /// checked too late would already have written there:
+    ///
+    ///   * DEV opens only the throwaway dev library (`devContains`, the same
+    ///     rule `PCConfig.validate` and the DEV loader apply).
+    ///   * REAL opens any root *except* the dev library, so an installed app can
+    ///     never cull the throwaway one.
+    ///   * FIXTURE opens any root except the dev library and the real
+    ///     library/config: a disposable run reads and writes only its own
+    ///     generated folders.
+    ///
+    /// `path` is a configured folder that a caller has already expanded
+    /// (`PCConfig.expandHome` + `URL(fileURLWithPath:)`), which is how the app
+    /// reads `paths.inbox` everywhere.
+    public static func requireLibraryRoot(_ path: String, mode: LibraryMode = current) throws {
+        let reason: String?
+        switch mode {
+        case .dev:
+            reason = devContains(path)
+                ? nil
+                : "development runs only open a library inside \(devRoot), not \(path)"
+        case .real:
+            reason = devContains(path)
+                ? "the installed app (REAL) never opens the development library: \(path)"
+                : nil
+        case .fixture:
+            reason = realDataContains(path)
+                ? "fixture runs never open real data: \(path)"
+                : (devContains(path)
+                    ? "fixture runs never open the development library: \(path)"
+                    : nil)
+        }
+        if let reason { throw LibraryClientError.refusedRoot(path: path, reason: reason) }
+    }
+
+    /// Canonical containment of `path` in `root`, for an existing or not-yet
+    /// existing path: realpath resolves only what exists, so containment is
+    /// judged from the deepest existing ancestor.
+    private static func contains(_ path: String, root: String) -> Bool {
         var candidate = PCConfig.expandHome(path)
         var resolved = canonical(candidate)
-        // realpath only resolves existing paths; walk up to the deepest
-        // existing ancestor and judge containment from there.
         while resolved == nil {
             let parent = (candidate as NSString).deletingLastPathComponent
             guard parent != candidate else { return false }

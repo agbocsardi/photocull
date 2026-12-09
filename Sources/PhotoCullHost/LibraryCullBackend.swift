@@ -330,33 +330,7 @@ public struct LibraryCullBackend: CullBackend {
     /// A `finalizing` or `recovering` session is left alone: a finalize owns the
     /// files, and its rows must not be rewritten under it.
     private func syncInbox(_ store: LibraryStore) throws {
-        for folder in inboxFolders() {
-            let name = folder.lastPathComponent
-            guard let opened = try? store.openInboxFolder(name, inbox: inboxURL) else { continue }
-            do {
-                _ = try InboxReconcile.reconcile(store: store, sessionID: opened.session.id,
-                                                 config: cfg, inbox: inboxURL)
-            } catch let error as LibraryStoreError {
-                // A `finalizing`/`recovering` session owns its files: leave its
-                // rows alone. Any other failure (an unreadable folder) is
-                // reported rather than served as truth.
-                switch error {
-                case .sessionNotWritable, .sessionFinalized: continue
-                default: throw error
-                }
-            }
-        }
-    }
-
-    /// The inbox's child folders, minus dot entries, in directory order. A
-    /// missing inbox is an empty library, not an error (docs/REMOTE-CULL.md §6).
-    private func inboxFolders() -> [URL] {
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: inboxURL, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-        return entries.filter { entry in
-            guard entry.lastPathComponent.utf8.first != UInt8(ascii: ".") else { return false }
-            return (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-        }
+        try InboxReconcile.syncInbox(store: store, config: cfg, inbox: inboxURL)
     }
 
     /// `<configured inbox>/<folderName>`.

@@ -40,10 +40,17 @@ public actor CullServerHost {
     /// One bus for this host's whole lifetime, so `GET /api/events` keeps
     /// working across a reconfigure: the backends of every listener it starts
     /// publish into it (docs/ARCHITECTURE.md §3.1).
-    private let events = CullEventBus()
+    ///
+    /// It is handed in, not created here, because the Mac's own
+    /// `LocalLibraryClient` publishes into and listens on the same bus: that is
+    /// how a phone edit reaches the Mac UI in-process instead of through the 1 s
+    /// sidecar poll (docs/ARCHITECTURE.md §4.1).
+    public let events: CullEventBus
 
-    public init(hostName: String = ProcessInfo.processInfo.hostName) {
+    public init(hostName: String = ProcessInfo.processInfo.hostName,
+                events: CullEventBus = CullEventBus()) {
         self.hostName = hostName
+        self.events = events
     }
 
     public var isServing: Bool { running != nil }

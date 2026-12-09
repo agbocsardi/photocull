@@ -45,16 +45,7 @@ extension LibraryStore {
         try withDatabase { db in
             // `photos` is truth for which stems a session has; `decisions` may
             // have no row at all for a stem, which counts as undecided.
-            let statement = try db.prepare("""
-                SELECT p.session_id,
-                       COUNT(*),
-                       COALESCE(SUM(CASE WHEN d.decision = 'keep' THEN 1 ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN d.decision = 'reject' THEN 1 ELSE 0 END), 0)
-                FROM photos p
-                LEFT JOIN decisions d
-                       ON d.session_id = p.session_id AND d.stem = p.stem
-                GROUP BY p.session_id
-                """)
+            let statement = try db.prepare(Self.cullCountsColumns + " GROUP BY p.session_id")
             var counts: [String: SessionCullCounts] = [:]
             while try statement.step() == .row {
                 guard let id = statement.text(at: 0) else {
@@ -68,28 +59,27 @@ extension LibraryStore {
         }
     }
 
+    /// The same rollup for one session. No `GROUP BY`, so a session with no
+    /// photos still answers one row of zeros.
+    public func cullCounts(sessionID: String) throws -> SessionCullCounts {
+        try withDatabase { db in
+            let statement = try db.prepare(Self.cullCountsColumns
+                + " WHERE p.session_id = :session")
+            try statement.bindText(sessionID, named: ":session")
+            guard try statement.step() == .row else {
+                throw LibraryStoreError.invalidValue("unreadable photo rollup row")
+            }
+            return SessionCullCounts(total: Int(statement.int64(at: 1) ?? 0),
+                                     keep: Int(statement.int64(at: 2) ?? 0),
+                                     reject: Int(statement.int64(at: 3) ?? 0))
+        }
+    }
+
     /// Every session's upload progress in one pass, keyed by session id. A
     /// session with no photos is absent (the caller shows zeros).
     public func uploadProgress() throws -> [String: SessionUploadProgress] {
         try withDatabase { db in
-            // `verified` and `required` mirror `CoreFinalizer.refuseStillArriving`:
-            // a declared JPG must always arrive, a declared RAW only while its
-            // photo is not rejected.
-            let statement = try db.prepare("""
-                SELECT p.session_id,
-                       SUM(CASE WHEN p.jpg_name IS NOT NULL AND p.jpg_state = 'complete'
-                                THEN 1 ELSE 0 END)
-                     + SUM(CASE WHEN p.raw_name IS NOT NULL AND p.raw_state = 'complete'
-                                THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN p.jpg_name IS NOT NULL THEN 1 ELSE 0 END)
-                     + SUM(CASE WHEN p.raw_name IS NOT NULL
-                                 AND COALESCE(d.decision, 'undecided') <> 'reject'
-                                THEN 1 ELSE 0 END)
-                FROM photos p
-                LEFT JOIN decisions d
-                       ON d.session_id = p.session_id AND d.stem = p.stem
-                GROUP BY p.session_id
-                """)
+            let statement = try db.prepare(Self.uploadProgressColumns + " GROUP BY p.session_id")
             var progress: [String: SessionUploadProgress] = [:]
             while try statement.step() == .row {
                 guard let id = statement.text(at: 0) else {
@@ -101,4 +91,47 @@ extension LibraryStore {
             return progress
         }
     }
+
+    /// The same progress for one session.
+    public func uploadProgress(sessionID: String) throws -> SessionUploadProgress {
+        try withDatabase { db in
+            let statement = try db.prepare(Self.uploadProgressColumns
+                + " WHERE p.session_id = :session")
+            try statement.bindText(sessionID, named: ":session")
+            guard try statement.step() == .row else {
+                throw LibraryStoreError.invalidValue("unreadable upload progress row")
+            }
+            return SessionUploadProgress(verified: Int(statement.int64(at: 1) ?? 0),
+                                         required: Int(statement.int64(at: 2) ?? 0))
+        }
+    }
+
+    /// The `SELECT` both `cullCounts` forms share (columns stay in this order).
+    private static let cullCountsColumns = """
+        SELECT p.session_id,
+               COUNT(*),
+               COALESCE(SUM(CASE WHEN d.decision = 'keep' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN d.decision = 'reject' THEN 1 ELSE 0 END), 0)
+        FROM photos p
+        LEFT JOIN decisions d
+               ON d.session_id = p.session_id AND d.stem = p.stem
+        """
+
+    /// The `SELECT` both `uploadProgress` forms share. `verified` and `required`
+    /// mirror `CoreFinalizer.refuseStillArriving`: a declared JPG must always
+    /// arrive, a declared RAW only while its photo is not rejected.
+    private static let uploadProgressColumns = """
+        SELECT p.session_id,
+               COALESCE(SUM(CASE WHEN p.jpg_name IS NOT NULL AND p.jpg_state = 'complete'
+                            THEN 1 ELSE 0 END), 0)
+             + COALESCE(SUM(CASE WHEN p.raw_name IS NOT NULL AND p.raw_state = 'complete'
+                            THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN p.jpg_name IS NOT NULL THEN 1 ELSE 0 END), 0)
+             + COALESCE(SUM(CASE WHEN p.raw_name IS NOT NULL
+                             AND COALESCE(d.decision, 'undecided') <> 'reject'
+                            THEN 1 ELSE 0 END), 0)
+        FROM photos p
+        LEFT JOIN decisions d
+               ON d.session_id = p.session_id AND d.stem = p.stem
+        """
 }

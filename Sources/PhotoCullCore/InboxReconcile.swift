@@ -233,6 +233,54 @@ public enum InboxReconcile {
         #endif
     }
 
+    // MARK: - Whole inbox
+
+    /// Every inbox folder gets its session (a one-time `.photocull.json` import
+    /// the first time) and is then reconciled against `photos`. Writes nothing
+    /// when disk and database already agree, so this is cheap on every request;
+    /// a `finalizing`/`recovering` session owns its files and is left alone.
+    ///
+    /// Shared by the HTTP host's list (`LibraryCullBackend`) and the Mac's
+    /// `LocalLibraryClient`, so both hosts see the same library the same way.
+    /// A folder that cannot be opened (a vanished or unreadable entry) is
+    /// skipped; any other store failure is reported.
+    ///
+    /// - Returns: the reconciled session of every folder, in directory order.
+    @discardableResult
+    public static func syncInbox(store: LibraryStore, config: PCConfig,
+                                 inbox: URL? = nil) throws -> [SessionRecord] {
+        var sessions: [SessionRecord] = []
+        for folder in inboxFolders(inbox: store.inboxURL(inbox)) {
+            let name = folder.lastPathComponent
+            guard let opened = try? store.openInboxFolder(name, inbox: inbox) else { continue }
+            do {
+                sessions.append(try reconcile(store: store, sessionID: opened.session.id,
+                                              config: config, inbox: inbox).session)
+            } catch let error as LibraryStoreError {
+                // A `finalizing`/`recovering` session owns its files: leave its
+                // rows alone and report the session it is.
+                switch error {
+                case .sessionNotWritable, .sessionFinalized:
+                    sessions.append(opened.session)
+                default:
+                    throw error
+                }
+            }
+        }
+        return sessions
+    }
+
+    /// The inbox's child folders, minus dot entries, in directory order. A
+    /// missing inbox is an empty library, not an error (docs/REMOTE-CULL.md §6).
+    public static func inboxFolders(inbox: URL) -> [URL] {
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: inbox, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        return entries.filter { entry in
+            guard entry.lastPathComponent.utf8.first != UInt8(ascii: ".") else { return false }
+            return (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+        }
+    }
+
     // MARK: - Merge
 
     /// True when the row names a file the scan did not see but which exists
