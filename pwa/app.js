@@ -19,9 +19,11 @@ import {
   sameValue,
 } from './crop.js';
 import * as store from './store.js';
+import { EventStream } from './events.js';
 import { Sync } from './sync.js';
 
 const POLL_MS = 5000;
+const LIVE_DEBOUNCE_MS = 150; // coalesces a burst of live events into one refetch
 const SWIPE_NAV = 64; // px of vertical travel to move to the next photo
 
 const state = {
@@ -29,6 +31,7 @@ const state = {
   authGen: 0,
   api: null,
   sync: null,
+  events: null, // the live SSE stream (events.js); the rev poll is the fallback
   hostName: '',
   canFinalize: null, // health `finalize: true`; null until health answered
   finalizing: false, // a server Finalize request (or its pre-flush) is running
@@ -60,6 +63,7 @@ const state = {
 
   pollTimer: 0,
   polling: false,
+  liveTimer: 0,
   pushedCull: false,
   unreachable: false,
 };
@@ -123,7 +127,7 @@ function cacheElements() {
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'list-parked', 'list-parked-text', 'list-parked-discard',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
-    'cull-notice',
+    'cull-notice', 'cull-exif',
     'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
     'crop-layer', 'crop-svg', 'crop-mask', 'crop-thirds', 'crop-border', 'crop-handles',
     'cull-controls', 'crop-controls', 'crop-reset', 'crop-cancel', 'crop-apply',
@@ -191,6 +195,7 @@ function wireEvents() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      state.events?.resume();
       if (state.view === 'cull') {
         pollOnce();
         startPoll();
@@ -200,6 +205,7 @@ function wireEvents() {
       state.sync?.kick();
     } else {
       stopPoll();
+      state.events?.pause();
     }
   });
 }
@@ -290,6 +296,25 @@ async function startWithToken(token) {
     },
   });
   postTokenToWorker(token);
+  // Live updates (§3.1): edits made on the Mac reach this screen in ~1 s. The
+  // rev poll below stays the fallback whenever the stream is disconnected.
+  state.events?.stop();
+  state.events = new EventStream({
+    api: state.api,
+    onEvent: (name, data) => {
+      if (authGen !== state.authGen) return;
+      onLiveEvent(name, data);
+    },
+    onConnect: () => {
+      if (authGen !== state.authGen) return;
+      scheduleLiveRefresh(); // the bus has no replay: catch up after a drop
+    },
+    onAuthError: () => {
+      if (authGen !== state.authGen) return;
+      unpair({ revoked: true, expectedToken: token });
+    },
+  });
+  state.events.start();
   const count = await state.sync.refresh();
   if (count > 0) state.sync.kick();
 
@@ -327,6 +352,10 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
   stopPoll();
   cancelStageDrag();
   closeCropEditor();
+  state.events?.stop();
+  state.events = null;
+  if (state.liveTimer) clearTimeout(state.liveTimer);
+  state.liveTimer = 0;
   state.sync?.dispose();
   state.sync = null;
   state.token = null;
@@ -497,7 +526,21 @@ function renderSessions() {
       // finishes the interrupted finalize.
       row.title = 'Finalize was interrupted; this session is read-only until the host recovers it.';
     }
-    top.append(date, badge);
+    // §3.1 upload progress: the session is cullable before every file has
+    // arrived, so say how much of it is here instead of hiding that state.
+    const verified = session.verified == null ? null : num(session.verified);
+    const required = session.required == null ? null : num(session.required);
+    const meta = document.createElement('span');
+    meta.className = 's-meta';
+    if (verified !== null && required !== null && required > 0 && verified < required) {
+      const upload = document.createElement('span');
+      upload.className = 's-upload mono';
+      upload.textContent = `↑ ${verified}/${required}`;
+      upload.title = `${verified} of ${required} files have arrived on the host; the rest are still uploading.`;
+      meta.append(upload);
+    }
+    meta.append(badge);
+    top.append(date, meta);
 
     const bar = document.createElement('div');
     bar.className = 'bar';
@@ -694,6 +737,7 @@ function projectSession(body) {
           : ((Number(photo.rotation) % 4) + 4) % 4 || 0,
       crop: normalizeCrop(pCrop !== undefined ? pCrop.value : photo.crop),
       tilt: normalizeTilt(pTilt !== undefined ? pTilt.value : photo.tilt),
+      exif: photo.exif && typeof photo.exif === 'object' ? photo.exif : null,
     };
   });
   return { date: body.date || state.date, rev: body.rev, photos };
@@ -728,7 +772,7 @@ function applySession(body, { initial = false, seq = 0 } = {}) {
   // what the user is looking at, even if this device's clock lags behind.
   state.id = body.id || state.id;
   state.date = body.date || state.date;
-  state.sessionStatus = typeof body.status === 'string' ? body.status : '';
+  state.sessionStatus = bodyStatus(body);
   const id = state.id;
   for (const photo of Array.isArray(body.photos) ? body.photos : []) {
     const stamps = photo.stamps || {};
@@ -822,6 +866,7 @@ function updateTopbar() {
   el.cullPos.textContent = `${photo ? index + 1 : 0}/${list.length}`;
   el.cullStem.textContent = photo ? photo.stem : state.session ? '—' : '';
   el.cullRaw.hidden = !(photo && photo.hasRaw);
+  renderExif(photo, state.cropMode);
 
   const decision = photo ? photo.decision : 'undecided';
   el.cullBadge.textContent = decision.toUpperCase();
@@ -848,6 +893,47 @@ function updateTopbar() {
   // write until it finishes the interrupted finalize: say so, and leave the
   // controls disabled (above) so nothing is queued to 409 forever.
   el.cullNotice.hidden = state.sessionStatus !== 'recovering';
+}
+
+/**
+ * The current photo's EXIF summary (§3.1) as one dim line at the foot of the
+ * stage: it never takes layout space from the photo, and the crop editor hides
+ * it so the handles stay unobstructed.
+ */
+function renderExif(photo, cropping) {
+  const text = photo && !cropping ? exifLine(photo.exif) : '';
+  el.cullExif.textContent = text;
+  el.cullExif.hidden = !text;
+}
+
+/**
+ * `FUJIFILM X-T5 · 23mm · f/1.4 · 1/250s · ISO 640`, with every field the host
+ * has not derived left out; empty when it has no EXIF for the photo yet.
+ */
+function exifLine(exif) {
+  if (!exif || typeof exif !== 'object') return '';
+  const parts = [];
+  const make = typeof exif.make === 'string' ? exif.make.trim() : '';
+  const model = typeof exif.model === 'string' ? exif.model.trim() : '';
+  if (model) {
+    // "FUJIFILM X-T5", never "FUJIFILM FUJIFILM X-T5".
+    parts.push(make && !model.toUpperCase().startsWith(make.toUpperCase()) ? `${make} ${model}` : model);
+  } else if (make) {
+    parts.push(make);
+  }
+  const focal = Number(exif.focalLengthMm);
+  if (Number.isFinite(focal) && focal > 0) {
+    parts.push(`${Number.isInteger(focal) ? focal : Number(focal.toFixed(1))}mm`);
+  }
+  const aperture = Number(exif.fNumber);
+  if (Number.isFinite(aperture) && aperture > 0) {
+    parts.push(`f/${Number.isInteger(aperture) ? aperture : Number(aperture.toFixed(1))}`);
+  }
+  const exposure = typeof exif.exposureTime === 'string' ? exif.exposureTime.trim() : '';
+  if (exposure) parts.push(`${exposure}s`);
+  const iso = Number(exif.iso);
+  if (Number.isFinite(iso) && iso > 0) parts.push(`ISO ${iso}`);
+  return parts.join(' · ');
 }
 
 function renderFilters() {
@@ -1525,7 +1611,7 @@ async function pollOnce({ force = false } = {}) {
     if (state.view !== 'cull' || state.id !== body.id) return;
     state.unreachable = false;
     renderSync();
-    if (!state.session || body.rev !== state.session.rev) {
+    if (!state.session || body.rev !== state.session.rev || bodyStatus(body) !== state.sessionStatus) {
       applySession(body, { initial: !state.session, seq });
     } else if (state.previewFailedUrl) {
       renderPhoto();
@@ -1548,6 +1634,44 @@ async function pollOnce({ force = false } = {}) {
     /* everything else: keep the local state, the outbox retries on its own */
   } finally {
     state.polling = false;
+  }
+}
+
+// ------------------------------------------------------------ live updates
+
+/** The open session's status, normalized for a host that predates it. */
+function bodyStatus(body) {
+  return body && typeof body.status === 'string' ? body.status : '';
+}
+
+/**
+ * `GET /api/events` names what changed and nothing more (§3.1), so every event
+ * becomes one debounced refetch of the view that shows it. `immich_updated` is
+ * ignored: this app has no Immich screen.
+ */
+function onLiveEvent(name, data) {
+  if (name !== 'session_updated' && name !== 'upload_progress' && name !== 'session_finalized') return;
+  const id = typeof data.id === 'string' ? data.id : '';
+  if (state.view === 'cull' && state.id && id && id !== state.id) return; // nothing on screen changed
+  if (name === 'session_finalized' && state.view === 'cull' && state.id === id) {
+    markSessionClosed('This session was finalized.');
+    return;
+  }
+  scheduleLiveRefresh();
+}
+
+function scheduleLiveRefresh() {
+  if (state.liveTimer) return; // already about to refetch
+  state.liveTimer = setTimeout(runLiveRefresh, LIVE_DEBOUNCE_MS);
+}
+
+function runLiveRefresh() {
+  state.liveTimer = 0;
+  if (!state.api) return;
+  if (state.view === 'cull' && state.id && !state.sessionClosed) {
+    pollOnce({ force: true }); // the sheet, a hidden tab and a closed session still say no
+  } else if (state.view === 'sessions') {
+    loadSessions({ silent: true });
   }
 }
 

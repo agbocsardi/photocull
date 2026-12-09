@@ -113,6 +113,10 @@
     <div id="hint-left" class="hint left">REJECT</div>
     <div id="hint-right" class="hint right">KEEP</div>
     <p id="stage-msg" class="stage-msg">Loading…</p>
+    <!-- One dim line at the foot of the stage: EXIF of the photo on screen
+         (docs/ARCHITECTURE.md §3.1), out of the layout so the photo keeps the
+         screen. Hidden when the host has no EXIF or while cropping. -->
+    <p id="cull-exif" class="exif mono" hidden></p>
   </div>
 
   <div class="controls-wrap">
