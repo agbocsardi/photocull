@@ -27,9 +27,6 @@ import Glibc
 
 /// A finalize the host must refuse instead of attempting (HTTP 409).
 public enum ServerFinalizeRefusal: Error, CustomStringConvertible, Sendable {
-    /// §7 files are still on their way: the session on disk is not the session
-    /// the manifest describes yet.
-    case stillArriving(String)
     /// Photos are still undecided. The Mac treats them as keep; a host refuses,
     /// because nobody there can see what would be archived.
     case undecided(String)
@@ -40,8 +37,7 @@ public enum ServerFinalizeRefusal: Error, CustomStringConvertible, Sendable {
 
     public var description: String {
         switch self {
-        case .stillArriving(let message), .undecided(let message),
-             .collision(let message), .locked(let message):
+        case .undecided(let message), .collision(let message), .locked(let message):
             return message
         }
     }
@@ -64,9 +60,9 @@ public struct ServerFinalizeResult: Sendable, Equatable {
 }
 
 public enum ServerFinalize {
-    /// `<parent of inbox>/trash` — beside the inbox like `.photocull-incoming/`
-    /// and `.photocull-previews/`, never inside it. `--trash-retention-days`
-    /// empties its date folders (docs/REMOTE-CULL.md §6).
+    /// `<parent of inbox>/trash` — beside the inbox like `.photocull/`, never
+    /// inside it. `--trash-retention-days` empties its folders
+    /// (docs/REMOTE-CULL.md §6).
     public static func trashRoot(cfg: PCConfig) throws -> URL {
         let inbox = PCConfig.expandHome(cfg.paths.inbox)
         guard inbox.utf8.first == UInt8(ascii: "/") else {
@@ -157,7 +153,7 @@ public enum ServerFinalize {
         let hooks = FinalizeHooks(
             trash: { try mover.move($0) },
             prepare: { preparation in
-                counted = try readiness(preparation: preparation, cfg: cfg, date: date)
+                counted = try readiness(preparation: preparation, date: date)
                 // The trash side is a destination set too: a symlinked trash
                 // folder or a taken reject name is refused here, under the lock
                 // and before anything moves, instead of failing the move phase
@@ -173,7 +169,6 @@ public enum ServerFinalize {
             beforeMoves: beforeMoves,
             strictDestinations: true,
             allMoved: {
-                try recordFinalized(cfg: cfg, date: date)
                 try commit?()
             },
             rejectOrphanRAWs: true,
@@ -207,62 +202,30 @@ public enum ServerFinalize {
                                     retainedFolders: result.retainedFolders)
     }
 
-    /// The durable §7 marker, written by `FinalizeHooks.allMoved` the moment the
-    /// last photo has moved and before the session folder and sidecar are
-    /// removed: a crash in that short window leaves an archived date without a
-    /// marker (re-create it by hand, §7), never a date the Mac may recreate.
-    private static func recordFinalized(cfg: PCConfig, date: String) throws {
-        do { try SyncStore.markFinalized(cfg: cfg, date: date) } catch {
-            throw FinalizeSafetyError("every photo moved, but this server could not record \(date) as "
-                + "finalized: \(error). Do not sync this date again; re-create "
-                + "\(SyncStore.finalizedFolderName)/\(date) by hand (docs/REMOTE-CULL.md §7).")
-        }
-    }
-
     /// The host's policy, run by Finalize under the session lock and before any
     /// destination folder exists: refuse the session, or return the counts the
     /// response reports.
-    private static func readiness(preparation: FinalizePreparation, cfg: PCConfig,
+    private static func readiness(preparation: FinalizePreparation,
                                   date: String) throws -> (total: Int, keep: Int, reject: Int) {
-        do {
-            // The same photo set every other route serves (`SyncStore.sessionPhotos`):
-            // the files on disk — orphan RAWs included — unioned with the
-            // manifest's declarations, which may still add stems.
-            let manifest = try SyncStore.manifest(cfg: cfg, date: date)
-            // §7 declares every photo's files but deliberately never uploads
-            // the RAW of a photo decided `reject` (the Mac keeps that original),
-            // so waiting for that RAW would refuse this date forever. The
-            // decisions come from the snapshot Finalize read under the session
-            // lock (`preparation.session`), not from a second read.
-            let rejected = Set((manifest?.photos ?? []).map(\.stem)
-                .filter { preparation.session.get($0) == .reject })
-            // §7: a date is finished arriving when every declared file is
-            // `complete`, except that RAW. Moving a half-synced session would
-            // archive a subset and delete the sidecar decisions for the rest.
-            let arriving = try SyncStore.arrivingFiles(cfg: cfg, date: date, manifest: manifest,
-                                                       skippingRAWsOf: rejected)
-            guard arriving.isEmpty else {
-                throw ServerFinalizeRefusal.stillArriving("\(arriving.count) file(s) still arriving "
-                    + "for \(date); finish syncing first")
+        // The photo set is the one this run moves (`preparation.stems`: the
+        // files on disk, orphan RAWs included — the store's declared but
+        // unlanded files were refused before the claim). Undecided photos are
+        // counted here a second time on purpose: the route counted the store's
+        // rows, while this counts the sidecar Finalize acts on, under its lock.
+        let stems = Set(preparation.stems)
+        var keep = 0, reject = 0, undecided = 0
+        for stem in stems {
+            switch preparation.session.get(stem) {
+            case .keep: keep += 1
+            case .reject: reject += 1
+            case .undecided: undecided += 1
             }
-            var stems = Set(preparation.stems)
-            for photo in manifest?.photos ?? [] { stems.insert(photo.stem) }
-            var keep = 0, reject = 0, undecided = 0
-            for stem in stems {
-                switch preparation.session.get(stem) {
-                case .keep: keep += 1
-                case .reject: reject += 1
-                case .undecided: undecided += 1
-                }
-            }
-            guard undecided == 0 else {
-                throw ServerFinalizeRefusal.undecided("session \(date) still has \(undecided) "
-                    + "undecided photo(s); decide every photo before finalizing")
-            }
-            return (stems.count, keep, reject)
-        } catch let error as SyncError {
-            throw FinalizeSafetyError("cannot read this date's upload manifest: \(error)")
         }
+        guard undecided == 0 else {
+            throw ServerFinalizeRefusal.undecided("session \(date) still has \(undecided) "
+                + "undecided photo(s); decide every photo before finalizing")
+        }
+        return (stems.count, keep, reject)
     }
 }
 

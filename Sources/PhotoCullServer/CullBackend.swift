@@ -50,8 +50,10 @@ public enum CullBackendError: Error, Sendable, Equatable {
     /// 409 — the request conflicts with the session's current state: photos are
     /// still undecided, or a destination already holds that name.
     case conflict(String)
-    /// 409 — a server-side Finalize already moved this date, so no upload for it
-    /// is accepted any more (§7). The body adds `"finalized": true`.
+    /// 409 — a legacy date-addressed upload for a date a server-side Finalize
+    /// already moved. Unused by the v2 routes (they answer `410` for a finalized
+    /// session, `docs/ARCHITECTURE.md` §3.2), kept for the error contract's
+    /// `"finalized": true` body.
     case finalized(String)
     /// 410 — the session is finalized: it exists no more, and a plain 404 would
     /// read like a typo to a client that is still showing it.
@@ -91,28 +93,9 @@ public protocol CullBackend: Sendable {
     func applyChanges(id: String, changes: [SessionChange]) async throws -> SessionDetail
 }
 
-/// Receives a Mac's library (docs/REMOTE-CULL.md §7). Only hosts that accept
-/// uploads (photocull-serve) hand one to the server; without it the
-/// `/api/sync` routes do not exist. Like `CullBackend`, it validates every
-/// `date` and `name` itself.
-public protocol SyncReceiver: Sendable {
-    /// Largest original body accepted per file.
-    var maxFileBytes: Int64 { get }
-    /// Largest preview body accepted.
-    var maxPreviewBytes: Int { get }
-    /// Largest manifest body accepted.
-    var maxManifestBytes: Int { get }
-
-    func saveManifest(date: String, body: Data) async throws -> SyncStatusResponse
-    func status(date: String) async throws -> SyncStatusResponse
-    func storePreview(date: String, stem: String, jpeg: Data) async throws
-    /// Opens `name` for writing at `offset`, which must equal the bytes held.
-    func beginUpload(date: String, name: String, offset: Int64) async throws -> any SyncUploadSink
-}
-
 /// Receives a client's upload session (docs/ARCHITECTURE.md §3.2). Only hosts
 /// that accept uploads (`photocull-serve`) hand one to the server; without it the
-/// `/api/uploads` routes do not exist, exactly like `SyncReceiver`.
+/// `/api/uploads` routes do not exist.
 ///
 /// Like `CullBackend`, it validates every `id`, `name` and `stem` itself: the
 /// server passes path input through verbatim and never builds a file path from
@@ -177,15 +160,8 @@ public protocol ImmichQueueHost: Sendable {
     func retryFailedImmich() async throws -> Int
 }
 
-/// One upload request's destination. Owned by one request; blocking writes.
-public protocol SyncUploadSink: AnyObject {
-    func write(_ bytes: UnsafeRawBufferPointer) throws
-    /// Verifies and commits a complete file, or reports the bytes held.
-    func finish() throws -> SyncFileStatus
-}
-
-/// Receiver failures beyond `CullBackendError`.
-public enum SyncReceiverError: Error, Sendable, Equatable {
+/// Upload failures beyond `CullBackendError`.
+public enum UploadReceiverError: Error, Sendable, Equatable {
     /// 413 — more bytes than declared or allowed.
     case tooLarge(String)
     /// 422 — the complete file's SHA-256 did not match; the staged bytes are gone.

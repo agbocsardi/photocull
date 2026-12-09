@@ -42,10 +42,9 @@ Both **Local Mac mode** and **`photocull-serve`** run the exact same `LibrarySto
 
 ### 2.1 On-disk layout
 
-The one shared `LibraryStore` layout is `.photocull/`. A few derived/legacy
-folders still sit beside it; Slice 5 moves the preview cache under `.photocull/`
-and deletes the two legacy ones with the routes that write them (see that
-slice's TODO list). This block describes the layout that actually exists today:
+The one shared `LibraryStore` layout is `.photocull/`: everything the library
+derives lives there, beside the four plain folders it owns. The inbox must hold
+photos and the session sidecar only, so derived data never goes inside it:
 
 ```text
 <library root>/
@@ -53,11 +52,9 @@ slice's TODO list). This block describes the layout that actually exists today:
   archive/<folder>/              # Finalized keepers, keyed by the session's folder_name
   trash/<folder>/                # Server rejects (Linux); Local Mac uses macOS Trash
   dump/<YYYY-MM-DD>/             # Optional Mac-only JPG exports
-  .photocull-previews/<folder>/  # Disposable 2048 px sRGB preview cache (image-core)
-  .photocull-incoming/<date>/    # Legacy `/api/sync` upload staging; deleted with the routes
-  .photocull-finalized/<date>    # Legacy `/api/sync` finalized markers; deleted with the routes
   .photocull/
     state.db                     # Single SQLite database (WAL mode, busy_timeout)
+    previews/<session-folder>/   # Disposable 2048 px sRGB preview cache (image-core)
     staging/                     # Temporary .part files while upload chunks stream in
     immich-tmp/                  # Disposable render + multipart spool, wiped at every start
     immich.lock                  # flock: exactly one ImmichUploader per library root
@@ -68,11 +65,13 @@ slice's TODO list). This block describes the layout that actually exists today:
 session keeps its opaque id as its folder. A legacy date-addressed session's
 folder name is a date, which is why the old folders keep the same shape.
 
-`.photocull-previews/` stays outside the inbox on purpose (the inbox must hold
-photos only, and every inbox subfolder is a session), and `.photocull-incoming/`
-plus `.photocull-finalized/` exist only for the Mac's `/api/sync` client. Moving
-them under `.photocull/` is a migration of live data for no functional gain, so
-it waits for the slice that deletes those routes instead.
+`.photocull/previews/` is a pure cache: it can be deleted at any time and is
+regenerated on demand, so nothing is migrated into it. A `.photocull-previews/`
+folder beside the inbox is an older install's cache, is never read any more, and
+can be deleted; `photocull-serve` says so once at startup. `.photocull/` itself
+is shared state, so a symlinked `.photocull` is refused, never followed (the
+uploader asserts it before wiping `immich-tmp/`, and the preview store before it
+writes a preview).
 
 ### 2.2 SQLite packaging
 
@@ -195,6 +194,12 @@ Both **Mac (`RemoteLibraryClient`)** and **Phone (`pwa/`)** speak the same API o
 
 ### 3.3 Explicitly removed from the API
 
+- The whole legacy date-addressed `/api/sync/*` protocol (manifest, preview, file
+  and edit routes) and the `SyncReceiver` host side. API v2's
+  `POST/GET /api/uploads/sessions…` is the only upload path; a request to
+  `/api/sync/sessions` answers `404`. Deleted with the Mac `SyncClient` that
+  called it, together with `.photocull-incoming/` (staging) and
+  `.photocull-finalized/` (tombstones).
 - `PUT / DELETE /api/sync/sessions/{date}/edits/{stem}` and `X-Photocull-Edit-Rotation` (obsolete now that `image-core` renders byte-identical edits on Linux).
 - `.photocull-finalized/<date>` tombstones and `409 {"finalized": true}` upload-skip loops (eliminated by session IDs + spool eviction).
 
@@ -288,6 +293,7 @@ One `ImmichUploader` actor in `PhotoCullHost` (or `PhotoCullCore` + `PhotoCullIm
 |---|---|
 | `SyncClient.syncEdits`, `PUT/DELETE .../edits/{stem}`, `X-Photocull-Edit-Rotation`, `.photocull-edits/` | `image-core` renders byte-identical edits on Linux at Finalize time. |
 | `DecisionSync.swift`, `SessionStore.alignStamps`, `RemoteSessionNotice.aligned`, 65 s clock-skew refusal | Replaced by a simple client change outbox + server-authoritative SQLite LWW merge. |
+| **Retired in 5c:** `/api/sync/*` (`CullServer`, `SyncReceiver`), `SyncStore.swift`, `SyncLedger.swift`, `CoreSyncReceiver.swift`, the `SyncFileStatus`/`SyncStatusResponse` DTOs, `.photocull-incoming/`, `.photocull-finalized/`, `ImmichEdits`' request/date staging (`plan`/`prepare`/`publish`), and `.photocull-previews/` (now `.photocull/previews/`) | The Mac uploads through API v2 (`/api/uploads/sessions…`) and `LibraryStore`, so the date-addressed file protocol had no caller left. What stayed for a concrete caller: `SyncFile`'s role is `UploadFile` (the v2 declaration), `SyncHash` is the shared hashing utility, and `WireValidation` holds the name/size/date/JPEG checks the routes still need. |
 | `.photocull-finalized/` tombstones, `409 {"finalized": true}` skip loops, `ServerSync.swift` 30 s full-library poll, `<date>.verified.json` | Eliminated by single-authority ownership, session IDs, and automatic spool eviction. |
 | `SyncStore.swift` (1,766 lines of file-based manifests, `.lock` files, receipts, and 6 dot-directories) | Replaced by `LibraryStore` (SQLite WAL) + `.photocull/staging/`. |
 | Duplicated Mac `ImmichUpload.swift` / `ImmichArchive.swift` queue & retry engine | Replaced by the single SQLite-backed `ImmichUploader`. |

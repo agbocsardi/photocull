@@ -79,7 +79,7 @@ public enum TrashRetention {
     /// `undated` is never swept.
     private static func isSwept(_ name: String, finalized: Set<String>, live: Set<String>) -> Bool {
         guard !live.contains(name) else { return false }
-        if name != "undated", SyncStore.validDate(name) { return true }
+        if name != "undated", WireValidation.validDate(name) { return true }
         return finalized.contains(name)
     }
 

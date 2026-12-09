@@ -8,28 +8,28 @@ import Glibc
 // in place of the archived originals (docs/REMOTE-CULL.md §8, §9, §10).
 //
 // A session's cropped, tilted or rotated keepers are rendered to JPEG *before*
-// Finalize moves the originals, while the inbox sidecar still exists, into a
-// derived dot-folder outside the inbox, archive and dump:
+// Finalize moves the originals, while the inbox sidecar still exists. The render
+// is what reaches Immich as that photo's JPG, under the archived JPG's own name,
+// so Immich gets one JPG per photo rather than a second edited one. A keeper
+// with a RAW is archived as this same render (`CORE-SPEC.md` §7): the archive
+// holds the edit, and the RAW its original pixels.
 //
-//     Mac: <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
+// Two callers, no long-lived cache:
+//   * Finalize renders a RAW-backed keeper straight into the archive through
+//     `ImagePipeline.export`, and asks `isEdited` which keepers need it.
+//   * `ImmichUploader` renders a JPG-only edited keeper on demand
+//     (`immich_queue.edit_json`, docs/ARCHITECTURE.md §5) into its own
+//     disposable `immich-tmp/`, then uploads the bytes as that photo's JPG.
 //
-// The render is what reaches Immich as that photo's JPG, under the archived
-// JPG's own name, so Immich gets one JPG per photo rather than a second edited
-// one. A keeper with a RAW is archived as this same render (`CORE-SPEC.md` §7):
-// the archive holds the edit, and the RAW its original pixels.
-//
-// The dot-folder shares the shape of `.photocull-previews/` and
-// `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and
-// lives in the already mode-gated library root, so a DEV run can only ever
-// write inside the dev library. Nothing here touches the originals.
-//
-// `render` is also what `ImmichUploader` calls on demand for a JPG-only edited
-// keeper (`immich_queue.edit_json`, docs/ARCHITECTURE.md §5), into its own
-// disposable `immich-tmp/` — the unified hand-off needs no long-lived render
-// folder, and Finalize renders a RAW-backed keeper straight into the archive.
+// The retired request/date-staging cache (`.photocull-immich-renders/`) is gone
+// with the legacy Mac upload pass. Only its cleanup survives, so an older
+// install's leftover renders can still be dropped when Immich is disconnected.
 
 public enum ImmichEdits {
-    /// `<parent of inbox>/.photocull-immich-renders`.
+    /// `<parent of inbox>/.photocull-immich-renders` — the retired render cache.
+    /// Nothing writes it any more (`render` writes into the caller's folder);
+    /// the name survives so `removeAll` can still drop an older install's
+    /// leftovers, and it is never inside the inbox, archive or dump.
     public static let folderName = ".photocull-immich-renders"
 
     /// One keeper that needs a rendered copy.
@@ -39,7 +39,7 @@ public enum ImmichEdits {
         public var stem: String
         /// The inbox JPG the edit was made on.
         public var source: URL
-        /// `<cache>/<date>/<STEM>-edit.jpg`.
+        /// where the render goes, e.g. `<immich-tmp>/<STEM>-edit.jpg`.
         public var destination: URL
         public var crop: CropRect?
         public var tilt: Double
@@ -55,14 +55,10 @@ public enum ImmichEdits {
 
     public enum EditError: Error, LocalizedError, Equatable {
         case unsafePath(String)
-        /// A render could not be given its archive name; it was dropped rather
-        /// than left on a stem Finalize may have reused for another photo.
-        case cannotName(String)
 
         public var errorDescription: String? {
             switch self {
             case .unsafePath(let detail): return "Immich edits: unsafe cache path — \(detail)"
-            case .cannotName(let detail): return "Immich edits: could not name a render — \(detail)"
             }
         }
     }
@@ -70,6 +66,7 @@ public enum ImmichEdits {
     // MARK: - Cache location
 
     /// `<parent of inbox>/.photocull-immich-renders` — never inside the inbox.
+    /// Used only by `removeAll`.
     public static func root(cfg: PCConfig) throws -> URL {
         let inbox = PCConfig.expandHome(cfg.paths.inbox)
         guard inbox.utf8.first == UInt8(ascii: "/") else {
@@ -80,27 +77,6 @@ public enum ImmichEdits {
             .appendingPathComponent(folderName)
     }
 
-    /// `<root>/<date>`. `date` must be a plain path component.
-    public static func directory(cfg: PCConfig, date: String) throws -> URL {
-        try FinalizeDirectory.basename(date)
-        return try root(cfg: cfg).appendingPathComponent(date)
-    }
-
-    // MARK: - What to render
-
-    /// The keep/undecided photos in one session whose sidecar edit is not the
-    /// identity, rendered into this cache's date folder (the Mac's pre-Finalize
-    /// renders, §10). The Mac rule treats `undecided` as a keeper, so only
-    /// `reject` is excluded; a RAW-only stem has no decodable source and is
-    /// skipped.
-    public static func plan(cfg: PCConfig, date: String) throws -> [Job] {
-        let folder = Library.inboxFolder(cfg: cfg, date: date)
-        let session = try Session.load(folder: folder)
-        let (pairs, _) = try FilePairs.scan(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
-        return plan(session: session, jpgPairs: pairs.map { ($0.stem, $0.jpg) },
-                    date: date, destinationFolder: try directory(cfg: cfg, date: date))
-    }
-
     /// True when `stem` is a non-rejected photo with a non-identity edit.
     public static func isEdited(session: Session, stem: String) -> Bool {
         guard session.get(stem) != .reject else { return false }
@@ -109,44 +85,6 @@ public enum ImmichEdits {
         let tilt = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
         let turns = ((session.quarterTurns(for: stem) % 4) + 4) % 4
         return !(crop?.isFullFrame ?? true) || abs(tilt) >= 0.05 || turns != 0
-    }
-
-    /// Plan directly from a session and scanned pairs already captured under a
-    /// lock (used by server Finalize's `beforeMoves` hook so the rendered set
-    /// describes the exact sidecar Finalize moves, never a racing re-read).
-    public static func plan(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String,
-                            destinationFolder: URL) -> [Job] {
-        var jobs: [Job] = []
-        for pair in jpgPairs where isEdited(session: session, stem: pair.stem) {
-            let rawTilt = session.tilt(for: pair.stem)
-            let clamped = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
-            let tilt = abs(clamped) >= 0.05 ? clamped : 0
-            jobs.append(Job(date: date, stem: pair.stem, source: pair.jpg,
-                            destination: destinationFolder.appendingPathComponent(pair.stem + "-edit.jpg"),
-                            crop: session.crop(for: pair.stem),
-                            tilt: tilt,
-                            quarterTurns: ((session.quarterTurns(for: pair.stem) % 4) + 4) % 4))
-        }
-        return jobs
-    }
-
-    // MARK: - Rendering
-
-    /// Creates `<cache>/<date>`. Unless `keepingExisting`, renders from an
-    /// earlier attempt are dropped first, so a re-finalized session never
-    /// uploads a stale stem.
-    ///
-    /// `keepingExisting` is for a date still queued for an Immich retry: those
-    /// renders belong to the session waiting to upload, and its retry may run at
-    /// any moment, so nothing is wiped. Only the stems rendered now are replaced
-    /// (each `render` replaces its own file atomically); renders of stems that
-    /// are no longer in the inbox keep describing the queued session.
-    public static func prepare(cfg: PCConfig, date: String, keepingExisting: Bool = false) throws {
-        let cacheRoot = try ensureRoot(cfg: cfg)
-        let folder = try cacheRoot.ensureChildDirectory(date)
-        for name in try folder.entryNames() where isTemporary(name) || (!keepingExisting && isRender(name)) {
-            _ = try? folder.unlink(name)
-        }
     }
 
     /// Render one job with the same `ImagePipeline.export` Finalize uses for
@@ -172,120 +110,9 @@ public enum ImmichEdits {
         }
     }
 
-    /// A private per-invocation staging folder `<cache>/<date>/.stage-<uuid>`
-    /// for pre-Finalize renders. Dot entries are never scanned for upload, so
-    /// a render made here cannot be sent by a retry pass of the same date
-    /// before Finalize has confirmed the archive name it belongs to. `publish`
-    /// moves the renders into the live folder and removes the stage.
-    public static func stagingDirectory(cfg: PCConfig, date: String) throws -> URL {
-        let cacheRoot = try ensureRoot(cfg: cfg)
-        let folder = try cacheRoot.ensureChildDirectory(date)
-        return try folder.privateDirectory(".stage-").url
-    }
-
-    /// Removes a staging folder made by `stagingDirectory` that has nothing to
-    /// publish (every render failed, or the run stopped before Finalize).
-    public static func discardStaging(_ stage: URL) {
-        guard stage.lastPathComponent.hasPrefix(".stage-"),
-              let live = try? FinalizeDirectory(stage.deletingLastPathComponent()) else { return }
-        try? removeTree(stage.lastPathComponent, in: live, depth: 1)
-    }
-
-    /// Publishes renders staged by `stagingDirectory` into their live date
-    /// folder under the archive name Finalize gave each source, and drops
-    /// renders whose source was not archived. The staging folders are removed
-    /// either way. Every job is attempted and failures are reported together
-    /// after their render was already removed.
-    public static func publish(_ jobs: [Job], archivedNames: [String: String]) throws {
-        var failures: [String] = []
-        let byStage = Dictionary(grouping: jobs, by: { $0.destination.deletingLastPathComponent() })
-        for (stageURL, stageJobs) in byStage {
-            let liveURL = stageURL.deletingLastPathComponent()
-            let live: FinalizeDirectory, stage: FinalizeDirectory
-            do {
-                live = try FinalizeDirectory(liveURL)
-                guard stageURL.lastPathComponent.hasPrefix(".stage-"),
-                      let child = try live.openExistingChildDirectory(stageURL.lastPathComponent) else { continue }
-                stage = child
-            } catch {
-                failures.append("\(stageURL.path): \(error.localizedDescription)")
-                continue
-            }
-            for job in stageJobs {
-                let renderName = job.destination.lastPathComponent
-                guard let archived = archivedNames[job.source.lastPathComponent] else { continue }
-                let stem = URL(fileURLWithPath: archived).deletingPathExtension().lastPathComponent
-                let wanted = stem.uppercased() + "-edit.jpg"
-                // Archive names are unique, so a live render under `wanted` is a
-                // stale one for that same archive file: replace it atomically.
-                if renameat(stage.fd, renderName, live.fd, wanted) != 0 {
-                    failures.append("\(renderName) → \(liveURL.path)/\(wanted): \(String(cString: strerror(errno)))")
-                }
-            }
-            if let names = try? stage.entryNames() {
-                for name in names { _ = try? stage.unlink(name) }
-            }
-            try? live.removeEmptyChild(stage, requireVisible: false)
-            if !failures.isEmpty { continue }
-            _ = fsync(live.fd)
-        }
-        guard failures.isEmpty else { throw EditError.cannotName(failures.joined(separator: "; ")) }
-    }
-
-    // MARK: - Cleanup
-
-    /// Drops one date's renders after every asset of that session was confirmed.
-    /// A missing folder is not an error, and a symlink is never followed.
-    public static func remove(cfg: PCConfig, date: String) throws {
-        try FinalizeDirectory.basename(date)
-        let cacheRoot = try root(cfg: cfg)
-        guard let rootDirectory = try openIfPresent(cacheRoot) else { return }
-        try removeTree(date, in: rootDirectory)
-        rmdir(cacheRoot.path)
-    }
-
-    /// Drops one stem's render once its archived JPG reached Immich in its place
-    /// (§9/§10). The photo's JPG slot is filled, so a later pass must not upload
-    /// the edited frame beside it: Immich dedupes by checksum, not by name, so a
-    /// second upload of that name is a second asset for the same photo.
-    ///
-    /// A missing render is already the desired state, and a symlink is never
-    /// followed. The date's folder (and an empty cache root) goes with its last
-    /// render, like `remove`; a folder with other renders stays.
-    public static func remove(cfg: PCConfig, date: String, stem: String) throws {
-        try FinalizeDirectory.basename(date)
-        // No render can exist under a name that is not one path component, or
-        // that does not fit the host's file-name limit (L2 of the sync API).
-        let stem = stem.uppercased()
-        guard SyncStore.plainComponent(stem), stem.utf8.count <= SyncStore.maxEditStemBytes else {
-            return
-        }
-        let cacheRoot = try root(cfg: cfg)
-        let folder = cacheRoot.appendingPathComponent(date)
-        var st = stat()
-        guard lstat(folder.path, &st) == 0 else {
-            if errno == ENOENT { return }
-            throw finalizePOSIX("inspect Immich edit cache \(folder.path)")
-        }
-        guard st.st_mode & S_IFMT == S_IFDIR else { return }
-        let directory = try FinalizeDirectory(folder)
-        try directory.verifyVisible()
-        let name = SyncStore.editName(stem)
-        var entry = stat()
-        if fstatat(directory.fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard entry.st_mode & S_IFMT == S_IFREG else { return }
-            guard unlinkat(directory.fd, name, 0) == 0 else {
-                throw finalizePOSIX("remove Immich edit \(folder.path)/\(name)")
-            }
-        } else if errno != ENOENT {
-            throw finalizePOSIX("inspect Immich edit \(folder.path)/\(name)")
-        }
-        rmdir(folder.path)
-        rmdir(cacheRoot.path)
-    }
-
-    /// Drops the whole render cache (Immich disconnect). The cache is PhotoCull's
-    /// own derived data; archive, dump, inbox and trash are never touched.
+    /// Drops the retired whole render cache (Immich disconnect). The cache is
+    /// PhotoCull's own derived data; archive, dump, inbox and trash are never
+    /// touched. A missing folder is a no-op.
     public static func removeAll(cfg: PCConfig) throws {
         let cacheRoot = try root(cfg: cfg)
         guard let rootDirectory = try openIfPresent(cacheRoot) else { return }
@@ -307,8 +134,8 @@ public enum ImmichEdits {
     }
 
     /// Removes `name` under the pinned `parent`: a file is unlinked, a real
-    /// directory is emptied through its own descriptor (one level of staging
-    /// folders deep) and removed. Symlinks are unlinked, never followed.
+    /// directory is emptied through its own descriptor (one date folder deep)
+    /// and removed. Symlinks are unlinked, never followed.
     private static func removeTree(_ name: String, in parent: FinalizeDirectory, depth: Int = 0) throws {
         guard let child = try? parent.openExistingChildDirectory(name) else {
             if unlinkat(parent.fd, name, 0) != 0, errno != ENOENT {
@@ -319,23 +146,5 @@ public enum ImmichEdits {
         guard depth < 2 else { throw FinalizeSafetyError("Unexpected nesting in Immich edit cache \(child.currentPath)") }
         for entry in try child.entryNames() { try removeTree(entry, in: child, depth: depth + 1) }
         try parent.removeEmptyChild(child, requireVisible: false)
-    }
-
-    // MARK: - Paths
-
-    private static func ensureRoot(cfg: PCConfig) throws -> FinalizeDirectory {
-        let url = try root(cfg: cfg)
-        if mkdir(url.path, 0o755) != 0, errno != EEXIST {
-            throw finalizePOSIX("create Immich edit cache \(url.path)")
-        }
-        return try FinalizeDirectory(url)
-    }
-
-    private static func isRender(_ name: String) -> Bool {
-        name.lowercased().hasSuffix("-edit.jpg")
-    }
-
-    private static func isTemporary(_ name: String) -> Bool {
-        name.hasPrefix(".tmp-")
     }
 }

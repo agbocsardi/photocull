@@ -163,7 +163,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
 
     /// - Parameters:
     ///   - server: the server origin as the owner typed it (See
-    ///     `SyncStore.serverOrigin` for what each mode accepts).
+    ///     `WireValidation.serverOrigin` for what each mode accepts).
     ///   - token: the bearer token every `/api` route needs.
     ///   - mode: the process's mode; fixture is refused outright.
     ///   - configuration: carried for the UI; this client never opens it.
@@ -180,7 +180,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                 originalsCapBytes: Int64 = 2 << 30,
                 log: @escaping @Sendable (String) -> Void = { _ in }) throws {
         guard mode != .fixture else { throw RemoteLibraryError.fixtureUnsupported }
-        guard let origin = SyncStore.serverOrigin(server, mode: mode) else {
+        guard let origin = WireValidation.serverOrigin(server, mode: mode) else {
             throw RemoteLibraryError.invalidServer(
                 "Enter the server’s HTTPS origin (without a path). "
                 + "DEV also allows HTTP on loopback.")
@@ -459,7 +459,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     }
 
     /// The id a date folder becomes on both sides: `<date>-<8 lowercase hex>`.
-    /// The host's upload ids are folder names (`LibraryUploads.isPlainComponent`:
+    /// The host's upload ids are folder names (`WireValidation.plainComponent`:
     /// no dot, no separator, no control byte), which this passes with room to
     /// spare, and the 8 hex digits keep two shoots on one calendar day apart.
     static func newSessionID(date: String) -> String {

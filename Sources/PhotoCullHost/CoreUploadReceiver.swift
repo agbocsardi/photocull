@@ -26,9 +26,9 @@ public struct CoreUploadReceiver: UploadReceiver {
         self.events = events
     }
 
-    public var maxFileBytes: Int64 { SyncStore.maxFileBytes }
-    public var maxPreviewBytes: Int { SyncStore.maxPreviewBytes }
-    public var maxManifestBytes: Int { SyncStore.maxManifestBytes }
+    public var maxFileBytes: Int64 { WireValidation.maxFileBytes }
+    public var maxPreviewBytes: Int { WireValidation.maxPreviewBytes }
+    public var maxManifestBytes: Int { WireValidation.maxManifestBytes }
 
     /// `<parent of inbox>`: the library root that holds `.photocull/state.db`,
     /// `.photocull/staging/` and `inbox/<session-folder>`.
@@ -84,7 +84,7 @@ public struct CoreUploadReceiver: UploadReceiver {
             guard let source = UploadPreview.source(record: record, photo: photo, inbox: inboxURL) else {
                 throw UploadError.unknownFile(stem)
             }
-            guard SyncStore.isValidPreviewJPEG(jpeg, maxPixel: PreviewStore.maxPixel) else {
+            guard WireValidation.isValidPreviewJPEG(jpeg, maxPixel: PreviewStore.maxPixel) else {
                 throw CullBackendError.badRequest(
                     "preview must be a valid JPEG with dimensions 1…\(PreviewStore.maxPixel) px")
             }
@@ -252,19 +252,19 @@ struct UploadPreview {
     /// The stamp a preview for it is stored with: the declaration while the file
     /// is still arriving, and the landed file's `(size, mtime)` afterwards, which
     /// `finish()` applied from that same declaration.
-    var stamp: SyncFile
+    var stamp: UploadFile
     /// True once the slot is `complete`. The file's own stamp is then the truth,
     /// so no declaration needs to stand in for it.
     var landed: Bool
 
     /// The declaration `PreviewStore` should fall back to while `url` is absent:
     /// exactly the stamp a preview uploaded ahead of the original carries.
-    var declaration: SyncFile? { landed ? nil : stamp }
+    var declaration: UploadFile? { landed ? nil : stamp }
 
     /// The first source of a stem: its complete JPG, else its complete RAW (the
     /// embedded JPEG image-core renders), and only then the declaration of a
     /// file that has not landed — the same choice `PreviewStore`'s callers make
-    /// everywhere else (`SyncSessionPhoto.previewSourceURL`: `jpg ?? raw`).
+    /// everywhere else (`jpg ?? raw`).
     ///
     /// A declared slot is a stamp, not a source: with no bytes on disk it can
     /// only serve the preview uploaded ahead of that original, which is exactly
@@ -284,14 +284,14 @@ struct UploadPreview {
             // a file found by a scan has both values from disk.
             if let size, let mtime {
                 return UploadPreview(url: url,
-                                     stamp: SyncFile(name: name, size: size,
-                                                     sha256: sha ?? "", mtimeNs: mtime),
+                                     stamp: UploadFile(name: name, size: size,
+                                                       sha256: sha ?? "", mtimeNS: mtime),
                                      landed: true)
             }
             if let stamp = try? SyncHash.stamp(fileAt: url.path) {
                 return UploadPreview(url: url,
-                                     stamp: SyncFile(name: name, size: stamp.size,
-                                                     sha256: sha ?? "", mtimeNs: stamp.mtimeNs),
+                                     stamp: UploadFile(name: name, size: stamp.size,
+                                                       sha256: sha ?? "", mtimeNS: stamp.mtimeNs),
                                      landed: true)
             }
             return nil
@@ -302,8 +302,8 @@ struct UploadPreview {
             // no source to stamp a preview against yet.
             guard let size, let mtime, let sha else { return nil }
             return UploadPreview(url: folder.appendingPathComponent(name),
-                                 stamp: SyncFile(name: name, size: size, sha256: sha,
-                                                 mtimeNs: mtime),
+                                 stamp: UploadFile(name: name, size: size, sha256: sha,
+                                                   mtimeNS: mtime),
                                  landed: false)
         }
         return nil
@@ -323,7 +323,7 @@ enum UploadMapping {
         if let error = error as? LibraryStoreError { return mapped(error, cfg: cfg) }
         // Errors raised beside the upload core (a rejected preview body, say)
         // already carry the contract's own status.
-        if error is CullBackendError || error is SyncReceiverError { return error }
+        if error is CullBackendError || error is UploadReceiverError { return error }
         // Anything else (a POSIX step outside the upload core's own wrapping)
         // is a host failure: 500, and never the raw description.
         return CullBackendError.scrubbedFailure("upload failed: \(error)", cfg: cfg)
@@ -341,10 +341,10 @@ enum UploadMapping {
             return CullBackendError.locked(
                 "\(name): offset \(expected) does not match the \(held) staged bytes; resume at \(held)")
         case let .exceedsDeclaredSize(name, declared, attempted):
-            return SyncReceiverError.tooLarge(
+            return UploadReceiverError.tooLarge(
                 "\(name): \(attempted) bytes would exceed the declared \(declared)")
         case let .hashMismatch(name, expected, actual):
-            return SyncReceiverError.hashMismatch(
+            return UploadReceiverError.hashMismatch(
                 "\(name): SHA-256 \(actual) does not match the declared \(expected)")
         case let .storage(message):
             return CullBackendError.scrubbedFailure(message, cfg: cfg)

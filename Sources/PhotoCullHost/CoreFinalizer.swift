@@ -201,7 +201,7 @@ public struct CoreFinalizer: SessionFinalizer {
             switch error {
             case .locked(let message):
                 throw CullBackendError.locked(message)
-            case .stillArriving(let message), .undecided(let message), .collision(let message):
+            case .undecided(let message), .collision(let message):
                 throw CullBackendError.conflict(message)
             }
         } catch let error as NSError where !movesMayHaveStarted
@@ -225,9 +225,6 @@ public struct CoreFinalizer: SessionFinalizer {
                 markRecovering(store, sessionID: sessionID)
             } else {
                 reopen(store, sessionID: sessionID, resumed: resumed)
-            }
-            if let error = error as? SyncError {
-                throw CullBackendError.scrubbedFailure(error.description, cfg: cfg)
             }
             if let error = error as? FinalizeSafetyError {
                 throw CullBackendError.scrubbedFailure(error.message, cfg: cfg)

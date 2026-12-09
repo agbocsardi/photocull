@@ -114,13 +114,11 @@ enum FinalizeQueue {
         return entries
     }
 
-    /// Nothing derived survives a finalized date: this date's upload staging
-    /// (§7: manifest, partials, receipts) and its preview cache are disposable.
-    /// The archive is the keepers' only copy and is never touched. Best effort:
-    /// a leftover folder is inert, and a host never fails a finalize that
-    /// already moved the photos for it.
+    /// Nothing derived survives a finalized date: its preview cache
+    /// (`.photocull/previews/`) is disposable. The archive is the keepers' only
+    /// copy and is never touched. Best effort: a leftover folder is inert, and a
+    /// host never fails a finalize that already moved the photos for it.
     static func dropDerivedData(cfg: PCConfig, date: String) {
-        try? SyncStore.removeIncoming(cfg: cfg, date: date)
         try? PreviewStore.remove(cfg: cfg, date: date)
     }
 
