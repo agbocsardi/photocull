@@ -142,6 +142,19 @@ pub unsafe extern "C" fn pc_render(bytes: *const u8, len: usize, edit: *const Pc
 }
 
 /// # Safety
+/// `bytes` must point to `len` readable bytes; `out` must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn pc_exif_json(bytes: *const u8, len: usize, out: *mut PcBuf) -> i32 {
+    guarded(|| {
+        let (Some(data), Some(out)) = (input(bytes, len), out.as_mut()) else { return code(Error::InvalidArgument) };
+        match crate::exif_json(data) {
+            Ok(v) => { give(v, out); PC_OK }
+            Err(e) => code(e),
+        }
+    })
+}
+
+/// # Safety
 /// `pixels` must point to `stride * height` readable bytes; all out pointers valid.
 #[no_mangle]
 pub unsafe extern "C" fn pc_render_rgba(pixels: *const u8, width: u32, height: u32, stride: usize,
