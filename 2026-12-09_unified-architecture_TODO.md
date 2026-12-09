@@ -29,6 +29,13 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [x] Replace file-based `ImmichQueue` / `ImmichHandoff` with unified SQLite-backed `ImmichUploader` (per-file status, `immich_asset_id` capture, on-demand `image-core` render for JPG-only edited keepers, DEV loopback safety gate)
 - [x] End-to-end DEV validation of `photocull-serve` in `swift:6.2-noble` Docker container + `HOME-SERVER.md` update
 
+## Slice 2 follow-ups (found by the e2e run)
+- [ ] `/api/health` `api: 2` — bump together with the Mac client's version guard (Slice 4)
+- [ ] Trash retention: sweep upload-declared session folders (`trash/<session-id>/`), not only `trash/<YYYY-MM-DD>/` — needs a retention rule
+- [ ] Session list/detail: per-file upload state (`verified`/`required`, `jpgState`/`rawState`) and the EXIF summary (§3.1)
+- [ ] Move previews and legacy staging under `.photocull/` (§2.1) or fix §2.1
+- [ ] Legacy `.photocull-immich/` file queue: import or confirm none on the owner's server
+
 ## Slice 3 — Local Mac on `LibraryStore` + `LibraryClient` protocol
 - [ ] Define `LibraryClient` protocol in `PhotoCullApp` (sessions list, session detail, preview/original image access, decision/edit writes, ingest, finalize, live change stream)
 - [ ] Implement `LocalLibraryClient` backed by `LibraryStore` + unified `ImmichUploader`
