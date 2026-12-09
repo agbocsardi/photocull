@@ -111,9 +111,11 @@ let package = Package(
                 ],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         // The host: a library behind the HTTP API. Kept out of PhotoCullServer so
-        // the server stays usable by a headless host.
+        // the server stays usable by a headless host. Also owns the one
+        // `ImmichUploader` both hosts run (docs/ARCHITECTURE.md §5), which is why
+        // it depends on the Immich client.
         .target(name: "PhotoCullHost",
-                dependencies: ["PhotoCullCore", "PhotoCullServer"],
+                dependencies: ["PhotoCullCore", "PhotoCullServer", "PhotoCullImmich"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         // Immich's upload API for the later server-side Finalize hand-off:
         // ping and one streamed multipart upload. Deliberately free of
@@ -131,7 +133,11 @@ let package = Package(
                           dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullServer",
                                          "PhotoCullImmich"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
-        .executableTarget(name: "PhotoCullTests", dependencies: ["PhotoCullCore", "PhotoCullImage"],
+        // Host and Immich are here for the unified Immich uploader suite: the
+        // uploader lives in PhotoCullHost and is driven through a stub sender.
+        .executableTarget(name: "PhotoCullTests",
+                          dependencies: ["PhotoCullCore", "PhotoCullImage", "PhotoCullHost",
+                                         "PhotoCullImmich"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
     ] + appTargets
 )

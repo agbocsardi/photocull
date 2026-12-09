@@ -52,7 +52,8 @@ Both **Local Mac mode** and **`photocull-serve`** run the exact same `LibrarySto
     state.db                  # Single SQLite database (WAL mode, busy_timeout)
     staging/                  # Temporary .part files while upload chunks stream in
     previews/                 # Disposable 2048 px sRGB preview cache (image-core)
-    immich-tmp/               # Disposable multipart spool for Immich uploads
+    immich-tmp/               # Disposable render + multipart spool, wiped at every start
+    immich.lock               # flock: exactly one ImmichUploader per library root
 ```
 
 This replaces the previous six hidden dot-directories (`.photocull-incoming`, `.photocull-previews`, `.photocull-edits`, `.photocull-finalized`, `.photocull-immich`, and per-folder `.photocull.json`).
@@ -251,9 +252,12 @@ Replace the six overlapping tabs with a clear top-level **Library** choice:
 One `ImmichUploader` actor in `PhotoCullHost` (or `PhotoCullCore` + `PhotoCullImmich`) drives the `immich_queue` table identically in both `photocull-serve` and Local Mac mode:
 
 - **Atomic enqueue:** Finalize writes `immich_queue` rows in the same SQLite transaction that marks the session `finalized`.
+- **Exactly one uploader per library root:** it holds a non-blocking `flock` on `<root>/.photocull/immich.lock` for its lifetime, and a second uploader — in any process — fails to start (`Refusal.alreadyRunning`) instead of racing the first. That is what the queue rests on: a row needs no lease, no ownership token and no renewal, so reading the next due row *is* the claim and a settle is a plain update by id. A stopped run has nothing to hand back, and a crash leaves a pending row the next uploader reads at once. Because `immich-tmp/` is nobody else's while the lock is held, every start wipes it and recreates it.
+- **Attempts count failures, not claims:** `attempts` is charged by the settle that records a failure, and the retry delay runs from the failure itself, so an upload that works first time, an idle pass or a stopped run never inflates a row's backoff.
 - **Edited keepers:**
   - Keepers **with a RAW** are already archived as their `image-core` edited JPEG (with original JPG in trash), so `ImmichUploader` simply uploads the archived JPG + RAW.
-  - **JPG-only** edited keepers keep their uncropped original in `archive/<date>/` and carry `edit_json` on their `immich_queue` row; `ImmichUploader` renders on demand via `image-core` into `immich-tmp/` (falling back to the archived JPG on permanent failure).
+  - **JPG-only** edited keepers keep their uncropped original in `archive/<date>/` and carry `edit_json` on their `immich_queue` row; `ImmichUploader` renders on demand via `image-core` into `immich-tmp/`.
+  - A render failure of any kind — the core refusing the edit, or the disk not taking it — is a normal retry with backoff, so the edit is not thrown away. Only after `ImmichUploader.renderFallbackAttempts` (3) failed attempts does the archived JPG go up instead, with a log line saying so.
 - **Per-file failure classification & retry:** Permanent errors (unreadable missing file, non-retryable 4xx) mark only that file `failed` with `last_error` without blocking other photos or sessions; transient errors (network, 5xx, 401/403/408/429) back off exponentially (1–30 min). Failed rows can be retried from the UI/API.
 - **Safety gate preserved:** DEV builds only allow loopback Immich origins (`127.0.0.1`, `::1`, `localhost`); fixture runs never upload; API keys are never logged and scrubbed from `last_error`.
 - **Stacking-ready:** Recording `immich_asset_id` on confirmed rows makes future `/api/stacks` RAW+JPG grouping a small additive step.

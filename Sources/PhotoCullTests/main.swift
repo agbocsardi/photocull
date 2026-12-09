@@ -40,6 +40,10 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("SidecarImport", suiteSidecarImport))
     // The v2 upload core: declare, resume, verify, land, complete (Slice 2c).
     runners.append(("UploadSessions", suiteUploadSessions))
+    // The unified Immich hand-off: the SQLite queue's store operations and the
+    // one uploader both hosts run (Slice 2). Driven by a stub client.
+    runners.append(("ImmichQueue", suiteImmichQueue))
+    runners.append(("ImmichUploader", suiteImmichUploader))
     return runners
 }()
 
