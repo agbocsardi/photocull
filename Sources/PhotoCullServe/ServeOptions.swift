@@ -16,6 +16,9 @@ struct ServeOptions {
     var trashRetentionDays = 30
     var immichURL: String?
     var immichKeyFile: String?
+    /// `--immich-requeue-archive-date`: a one-shot repair that enqueues an
+    /// archived date's files and exits (docs/HOME-SERVER.md §10).
+    var immichRequeueDate: String?
     var help = false
 
     /// A malformed command line: message plus usage on stderr, exit 2.
@@ -33,8 +36,9 @@ struct ServeOptions {
     usage: photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
                             [--trash-retention-days N]
                             [--immich-url URL --immich-key-file PATH]
+                            [--real --data-root PATH --immich-requeue-archive-date YYYY-MM-DD]
 
-    Serve the PhotoCull HTTP API v1 and the phone web app on 127.0.0.1.
+    Serve the PhotoCull HTTP API v2 and the phone web app on 127.0.0.1.
 
       --real              serve a real library (requires --data-root)
       --data-root PATH    library folder: inbox/, archive/ and dump/ live under it,
@@ -43,11 +47,13 @@ struct ServeOptions {
       --port N            listen port (default \(CullServer.defaultPort))
       --token-file PATH   file holding the bearer token: a regular file (not a
                           symlink), not accessible by group or others, at least 32
-                          characters
+                          characters (not needed with
+                          --immich-requeue-archive-date)
       --pwa DIR           phone web app folder (default: bundled or repository pwa/)
       --trash-retention-days N
-                          delete trash/<date>/ folders older than N days at
-                          startup; 0 keeps them forever (default 30)
+                          delete trash folders older than N days at startup: the
+                          legacy <date>/ folders and those of finalized sessions;
+                          0 keeps them forever (default 30)
       --immich-url URL    upload a finalized date's archived keepers to Immich:
                           an http(s) origin, no credentials/query/fragment/path
                           (a trailing /api is accepted). Requires
@@ -56,6 +62,11 @@ struct ServeOptions {
                           file holding the Immich API key: a regular file (not a
                           symlink), not accessible by group or others. The key
                           is never logged
+      --immich-requeue-archive-date YYYY-MM-DD
+                          queue every JPG/RAW under archive/<date>/ as pending
+                          Immich uploads and exit (a repair for a date the
+                          retired .photocull-immich/ queue had dropped).
+                          Idempotent; needs --real --data-root, never a token
       -h, --help          show this help and exit
 
     Without --real this is a DEV host: it serves the throwaway library under
@@ -105,6 +116,8 @@ struct ServeOptions {
                 options.immichURL = try value(for: argument)
             case "--immich-key-file":
                 options.immichKeyFile = try value(for: argument)
+            case "--immich-requeue-archive-date":
+                options.immichRequeueDate = try value(for: argument)
             default:
                 throw UsageError.message("unknown argument \(argument)")
             }
@@ -112,8 +125,12 @@ struct ServeOptions {
         }
 
         guard !options.help else { return options }
-        guard options.tokenFile != nil else {
-            throw UsageError.message("--token-file is required")
+        // The re-queue repair writes queue rows and exits: it serves nothing, so
+        // it needs neither a bearer token nor an Immich origin.
+        if options.immichRequeueDate == nil {
+            guard options.tokenFile != nil else {
+                throw UsageError.message("--token-file is required")
+            }
         }
         if options.dataRoot != nil && !options.real {
             throw UsageError.message("--data-root is only for --real; a DEV host always uses "

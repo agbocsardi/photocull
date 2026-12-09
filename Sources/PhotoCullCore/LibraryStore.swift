@@ -694,6 +694,25 @@ public final class LibraryStore {
         return records
     }
 
+    /// Caches the EXIF summary the API derived from bytes it was already serving
+    /// (docs/ARCHITECTURE.md §3.1). This is a derived cache, not cull state: it
+    /// never bumps `rev`, never overwrites what is stored, and needs no status
+    /// check — it only describes a file that has already landed.
+    public func setPhotoExif(sessionID: String, stem: String, json: String) throws {
+        try withDatabase { db in
+            let statement = try db.prepare("""
+                UPDATE photos SET exif_json = :json
+                WHERE session_id = :session AND stem = :stem AND exif_json IS NULL
+                """)
+            try statement.bindText(json, named: ":json")
+            try statement.bindText(sessionID, named: ":session")
+            try statement.bindText(stem.uppercased(), named: ":stem")
+            guard try statement.step() == .done else {
+                throw LibraryStoreError.invalidValue("photo exif update returned a row")
+            }
+        }
+    }
+
     // MARK: Decisions (per-field LWW)
 
     /// Merges a batch of edits into a session, one field at a time.

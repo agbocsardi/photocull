@@ -143,14 +143,18 @@ public struct LibraryCullBackend: CullBackend {
         defer { store.close() }
         try syncInbox(store)
         let counts = try store.cullCounts()
+        let progress = try store.uploadProgress()
         return try store.sessions()
             .filter { $0.status == .open || $0.status == .recovering }
             .map { record -> SessionSummary in
                 let row = counts[record.id] ?? SessionCullCounts(total: 0, keep: 0, reject: 0)
+                let upload = progress[record.id]
                 return SessionSummary(id: record.id, date: record.date,
                                       status: record.status.rawValue, rev: record.rev,
                                       total: row.total, keep: row.keep, reject: row.reject,
-                                      undecided: row.undecided)
+                                      undecided: row.undecided,
+                                      verified: upload?.verified ?? 0,
+                                      required: upload?.required ?? 0)
             }
     }
 
@@ -190,6 +194,10 @@ public struct LibraryCullBackend: CullBackend {
             let data = try PreviewStore.previewData(cfg: cfg, date: record.folderName,
                                                     stem: photo.stem, source: source.url,
                                                     declared: source.declaration)
+            // §3.1: the preview is the one place a stem's source bytes are read,
+            // so the EXIF summary is derived here, once. A failure is not fatal:
+            // the column stays NULL and the next preview retries.
+            fillExifIfNeeded(store, photo: photo, source: source)
             return PreviewAsset(data: data.data, etag: data.etag)
         } catch let error as PreviewError {
             switch error {
@@ -392,7 +400,12 @@ public struct LibraryCullBackend: CullBackend {
                     decision: decision?.decisionAt ?? 0,
                     rotation: decision?.rotationAt ?? 0,
                     crop: decision?.cropAt ?? 0,
-                    tilt: decision?.tiltAt ?? 0))
+                    tilt: decision?.tiltAt ?? 0),
+                // §3.1: per-file upload state, absent for a slot the stem does
+                // not declare, and the cached EXIF summary once derived.
+                jpgState: photo.jpgName == nil ? nil : photo.jpgState.rawValue,
+                rawState: photo.rawName == nil ? nil : photo.rawState.rawValue,
+                exif: PhotoExifSummary.decode(photo.exifJSON))
         }
         // `last_index` was the legacy sidecar's cursor; `state.db` has no
         // equivalent, so a client opens on the first photo.
@@ -412,6 +425,17 @@ public struct LibraryCullBackend: CullBackend {
     /// uploaded ahead of it (§3.2).
     private func previewSource(record: SessionRecord, photo: PhotoRecord) -> UploadPreview? {
         UploadPreview.source(record: record, photo: photo, inbox: inboxURL)
+    }
+
+    /// Fills `photos.exif_json` from the source the preview was just served from
+    /// (§3.1). Only a landed file has bytes to read; a declared-but-arriving one
+    /// leaves the column NULL. This is a derived cache, so every failure — an
+    /// unreadable source or bytes image-core cannot parse — is ignored.
+    private func fillExifIfNeeded(_ store: LibraryStore, photo: PhotoRecord,
+                                  source: UploadPreview) {
+        guard photo.exifJSON == nil, source.landed,
+              let json = PhotoExifCache.json(fileAt: source.url) else { return }
+        try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem, json: json)
     }
 
     /// The complete JPG's URL, or nil when the store has none for this stem.

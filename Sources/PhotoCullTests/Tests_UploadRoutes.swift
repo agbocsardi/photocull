@@ -322,6 +322,20 @@ func suiteUploadRoutes() throws {
                        "the RAW completes")
             checkEqual(try Data(contentsOf: folder.appendingPathComponent("DSCF1000.RAF")), rawBytes,
                        "the RAW bytes land untouched")
+
+            // §3.1: the session list carries per-file upload progress, and the
+            // detail carries each declared slot's state.
+            let listResponse = try await resumedClient.request("GET", "/api/sessions")
+            let list = try listResponse.decode(SessionsResponse.self).sessions
+                .first { $0.id == "shoot-1" }
+            checkEqual(list?.verified ?? -1, 2, "both declared files are verified")
+            checkEqual(list?.required ?? -1, 2, "both declared files are required")
+            let finalDetailResponse = try await resumedClient.request("GET", "/api/sessions/shoot-1")
+            let finalDetail = try finalDetailResponse.decode(SessionDetail.self)
+            checkEqual(finalDetail.photos[0].jpgState ?? "", "complete",
+                       "the detail reports the JPG slot complete")
+            checkEqual(finalDetail.photos[0].rawState ?? "", "complete",
+                       "the detail reports the RAW slot complete")
         }
     }
 
@@ -593,6 +607,7 @@ func suiteUploadRoutes() throws {
             let response = try await server.client.request("GET", "/api/health")
             checkEqual(status(response), 200, "health answers")
             let health = try response.decode(HealthResponse.self)
+            checkEqual(health.api, 2, "health reports the API generation (docs/ARCHITECTURE.md §3.1)")
             check(health.upload, "a host with upload routes advertises upload: true")
             check(["dev", "real", "fixture"].contains(health.mode),
                   "health reports the library mode")

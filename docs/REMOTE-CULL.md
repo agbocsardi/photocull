@@ -73,7 +73,7 @@ else, so a client that does not know it keeps seeing an ordinary 409.
 is a 404; never build file paths from unvalidated input.
 
 ### GET /api/health
-`{"ok": true, "api": 1, "name": "<host display name>", "mode": "dev", "upload": false}`. Used to check a token. `mode` is `dev`, `real` or `fixture`; `upload` advertises §7.
+`{"ok": true, "api": 2, "name": "<host display name>", "mode": "dev", "upload": false}`. Used to check a token. `mode` is `dev`, `real` or `fixture`; `upload` advertises §7. The host serves API v2 (docs/ARCHITECTURE.md §3.1); the legacy date-addressed routes of this document are still registered, so a client that predates v2 keeps working.
 
 A host with the Immich hand-off configured (§9) adds
 `"immich": {"pending": N, "failed": M}` — dates still queued and dates dropped
@@ -226,9 +226,14 @@ photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DI
 - `--pwa DIR` serves that folder; otherwise `PWAStaticRoot.resolve(mode:)`, the
   same resolution the app uses — a REAL host with no bundled PWA serves the API
   only.
-- `--trash-retention-days N` (default 30, `0` = keep forever) is how long
-  `trash/<date>/` folders from §8 Finalize survive. Checked once at startup,
-  never by a timer.
+- `--trash-retention-days N` (default 30, `0` = keep forever) is how long the
+  trash folders of §8 Finalize survive: the legacy `trash/<date>/` folders and
+  those of finalized sessions in `state.db`. Checked once at startup, never by a
+  timer.
+- `--immich-requeue-archive-date YYYY-MM-DD` is the one-shot repair for a date
+  the retired `.photocull-immich/` queue left behind: it enqueues every JPG/RAW
+  under `archive/<date>/` as pending rows and exits. Idempotent; needs
+  `--real --data-root`, never a token (§9).
 - `--immich-url URL` and `--immich-key-file PATH` are the opt-in §9 Immich
   hand-off, and must be given together or not at all. URL is an http(s) origin
   without credentials, query, fragment or path (a trailing `/api` is accepted,

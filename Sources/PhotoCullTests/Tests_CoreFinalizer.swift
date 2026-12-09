@@ -810,4 +810,62 @@ func suiteCoreFinalizer() throws {
         checkEqual(try after.immichQueue(sessionID: id).map(\.stem), ["DSCF0001"],
                    "the earlier run's staged row survives the refusal")
     }
+
+    // MARK: - trash retention sweeps date folders and finalized sessions only
+
+    asyncBlock("trash-retention") {
+        let (root, cfg) = try tempLibrary("trash-retention")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trashRoot = root.appendingPathComponent("trash")
+
+        func makeFolder(_ name: String, ageDays: Int) throws {
+            let folder = trashRoot.appendingPathComponent(name)
+            try writeFile(folder.appendingPathComponent("DSCF0001.JPG"), Data([1]))
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: -Double(ageDays) * 86_400)],
+                ofItemAtPath: folder.path)
+        }
+
+        // A library without `state.db` keeps expiring its legacy date folders
+        // and is never given a database by the sweep.
+        try makeFolder("2026-01-02", ageDays: 60)
+        TrashRetention.sweep(cfg: cfg, days: 30)
+        check(!exists(trashRoot.appendingPathComponent("2026-01-02")),
+              "an old date folder is swept without a state.db")
+        check(!exists(root.appendingPathComponent(".photocull/state.db")),
+              "the sweep never creates state.db")
+
+        try makeFolder("2026-01-03", ageDays: 60)
+        try makeFolder("2026-01-04", ageDays: 3)
+        let store = try LibraryStore(root: root)
+        try store.createSession(id: "done-session", date: "2026-01-05",
+                                folderName: "done-session")
+        try store.beginFinalize(sessionID: "done-session")
+        try store.finalize(sessionID: "done-session")
+        try store.createSession(id: "open-session", date: "2026-01-06",
+                                folderName: "open-session")
+        store.close()
+        try makeFolder("done-session", ageDays: 60)
+        try makeFolder("open-session", ageDays: 60)
+        try makeFolder("not-a-session", ageDays: 60)
+        // A symlinked entry is never followed, whatever its name.
+        let outside = try makeTempDir("trash-outside")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try FileManager.default.createSymbolicLink(
+            at: trashRoot.appendingPathComponent("2026-01-07"), withDestinationURL: outside)
+
+        var logs: [String] = []
+        TrashRetention.sweep(cfg: cfg, days: 30, log: { logs.append($0) })
+        check(!exists(trashRoot.appendingPathComponent("2026-01-03")), "a date folder still sweeps")
+        check(exists(trashRoot.appendingPathComponent("2026-01-04")), "a recent date folder stays")
+        check(!exists(trashRoot.appendingPathComponent("done-session")),
+              "a finalized session's old trash folder is swept")
+        check(exists(trashRoot.appendingPathComponent("open-session")),
+              "an open session's trash folder is kept")
+        check(exists(trashRoot.appendingPathComponent("not-a-session")),
+              "a name no session owns is never touched")
+        check(exists(trashRoot.appendingPathComponent("2026-01-07")), "a symlinked entry is kept")
+        check(exists(outside), "a symlink target outside the trash is never touched")
+        check(logs.contains { $0.contains("done-session") }, "the sweep logs what it removed")
+    }
 }

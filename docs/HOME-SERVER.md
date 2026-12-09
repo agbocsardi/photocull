@@ -189,9 +189,10 @@ legacy date-addressed `/api/sync/sessions/{date}` routes (manifest, previews,
 files) and it still reads and writes a session's `.photocull.json`; the server
 keeps registering those routes for it, and a date Finalize recorded in
 `.photocull-finalized/<session-folder>` makes the Mac's later upload passes skip
-it. The old client also insists that `/api/health` says `"api": 1` (it does
-today). Moving the Mac onto the session-id API is Slice 4 of
-[ARCHITECTURE.md](ARCHITECTURE.md).
+it. `/api/health` now reports `"api": 2`; the legacy client accepts any
+generation ≥ 1, because the routes it calls are still there and `"upload"` is
+what really says whether they are. Moving the Mac onto the session-id API is
+Slice 4 of [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### 7.1 Upload a session (the v2 routes)
 
@@ -215,8 +216,8 @@ finalized session's upload status is `410`.
 
 | Route | What it does |
 |---|---|
-| `GET /api/sessions` | Open (and `recovering`) sessions, newest first, with `id`, `date`, `status`, `rev` and the `total`/`keep`/`reject`/`undecided` counts. |
-| `GET /api/sessions/{id}` | The session's photos (stem, `hasRaw`, decision, rotation, tilt, crop, per-field stamps) and a `preview` URL plus an `original` URL for every complete JPG. `410` once finalized. |
+| `GET /api/sessions` | Open (and `recovering`) sessions, newest first, with `id`, `date`, `status`, `rev`, the `total`/`keep`/`reject`/`undecided` counts, and upload progress (`verified` of `required` declared files; a rejected photo's RAW is not required). |
+| `GET /api/sessions/{id}` | The session's photos (stem, `hasRaw`, `jpgState`/`rawState`, decision, rotation, tilt, crop, per-field stamps, and the cached `exif` summary once a preview has been served) and a `preview` URL plus an `original` URL for every complete JPG. `410` once finalized. |
 | `GET /api/sessions/{id}/photos/{stem}/preview` | 2048 px sRGB JPEG; the server renders it from the JPG (or a RAW's embedded JPEG) when a client has not uploaded one. `ETag`, `If-None-Match` → `304`. |
 | `GET /api/sessions/{id}/photos/{stem}/original` | The verified full-res JPG, for a client's 1:1 zoom. Same `ETag`/`304` semantics. |
 | `POST /api/sessions/{id}/changes` | `{"changes":[{stem, field, value, at}]}` for `decision`, `rotation`, `crop` and `tilt`. The server clamps `at` to its own clock + 60 s, merges per field (newest stamp wins), bumps `rev` and returns the authoritative session. |
@@ -267,13 +268,16 @@ again. Keepers are then handed to Immich if §10 is configured; without it
 nothing changes.
 
 Rejects are kept, not deleted: `--trash-retention-days N` (default `30`, `0` =
-keep forever) removes whole `trash/<YYYY-MM-DD>/` folders older than that. The
-sweep runs once at startup, before the API starts listening, so a long upload or
-a request never races it; it only removes entries named `YYYY-MM-DD` that are
-real directories (a symlinked trash root or a symlinked entry is refused, and
-`undated` is never swept). A session created by the v2 upload routes is named by
-its id, not by a date, so its trash folder is **not** swept today — see §9. To
-change the retention, add the flag to the `command:` list in
+keep forever) removes whole trash folders older than that. Two kinds are swept,
+and nothing else: the legacy `trash/<YYYY-MM-DD>/` folders, and
+`trash/<folder_name>/` for a **finalized** session in `.photocull/state.db` (an
+upload-declared session's folder is named by its id, not by a date). An open
+session's folder, an unknown name, `undated`, or any other entry is never
+touched. The sweep runs once at startup, before the API starts listening, so a
+long upload or a request never races it; it only removes real directories (a
+symlinked trash root or a symlinked entry is refused), and it reads the store
+without creating one — a library with no `state.db` still expires its date
+folders. To change the retention, add the flag to the `command:` list in
 `deploy/compose.yaml`:
 
 ```yaml
@@ -296,14 +300,10 @@ Still pending (later phases of [ARCHITECTURE.md](ARCHITECTURE.md)):
 
 - The Mac app is still a legacy date-addressed `/api/sync` client (§7); only the
   phone PWA speaks the session-id API.
-- Trash retention only understands `trash/<YYYY-MM-DD>/` folders, so rejects of
-  an upload-declared session (folder named by its id) are kept forever rather
-  than swept (§8).
-- `/api/health` still reports `"api": 1`; [ARCHITECTURE.md §3.1](ARCHITECTURE.md#31-culling--library-routes-registered-on-both-mac-embedded-server-and-photocull-serve)
-  specifies `2` along with per-file upload state and an EXIF summary in the
-  session detail, which the session routes do not carry yet.
 - Previews and the legacy upload staging still live in `.photocull-previews/`
-  and `.photocull-incoming/` beside the inbox rather than under `.photocull/`.
+  and `.photocull-incoming/` beside the inbox rather than under `.photocull/`
+  ([§2.1](ARCHITECTURE.md#21-on-disk-layout)); consolidating them is a migration
+  scheduled with the deletion of the legacy routes in Slice 5.
 - Mac cache eviction (sessions the server has verified are marked “safe to
   wipe”; the Mac keeps every original until eviction ships), RAW+JPG stacking in
   Immich, and deleting PhotoCull's archived copy once Immich confirmed it.
@@ -391,9 +391,28 @@ curl -s -X POST -H "Authorization: Bearer $(cat "$PHOTOCULL_TOKEN")" \
 A wrong key shows up in `docker compose logs` as HTTP 401 and the rows stay
 pending; fix the key file and restart the service to retry at once (or wait for
 the backoff). Immich error text that echoes the key is scrubbed before it is
-stored or served. The retired file queue (`<data root>/.photocull-immich/`, one
-record per date) is not read and nothing is migrated from it: a date a previous
-version had queued there is not uploaded by this one. Immich keeps owning its
-upload library: PhotoCull sends bytes over HTTP and never writes into it (§3).
-RAW+JPG stacking is not done: Immich v3 has no automatic stacker and the client
-returns no asset ids.
+stored or served.
+
+The retired file queue (`<data root>/.photocull-immich/`, one record per date) is
+never imported automatically: its old worker uploaded **every** original under
+`archive/<date>/`, which can include a session that already reached Immich, so a
+blind import could duplicate a whole shoot. With the hand-off configured,
+startup instead logs one warning per leftover date record, naming
+`.photocull-immich/pending/<date>` (or `failed/<date>`) and the exact repair.
+That repair is an explicit, idempotent one-shot that enqueues the date's
+archived JPGs/RAWs as ordinary pending rows and exits (no token, no listener):
+
+```bash
+photocull-serve --real --data-root /data --immich-requeue-archive-date YYYY-MM-DD
+```
+
+Each file is queued with its uppercased stem as the Immich `deviceAssetId` and
+its modification time as the capture time, exactly as the old worker sent it,
+under the synthetic session id `legacy-<date>`. Re-running it queues nothing
+new, and an existing row (pending, done or failed) is left as it is. Immich's
+checksum dedupe still makes a re-upload of a file that already arrived cheap;
+review a date's archive before re-queueing it if you are unsure.
+
+Immich keeps owning its upload library: PhotoCull sends bytes over HTTP and
+never writes into it (§3). RAW+JPG stacking is not done: Immich v3 has no
+automatic stacker and the client returns no asset ids.

@@ -76,6 +76,9 @@ public struct ImmichRetryResponse: Codable, Sendable, Equatable {
 /// Body of `GET /api/health`.
 public struct HealthResponse: Codable, Sendable, Equatable {
     public var ok: Bool
+    /// The API generation this host serves (docs/ARCHITECTURE.md §3.1): `2`
+    /// since the session-id routes, while the legacy `/api/sync` routes the
+    /// Mac's `SyncClient` still uses stay registered until Slice 5.
     public var api: Int
     public var name: String
     /// The host's library mode: `dev`, `real` or `fixture` (§7: an uploader
@@ -91,7 +94,7 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     /// Mac's embedded API keeps its old body and the PWA hides Finalize there.
     public var finalize: Bool?
 
-    public init(ok: Bool = true, api: Int = 1, name: String, mode: String, upload: Bool,
+    public init(ok: Bool = true, api: Int = 2, name: String, mode: String, upload: Bool,
                 immich: ImmichHealth? = nil, finalize: Bool? = nil) {
         self.ok = ok
         self.api = api
@@ -152,9 +155,16 @@ public struct SessionSummary: Codable, Sendable, Equatable {
     public var keep: Int
     public var reject: Int
     public var undecided: Int
+    /// §3.1 upload progress: declared files that are `complete` on the host.
+    /// Optional and additive, so a client that ignores it decodes the old body.
+    public var verified: Int?
+    /// Declared files that must still arrive. A rejected photo's RAW is never
+    /// sent, so it is not required (the same rule the finalize refusal applies).
+    public var required: Int?
 
     public init(id: String, date: String, status: String, rev: Int64,
-                total: Int, keep: Int, reject: Int, undecided: Int) {
+                total: Int, keep: Int, reject: Int, undecided: Int,
+                verified: Int? = nil, required: Int? = nil) {
         self.id = id
         self.date = date
         self.status = status
@@ -163,6 +173,8 @@ public struct SessionSummary: Codable, Sendable, Equatable {
         self.keep = keep
         self.reject = reject
         self.undecided = undecided
+        self.verified = verified
+        self.required = required
     }
 }
 
@@ -222,12 +234,82 @@ public struct SessionStamps: Codable, Sendable, Equatable {
     }
 }
 
+/// The cached EXIF summary of a photo (`photos.exif_json`), decoded from
+/// `image-core`'s stable JSON (docs/ARCHITECTURE.md §3.1). Additive: it is
+/// absent until the host has derived it, and a client that ignores it sees the
+/// old photo body.
+public struct PhotoExifSummary: Codable, Sendable, Equatable {
+    public var make: String?
+    public var model: String?
+    public var lensModel: String?
+    public var iso: UInt32?
+    /// Exposure as the camera wrote it, reduced: "1/250", or "2" for whole seconds.
+    public var exposureTime: String?
+    public var exposureTimeSeconds: Double?
+    public var fNumber: Double?
+    public var focalLengthMm: Double?
+    public var dateTimeOriginal: String?
+    /// EXIF orientation 1...8, when present.
+    public var orientation: UInt8?
+    /// Oriented pixel size (width and height swap for 5...8).
+    public var pixelWidth: UInt32?
+    public var pixelHeight: UInt32?
+    public var isRaw: Bool?
+
+    public init(make: String? = nil, model: String? = nil, lensModel: String? = nil,
+                iso: UInt32? = nil, exposureTime: String? = nil,
+                exposureTimeSeconds: Double? = nil, fNumber: Double? = nil,
+                focalLengthMm: Double? = nil, dateTimeOriginal: String? = nil,
+                orientation: UInt8? = nil, pixelWidth: UInt32? = nil,
+                pixelHeight: UInt32? = nil, isRaw: Bool? = nil) {
+        self.make = make
+        self.model = model
+        self.lensModel = lensModel
+        self.iso = iso
+        self.exposureTime = exposureTime
+        self.exposureTimeSeconds = exposureTimeSeconds
+        self.fNumber = fNumber
+        self.focalLengthMm = focalLengthMm
+        self.dateTimeOriginal = dateTimeOriginal
+        self.orientation = orientation
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.isRaw = isRaw
+    }
+
+    /// The stored JSON object, or nil when there is none or it does not decode.
+    public static func decode(_ text: String?) -> PhotoExifSummary? {
+        guard let text, !text.isEmpty, let data = text.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(PhotoExifSummary.self, from: data)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case make, model, iso, orientation
+        case lensModel = "lens_model"
+        case exposureTime = "exposure_time"
+        case exposureTimeSeconds = "exposure_time_seconds"
+        case fNumber = "f_number"
+        case focalLengthMm = "focal_length_mm"
+        case dateTimeOriginal = "date_time_original"
+        case pixelWidth = "pixel_width"
+        case pixelHeight = "pixel_height"
+        case isRaw = "is_raw"
+    }
+}
+
 /// One photo inside `GET /api/sessions/{id}`.
 ///
 /// `crop` is encoded as an explicit `null` when unset, as the contract requires.
 public struct SessionPhoto: Codable, Sendable, Equatable {
     public var stem: String
     public var hasRaw: Bool
+    /// The JPG slot's upload state (`missing`, `partial`, `complete`); absent
+    /// when the stem has no JPG slot at all.
+    public var jpgState: String?
+    /// The RAW slot's upload state; absent when the stem has no RAW slot.
+    public var rawState: String?
+    /// The host's cached EXIF summary; absent until it has been derived.
+    public var exif: PhotoExifSummary?
     /// Always present; `undecided` when the store has no decision row.
     public var decision: DecisionValue
     public var rotation: Int
@@ -243,9 +325,13 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
 
     public init(stem: String, hasRaw: Bool, decision: DecisionValue, rotation: Int,
                 tilt: Double, crop: CropRect?, preview: String, original: String? = nil,
-                stamps: SessionStamps? = nil) {
+                stamps: SessionStamps? = nil, jpgState: String? = nil, rawState: String? = nil,
+                exif: PhotoExifSummary? = nil) {
         self.stem = stem
         self.hasRaw = hasRaw
+        self.jpgState = jpgState
+        self.rawState = rawState
+        self.exif = exif
         self.decision = decision
         self.rotation = rotation
         self.tilt = tilt
@@ -257,12 +343,16 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case stem, hasRaw, decision, rotation, tilt, crop, preview, original, stamps
+        case jpgState, rawState, exif
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.stem = try container.decode(String.self, forKey: .stem)
         self.hasRaw = try container.decode(Bool.self, forKey: .hasRaw)
+        self.jpgState = try container.decodeIfPresent(String.self, forKey: .jpgState)
+        self.rawState = try container.decodeIfPresent(String.self, forKey: .rawState)
+        self.exif = try container.decodeIfPresent(PhotoExifSummary.self, forKey: .exif)
         self.decision = try container.decodeIfPresent(DecisionValue.self, forKey: .decision) ?? .undecided
         self.rotation = try container.decodeIfPresent(Int.self, forKey: .rotation) ?? 0
         self.tilt = try container.decodeIfPresent(Double.self, forKey: .tilt) ?? 0
@@ -276,6 +366,9 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(self.stem, forKey: .stem)
         try container.encode(self.hasRaw, forKey: .hasRaw)
+        try container.encodeIfPresent(self.jpgState, forKey: .jpgState)
+        try container.encodeIfPresent(self.rawState, forKey: .rawState)
+        try container.encodeIfPresent(self.exif, forKey: .exif)
         try container.encode(self.decision, forKey: .decision)
         try container.encode(self.rotation, forKey: .rotation)
         try container.encode(self.tilt, forKey: .tilt)
