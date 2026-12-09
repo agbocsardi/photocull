@@ -256,9 +256,16 @@ final class AppState: ObservableObject {
     /// Debounced list refresh after a change to a session this window does not
     /// have open (a phone flushes bursts of edits).
     private var refreshTask: Task<Void, Never>?
-    /// The last write sent to the library: writes are chained, so two quick
-    /// actions reach it in the order they happened.
-    private var writeTask: Task<Void, Never>?
+    /// The window's writes, in order, each with the client it was written
+    /// against and the fields it has not seen acknowledged yet (see
+    /// `LibraryWriteQueue`). Nothing cancels an in-flight batch, not even
+    /// `deinit`: a decision already sent must still land.
+    private let writeQueue = LibraryWriteQueue()
+    /// What each in-flight batch owes this window once the store answers.
+    private var writeContexts: [Int: WriteContext] = [:]
+    /// Monotonic token per batch; an ordinary edit's token is also its undo
+    /// entry's id, so a refused write can drop that entry.
+    private var nextWriteToken = 0
     /// Phone previews warmed in the background after ingest, per date.
     private var previewWarmTasks: [String: Task<Void, Never>] = [:]
     /// Set by the app entry point: the embedded phone API has to follow a
@@ -312,6 +319,9 @@ final class AppState: ObservableObject {
             self.client = nil
             clientFailure = "Could not open the library: \(error.localizedDescription)"
         }
+        // The queue's one answer path, on the main actor: a finished batch is
+        // merged into the view here, or rolls its own fields back.
+        writeQueue.onOutcome = { [weak self] outcome in self?.applyWrite(outcome) }
 
         // No SD-card scan here: `detectSDCards` stats /Volumes/*/DCIM, and a
         // stale network mount can stall the first frame for seconds.
@@ -327,7 +337,8 @@ final class AppState: ObservableObject {
         toastTask?.cancel()
         streamTask?.cancel()
         refreshTask?.cancel()
-        writeTask?.cancel()
+        // Deliberately no `writeQueue` cancellation: a batch already on its way
+        // to the library is not this window's to discard.
         for task in previewWarmTasks.values { task.cancel() }
     }
 
@@ -349,9 +360,12 @@ final class AppState: ObservableObject {
     }
 
     /// Handle one notification. This is never data: a change for the open
-    /// session refetches only when this view is behind its `rev` (so our own
-    /// write's echo costs nothing), and `.resync` says the stream dropped
-    /// changes, so everything is refetched.
+    /// session refetches only when this view is behind its `rev`, and `.resync`
+    /// says the stream dropped changes, so everything is refetched. The `rev`
+    /// check is an economy, not the correctness rule: a local write's own echo
+    /// costs nothing only because it is already merged
+    /// (`LibraryWriteQueue.merge`), so an echo that did get refetched would
+    /// still not undo a pending edit.
     private func accept(_ change: LibraryChange) {
         switch change {
         case let .sessionChanged(id, rev):
@@ -642,9 +656,14 @@ final class AppState: ObservableObject {
     private func adoptOpened(_ snapshot: LibrarySessionSnapshot, fresh: Bool) {
         let viewed = currentStem
         let storedCursor = fresh ? self.storedCursor(for: snapshot.session.folderName) : 0
+        // An answer older than what the view already holds is not refetched into
+        // it: a read that started before a local write landed cannot regress it.
+        guard fresh || snapshot.session.rev >= openRev else { return }
         // Adopt into the object undo edits already hold when the session did not
         // change: the store's values and stamps win, but the identity survives.
-        let view = Self.viewSession(snapshot)
+        // The merge is field by field (`LibraryWriteQueue`), so a refetch cannot
+        // undo an edit this window has already made and not seen acknowledged.
+        let view = writeQueue.merge(Self.viewSession(snapshot), sessionID: snapshot.session.id)
         if !fresh, let current = session { current.adopt(view) } else { session = view }
         openSessionID = snapshot.session.id
         openRev = snapshot.session.rev
@@ -700,25 +719,16 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Fold the store's decision rows into the open view, field by field: a value
-    /// the store stamped at least as recently as this view's wins, so a local
-    /// edit that is already on its way is not undone by an older answer.
-    private func fold(_ rows: [DecisionRecord]) {
-        guard let session else { return }
-        for row in rows {
-            if row.decisionAt >= session.stamp(row.stem, .decision) {
-                session.set(row.stem, row.decision, at: row.decisionAt)
-            }
-            if row.cropAt >= session.stamp(row.stem, .crop) {
-                session.setCrop(row.stem, row.crop, at: row.cropAt)
-            }
-            if row.tiltAt >= session.stamp(row.stem, .tilt) {
-                session.setTilt(row.stem, abs(row.tilt) < 0.05 ? nil : row.tilt, at: row.tiltAt)
-            }
-            if row.rotationAt >= session.stamp(row.stem, .rotation) {
-                session.setQuarter(row.stem, row.rotation, at: row.rotationAt)
-            }
-        }
+    /// Fold a snapshot into the open session, field by field: a field with a
+    /// local write the store has not acknowledged keeps its optimistic value,
+    /// every other field takes the snapshot. A snapshot older than what the view
+    /// already holds is ignored (a refetch that started before our write landed).
+    private func mergeOpen(_ snapshot: LibrarySessionSnapshot) {
+        guard snapshot.session.id == openSessionID, let current = session,
+              snapshot.session.rev >= openRev else { return }
+        current.adopt(writeQueue.merge(Self.viewSession(snapshot),
+                                       sessionID: snapshot.session.id))
+        openRev = snapshot.session.rev
         revision += 1
     }
 
@@ -783,22 +793,67 @@ final class AppState: ObservableObject {
 
     // MARK: - Writes (one stamped batch per action)
 
-    /// The last write sent to the library, chained so two quick actions reach it
-    /// in the order the owner made them. `then` runs on the main actor.
-    private func write(_ changes: [PhotoCullCore.SessionChange], sessionID: String,
-                       then: @escaping @MainActor (Result<LibrarySessionSnapshot, Error>) -> Void) {
-        let previous = writeTask
-        writeTask = Task { [weak self] in
-            _ = await previous?.value
-            guard let self, let client = self.client, !Task.isCancelled else { return }
-            let result: Result<LibrarySessionSnapshot, Error>
-            do {
-                result = .success(try await client.apply(changes: changes, sessionID: sessionID))
-            } catch {
-                result = .failure(error)
+    /// One batch in flight: the view object it changed, and how it entered the
+    /// undo history.
+    private struct WriteContext {
+        let target: Session
+        let kind: WriteKind
+    }
+
+    private enum WriteKind {
+        case edit
+        case replay(Edit, undo: Bool)
+    }
+
+    /// Enqueue one stamped batch. The queue captures the client and the session
+    /// now, applies batches in the order the owner made them, and answers
+    /// through `applyWrite`.
+    private func enqueue(_ changes: [PhotoCullCore.SessionChange], client: LibraryClient,
+                         sessionID: String, target: Session, before: Session,
+                         token: Int, kind: WriteKind) {
+        guard !changes.isEmpty else { return }
+        writeContexts[token] = WriteContext(target: target, kind: kind)
+        writeQueue.enqueue(client: client, sessionID: sessionID, changes: changes,
+                           prior: changes.map { Self.prior($0, in: before) }, token: token)
+    }
+
+    /// The value and stamp a field held before a batch: what a refusal puts back.
+    private static func prior(_ change: PhotoCullCore.SessionChange,
+                              in view: Session) -> PhotoCullCore.SessionChange {
+        let value: PhotoCullCore.SessionChange.Value
+        switch change.field {
+        case .decision: value = .decision(view.get(change.stem))
+        case .crop: value = .crop(view.crop(for: change.stem))
+        case .tilt: value = .tilt(view.tilt(for: change.stem))
+        case .rotation: value = .rotation(view.quarterTurns(for: change.stem))
+        }
+        return PhotoCullCore.SessionChange(stem: change.stem, field: change.field,
+                                           value: value,
+                                           at: view.stamp(change.stem, change.field))
+    }
+
+    /// One finished batch. The store's answer is adopted only for the session
+    /// this window has open, field by field; a refusal puts back exactly the
+    /// batch's own fields that no later local write owns, and the undo entry it
+    /// made dies with it (the window can no longer promise that edit).
+    private func applyWrite(_ outcome: LibraryWriteQueue.Outcome) {
+        let context = writeContexts.removeValue(forKey: outcome.token)
+        switch outcome.result {
+        case .success(let snapshot):
+            mergeOpen(snapshot)
+            updateOpenRow(snapshot)
+            if case .replay(let edit, let undo) = context?.kind {
+                if undo { redoStack.append(edit) } else { undoStack.append(edit) }
+                toastMessage(undo ? "Undid \(edit.what)" : "Redid \(edit.what)")
             }
-            guard !Task.isCancelled else { return }
-            then(result)
+        case .failure(let error):
+            if let target = context?.target, !outcome.released.isEmpty {
+                for change in outcome.released { LibraryWriteQueue.apply(change, to: target) }
+                if target === session { revision += 1 }
+            }
+            undoStack.removeAll { $0.id == outcome.token }
+            redoStack.removeAll { $0.id == outcome.token }
+            fail("Could not save: \(error.localizedDescription)")
         }
     }
 
@@ -839,6 +894,9 @@ final class AppState: ObservableObject {
     /// One reversible change. Unlimited depth. Edits capture their target
     /// session and its date, so undo works even after switching sessions.
     private struct Edit {
+        /// The write token of the batch that carried this edit: a refused write
+        /// drops the entry it made.
+        let id: Int
         let what: String
         let date: String
         let target: Session
@@ -854,31 +912,19 @@ final class AppState: ObservableObject {
     private func run(_ what: String, change: @escaping (Session) -> Void,
                      revert: @escaping (Session) -> Void) {
         guard bulkOperation == nil, let target = session, let date = activeDate,
-              let id = openSessionID else { return }
+              let id = openSessionID, let client else { return }
         let before = Self.snapshot(target)
         change(target)
         let changes = Self.changes(from: before, to: target)
         guard !changes.isEmpty else { return }
-        undoStack.append(Edit(what: what, date: date, target: target,
+        nextWriteToken &+= 1
+        let token = nextWriteToken
+        undoStack.append(Edit(id: token, what: what, date: date, target: target,
                               change: change, revert: revert))
         redoStack.removeAll()
         revision += 1
-        write(changes, sessionID: id) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success(let snapshot):
-                self.fold(snapshot.decisions)
-                self.updateOpenRow(snapshot)
-            case .failure(let error):
-                // The store refused it: put the exact pre-attempt values back, so
-                // the window never shows a decision the library does not hold.
-                if self.openSessionID == id, self.session === target {
-                    target.adopt(before)
-                    self.revision += 1
-                }
-                self.fail("Could not save: \(error.localizedDescription)")
-            }
-        }
+        enqueue(changes, client: client, sessionID: id, target: target, before: before,
+                token: token, kind: .edit)
     }
 
     func undo() {
@@ -895,39 +941,28 @@ final class AppState: ObservableObject {
 
     /// Undo and redo are ordinary writes: the values move in memory, the diff
     /// goes to the store with a new stamp, and only a landed write moves the
-    /// edit between the stacks.
+    /// edit between the stacks. A refused one keeps it out of both: the window
+    /// cannot promise an edit the library does not hold.
     private func replay(_ edit: Edit, _ apply: (Session) -> Void, undo: Bool) {
         let before = Self.snapshot(edit.target)
         apply(edit.target)
         if edit.target === session { revision += 1 }
         let changes = Self.changes(from: before, to: edit.target)
-        guard !changes.isEmpty, let id = sessionIDs[edit.date] ?? (edit.target === session ? openSessionID : nil) else {
-            restore(edit, before: before, undo: undo)
+        guard !changes.isEmpty,
+              let id = sessionIDs[edit.date] ?? (edit.target === session ? openSessionID : nil),
+              let client else {
+            // Nothing was sent: put this edit's own fields back and leave the
+            // stack entry where it was.
+            for change in changes.map({ Self.prior($0, in: before) }) {
+                LibraryWriteQueue.apply(change, to: edit.target)
+            }
+            if edit.target === session { revision += 1 }
+            if undo { undoStack.append(edit) } else { redoStack.append(edit) }
             return
         }
-        write(changes, sessionID: id) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success(let snapshot):
-                if edit.target === self.session {
-                    self.fold(snapshot.decisions)
-                }
-                if undo { self.redoStack.append(edit) } else { self.undoStack.append(edit) }
-                self.updateOpenRow(snapshot)
-                self.toastMessage(undo ? "Undid \(edit.what)" : "Redid \(edit.what)")
-            case .failure(let error):
-                self.restore(edit, before: before, undo: undo)
-                self.fail("Could not save: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// Put an edit's values and its stack entry back after a write that did not
-    /// land.
-    private func restore(_ edit: Edit, before: Session, undo: Bool) {
-        edit.target.adopt(before)
-        if edit.target === session { revision += 1 }
-        if undo { undoStack.append(edit) } else { redoStack.append(edit) }
+        nextWriteToken &+= 1
+        enqueue(changes, client: client, sessionID: id, target: edit.target, before: before,
+                token: nextWriteToken, kind: .replay(edit, undo: undo))
     }
 
     /// Detached copy of every field (values and stamps) for exact rollback.
@@ -1310,7 +1345,7 @@ final class AppState: ObservableObject {
                 // sheet must read the store after the last one landed, or its
                 // consent baseline misses an edit the owner already made and the
                 // finalize refuses as "changed since Finalize was opened".
-                await writeTask?.value
+                await writeQueue.flush()
                 guard preparationMatches(token) else { return }
                 // The sheet's numbers and its consent baseline both come from the
                 // library, never from a sidecar: what the owner reviews is what
@@ -1377,6 +1412,10 @@ final class AppState: ObservableObject {
                     finishFileOperation(affected: Set(dates))
                     discardPreviews(Set(completed), cfg: cfg)
                     finalizeStats = []
+                    // The sessions that did commit staged their keeper rows
+                    // `pending`: that work is real, so the uploader is kicked
+                    // even though the rest of the run failed.
+                    if !completed.isEmpty { immichDidQueue?() }
                     let done = completed.isEmpty ? "" : " after finalizing \(completed.joined(separator: ", "))"
                     fail("Finalize failed\(done): \(failure)")
                     return
@@ -1689,9 +1728,18 @@ final class AppState: ObservableObject {
 
     func prepareForTermination() -> Bool {
         guard permitsTermination else { toastMessage("Wait for the file operation to finish"); return false }
-        // Nothing is buffered to write: every decision already went to the
-        // library as its own stamped batch.
+        // Every decision already went to the library as its own stamped batch;
+        // quitting waits for the ones still on their way (see
+        // `flushPendingWrites`).
         return true
+    }
+
+    /// Let every batch this window already sent reach the library before the
+    /// process goes away. Bounded: a store that stopped answering must not hold
+    /// the quit forever.
+    @discardableResult
+    func flushPendingWrites(timeout: Double? = 5) async -> Bool {
+        await writeQueue.flush(timeout: timeout)
     }
 
     func saveAndClose() {

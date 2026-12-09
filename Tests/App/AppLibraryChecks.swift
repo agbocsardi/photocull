@@ -10,7 +10,11 @@ import PhotoCullCore
 //   * a write this window did not make — a phone, in App mode — reaches the UI as
 //     a change on the client's stream, with no polling and no second read;
 //   * `.sessionFinalized` and `.resync` update the view the way the store
-//     changed, and the sidebar's counts and crop badge come from its rollup.
+//     changed, and the sidebar's counts and crop badge come from its rollup;
+//   * the write queue keeps the races honest: a batch lands in the library it
+//     was written against, a finished write cannot touch a session the window
+//     has moved on from, a refetch cannot undo a pending edit, and a refusal
+//     rolls back only its own field.
 
 @MainActor
 private var checks = 0
@@ -28,6 +32,15 @@ private func until(_ reason: String, _ predicate: () -> Bool) async {
         if Date() > deadline { fatalError("AppLibrary timeout: \(reason)") }
         try? await Task.sleep(nanoseconds: 5_000_000)
     }
+}
+
+/// A one-way flag: "this task reached its end". `flush` must still be waiting
+/// when the gate is held, and done when it is released.
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+    var isRaised: Bool { lock.lock(); defer { lock.unlock() }; return raised }
+    func raise() { lock.lock(); raised = true; lock.unlock() }
 }
 
 private struct Fixture {
@@ -85,6 +98,16 @@ private func makeApp(_ fixture: Fixture) -> (AppState, TestLibraryClient) {
     // change on the same feed the window listens to: that is exactly what the
     // shared bus does in App mode.
     let client = TestLibraryClient(configuration: fixture.cfg)
+    let app = AppState(cfg: fixture.cfg, makeClient: { _ in client },
+                       initializeAppearance: false, openInitialSession: false)
+    return (app, client)
+}
+
+/// The same window, with a client whose writes a check can hold and refuse.
+@MainActor
+private func makeApp(_ fixture: Fixture,
+                     control: TestWriteControl) -> (AppState, TestLibraryClient) {
+    let client = TestLibraryClient(configuration: fixture.cfg, control: control)
     let app = AppState(cfg: fixture.cfg, makeClient: { _ in client },
                        initializeAppearance: false, openInitialSession: false)
     return (app, client)
@@ -220,6 +243,191 @@ private func runAppLibraryChecks() async throws {
                "the sheet's numbers are the store's decisions")
         app.modal = nil
         expect(app.bulkOperation == nil, "dismissing the sheet releases the window")
+    }
+
+    // MARK: - the write queue: what a chained task could not survive
+
+    // A batch captures its client and session when it is enqueued, so the race
+    // Settings can start — repointing the library while a write is on its way —
+    // sends each batch to the library it was written against. `flush` waits for
+    // all of them.
+    do {
+        let old = try fixture("queue-old"), new = try fixture("queue-new")
+        defer { try? FileManager.default.removeItem(at: old.root)
+                try? FileManager.default.removeItem(at: new.root) }
+        try addSession(old, "2026-06-05", count: 1)
+        try addSession(new, "2026-06-05", count: 1)
+        let control = TestWriteControl()
+        let oldClient = TestLibraryClient(configuration: old.cfg, control: control)
+        let newClient = TestLibraryClient(configuration: new.cfg, control: control)
+        let oldID = try await oldClient.sessions().first?.session.id ?? ""
+        let newID = try await newClient.sessions().first?.session.id ?? ""
+        expect(!oldID.isEmpty && !newID.isEmpty, "both libraries list their session")
+
+        let queue = LibraryWriteQueue()
+        let stamp = Session.nowStamp()
+        control.hold()
+        queue.enqueue(client: oldClient, sessionID: oldID,
+                      changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
+                                                            value: .decision(.keep), at: stamp)],
+                      prior: [], token: 1)
+        await until("first write in flight") { control.entered == 1 }
+        expect(queue.pending(sessionID: oldID).count == 1,
+               "the queue knows which fields the store has not acknowledged")
+        let bounded = await queue.flush(timeout: 0.05)
+        expect(!bounded, "a bounded flush gives up while the store has not answered")
+        // The window is repointed now: this batch is written against the new
+        // library, while the first is still on its way to the old one.
+        queue.enqueue(client: newClient, sessionID: newID,
+                      changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
+                                                            value: .decision(.reject), at: stamp + 1)],
+                      prior: [], token: 2)
+        let finished = Flag()
+        let flushing = Task { await queue.flush(); finished.raise() }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        expect(!finished.isRaised, "flush waits while a batch is still unanswered")
+        control.release()
+        await flushing.value
+        expect(finished.isRaised, "flush returns once every batch has an answer")
+        expect(queue.pending(sessionID: oldID).isEmpty,
+               "an answered batch releases its fields")
+        expect((try? storeRows(old, oldID))?.first?.decision == .keep,
+               "a batch lands in the library it was written against")
+        expect((try? storeRows(new, newID))?.first?.decision == .reject,
+               "and the one enqueued after the switch in the new library")
+        expect((try? storeRows(old, oldID))?.count == 1, "the old library got only its own write")
+
+        // Batches for one session reach it in the order they were made.
+        queue.enqueue(client: oldClient, sessionID: oldID,
+                      changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
+                                                            value: .decision(.reject), at: stamp + 2)],
+                      prior: [], token: 3)
+        queue.enqueue(client: oldClient, sessionID: oldID,
+                      changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
+                                                            value: .decision(.keep), at: stamp + 3)],
+                      prior: [], token: 4)
+        await queue.flush()
+        expect((try? storeRows(old, oldID))?.first?.decision == .keep,
+               "two batches for one session apply in the order they were made")
+
+        // A released owner does not cancel a write already on its way: the app's
+        // `deinit` drops AppState, never a batch the store has not answered for.
+        control.hold()
+        weak var released: LibraryWriteQueue?
+        do {
+            let owner = LibraryWriteQueue()
+            released = owner
+            owner.enqueue(client: oldClient, sessionID: oldID,
+                          changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
+                                                                value: .decision(.reject), at: stamp + 4)],
+                          prior: [], token: 5)
+            await until("released owner's write in flight") { control.entered == 5 }
+        }
+        expect(released != nil, "the drain keeps the queue alive while a write is in flight")
+        control.release()
+        await until("released owner's write landed") {
+            (try? storeRows(old, oldID))?.first?.decision == .reject
+        }
+        expect((try? storeRows(old, oldID))?.first?.decision == .reject,
+               "a dropped owner's write still reaches the library")
+    }
+
+    // A write that answers after the window switched sessions cannot touch the
+    // session shown now, even though both sessions hold a photo called P00.
+    do {
+        let f = try fixture("switch")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-06", count: 2)
+        try addSession(f, "2026-06-07", count: 2)
+        let control = TestWriteControl()
+        let (app, _) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 2 }
+        app.open(date: "2026-06-06")
+        await until("first session open") { app.activeDate == "2026-06-06" && app.pairs.count == 2 }
+        let firstID = app.openSessionID ?? ""
+        control.hold()
+        app.mark(.keep) // P00 of 2026-06-06, in flight
+        await until("write in flight") { control.entered == 1 }
+        app.open(date: "2026-06-07")
+        await until("second session open") { app.activeDate == "2026-06-07" && app.pairs.count == 2 }
+        control.release()
+        await until("first session's write landed") {
+            ((try? storeRows(f, firstID)) ?? []).isEmpty == false
+        }
+        expect(app.activeDate == "2026-06-07", "the window stays on the session it switched to")
+        expect(app.decision(for: "P00") == .undecided,
+               "a write that answered after the switch cannot touch the new session's view")
+    }
+
+    // A refetch that arrives between two rapid edits leaves both local values in
+    // place (the merge is field by field, so no pending edit is undone).
+    do {
+        let f = try fixture("refetch")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-08", count: 3)
+        let control = TestWriteControl()
+        let (app, client) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-06-08")
+        await until("session open") { app.pairs.count == 3 }
+        let id = app.openSessionID ?? ""
+        control.hold()
+        app.mark(.keep) // P00
+        app.mark(.keep) // P01
+        expect(app.decision(for: "P00") == .keep && app.decision(for: "P01") == .keep,
+               "both edits show at once")
+        let seen = app.revision
+        client.feed.publish(.resync) // the whole view is refetched, both writes pending
+        await until("refetch merged") { app.revision > seen }
+        expect(app.decision(for: "P00") == .keep && app.decision(for: "P01") == .keep,
+               "a refetch between two edits keeps both local values")
+        control.release()
+        await until("both writes landed") { ((try? storeRows(f, id)) ?? []).count == 2 }
+        expect((try? storeRows(f, id))?.allSatisfy { $0.decision == .keep } == true,
+               "and both reach the store")
+    }
+
+    // A refusal puts back only the batch's own field, and only where no later
+    // local write owns it; the edit it made leaves the undo history with a
+    // visible error.
+    do {
+        let f = try fixture("refuse")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-09", count: 2)
+        let control = TestWriteControl()
+        let (app, _) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-06-09")
+        await until("session open") { app.pairs.count == 2 }
+        let id = app.openSessionID ?? ""
+        control.refuseNext()
+        control.hold()
+        app.mark(.keep) // batch 1: decision P00, refused
+        await until("first batch answered") { control.entered == 1 }
+        app.setIndex(0)
+        app.enterCropMode()
+        app.canvas.cropRect = CropRect(x: 0.1, y: 0.1, w: 0.5, h: 0.5)
+        app.commitCrop() // batch 2: crop P00, still in flight
+        await until("second batch in flight") { control.entered == 2 }
+        await until("refusal reported") { app.errorMessage != nil }
+        expect(app.decision(for: "P00") == .undecided,
+               "the refused batch puts only its own field back")
+        expect(app.currentCrop != nil,
+               "a later local write to another field keeps its optimistic value")
+        expect(((try? storeRows(f, id)) ?? []).isEmpty, "the queue is still holding the later batch")
+        control.release()
+        await until("crop landed") {
+            ((try? storeRows(f, id)) ?? []).contains { $0.crop != nil }
+        }
+        expect(app.currentCrop != nil, "the later write kept its value in the view")
+        app.undo()
+        await until("crop cleared in the store") {
+            let rows = (try? storeRows(f, id)) ?? []
+            return !rows.isEmpty && rows.allSatisfy { $0.crop == nil }
+        }
+        expect(app.toast == "Undid cropping P00",
+               "the refused edit is not left in the undo history")
+        expect(app.decision(for: "P00") == .undecided, "and the decision stays rolled back")
     }
 
     print("AppLibraryChecks: \(checks) checks passed")

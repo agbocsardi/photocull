@@ -21,7 +21,14 @@ import PhotoCullCore
 //
 // Here `finalize` runs Core's own `Finalize.runMultiPartial` with the checks'
 // hooks and records the result in the store, which is what AppState's
-// bookkeeping needs (the consolidation sheet, the ordering and the reload).
+// bookkeeping needs (the consolidation sheet, the ordering and the reload). A
+// run that stops after some sessions were finalized reports them next to the
+// error, exactly as the real client does — the window's partial-failure path is
+// only reachable through that shape.
+//
+// `TestWriteControl` is the write timing knob: a check that wants to look at the
+// window while a batch is in flight holds every `apply` at a known point, and
+// can refuse one on demand. Nothing here waits on a timer to make a race happen.
 
 /// An in-process change feed: one `AsyncStream` per subscriber, every published
 /// change delivered to all of them. The app checks use it to prove a write that
@@ -61,19 +68,83 @@ final class TestFinalizeHooks: @unchecked Sendable {
     init(_ hooks: FinalizeHooks = FinalizeHooks()) { self.hooks = hooks }
 }
 
+/// Deterministic write timing for the race checks: hold every `apply` that
+/// arrives until released, and refuse one on demand. Writes are a promise in
+/// the app; a check that wants to look at the window while one is in flight
+/// needs the client to hold it at a known point rather than guess at timing.
+final class TestWriteControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private var holding = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var refusals = 0
+    private var entries = 0
+
+    /// How many writes have reached the client, refused ones included.
+    var entered: Int { lock.lock(); defer { lock.unlock() }; return entries }
+
+    /// Hold every write from now on, until `release()`.
+    func hold() { lock.lock(); holding = true; lock.unlock() }
+
+    /// Refuse the next write with an error the window shows like any other.
+    func refuseNext() { lock.lock(); refusals += 1; lock.unlock() }
+
+    /// Answer every held write, in the order they arrived.
+    func release() {
+        lock.lock()
+        holding = false
+        let open = waiting
+        waiting = []
+        lock.unlock()
+        for continuation in open { continuation.resume() }
+    }
+
+    /// The client's first act of a write: count it, refuse it when the check
+    /// asked for that, else wait while the check holds writes.
+    func enter() async throws {
+        if takeRefusal() {
+            throw NSError(domain: "TestWriteControl", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "the store refused this batch (check)"])
+        }
+        await withCheckedContinuation { self.park($0) }
+    }
+
+    /// Count the write and take the check's one refusal, if it asked for one.
+    private func takeRefusal() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        entries += 1
+        guard refusals > 0 else { return false }
+        refusals -= 1
+        return true
+    }
+
+    private func park(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        guard holding else { lock.unlock(); continuation.resume(); return }
+        waiting.append(continuation)
+        lock.unlock()
+    }
+}
+
 struct TestLibraryClient: LibraryClient {
     let configuration: PCConfig
     let mode: LibraryMode = .real
     /// Core's own finalize seams (`boundary`, `trash`), so a check can hold the
     /// native work at a known point and never touch the owner's macOS Trash.
     let hookBox: TestFinalizeHooks
-    init(configuration: PCConfig, hooks: FinalizeHooks = FinalizeHooks()) {
+    /// Holds/refuses writes on request, so the write races are deterministic.
+    let control: TestWriteControl
+    init(configuration: PCConfig, hooks: FinalizeHooks = FinalizeHooks(),
+         control: TestWriteControl = TestWriteControl()) {
         self.configuration = configuration
         self.hookBox = TestFinalizeHooks(hooks)
+        self.control = control
     }
-    init(configuration: PCConfig, hookBox: TestFinalizeHooks) {
+    init(configuration: PCConfig, hookBox: TestFinalizeHooks,
+         control: TestWriteControl = TestWriteControl()) {
         self.configuration = configuration
         self.hookBox = hookBox
+        self.control = control
     }
     /// What a finalize must still match, exactly as the real client refuses a
     /// session that changed while the sheet was open.
@@ -129,6 +200,7 @@ struct TestLibraryClient: LibraryClient {
 
     func apply(changes: [PhotoCullCore.SessionChange],
                sessionID: String) async throws -> LibrarySessionSnapshot {
+        try await control.enter()
         let snapshot = try withStore { store in
             guard let record = try store.session(id: sessionID) else {
                 throw LibraryStoreError.sessionNotFound(sessionID)
@@ -240,21 +312,45 @@ struct TestLibraryClient: LibraryClient {
                 cfg: configuration, dates: dates, dump: request.exportJPGs,
                 cropMode: request.cropMode, hooks: runHooks)
             if let error {
-                // A failure that may have moved files holds the session for the
-                // repair its recovery record describes, exactly as the real
-                // client's `markRecovering` does: the window then shows the
-                // partial folder instead of pretending nothing happened.
-                for (id, date) in zip(request.sessionIDs, dates) {
-                    let held = try? withStore { store in
-                        try store.markRecovering(sessionID: id)
+                // What the real client does: a run that stopped after some
+                // sessions were already finalized reports them next to the
+                // error, because their moves happened. Only a first-session
+                // failure (nothing moved) is thrown like a plain refusal.
+                let completed = Set(result.completedDates)
+                if completed.isEmpty {
+                    // A failure that may have moved files holds the session for
+                    // the repair its recovery record describes, exactly as the
+                    // real client's `markRecovering` does: the window then shows
+                    // the partial folder instead of pretending nothing happened.
+                    for (id, date) in zip(request.sessionIDs, dates) {
+                        let held = try? withStore { store in
+                            try store.markRecovering(sessionID: id)
+                        }
+                        if let held {
+                            feed.publish(.sessionChanged(id: held.id, rev: held.rev))
+                        }
+                        logFinalizeFailure(date)
                     }
-                    if let held {
-                        feed.publish(.sessionChanged(id: held.id, rev: held.rev))
+                    throw LibraryClientError.finalizeFailed(sessionID: request.sessionIDs[0],
+                                                           reason: "\(error)")
+                }
+                var finalized: [SessionRecord] = []
+                for (id, date) in zip(request.sessionIDs, dates) where completed.contains(date) {
+                    if let record = try? withStore({ store -> SessionRecord in
+                        _ = try? store.beginFinalize(sessionID: id)
+                        return try store.finalize(sessionID: id)
+                    }) {
+                        finalized.append(record)
                     }
+                }
+                for (id, date) in zip(request.sessionIDs, dates) where !completed.contains(date) {
+                    let held = try? withStore { store in try store.markRecovering(sessionID: id) }
+                    if let held { feed.publish(.sessionChanged(id: held.id, rev: held.rev)) }
                     logFinalizeFailure(date)
                 }
-                throw LibraryClientError.finalizeFailed(sessionID: request.sessionIDs[0],
-                                                       reason: "\(error)")
+                for record in finalized { feed.publish(.sessionFinalized(id: record.id)) }
+                return LibraryFinalizeOutcome(result: result, finalized: finalized,
+                                              failure: "\(error)")
             }
             let records = try withStore { store -> [SessionRecord] in
                 try request.sessionIDs.map { id in

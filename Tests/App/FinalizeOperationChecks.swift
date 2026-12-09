@@ -368,6 +368,34 @@ private final class Gate: @unchecked Sendable {
         expect(try Data(contentsOf: f.input.appendingPathComponent("A_2.RAF")) == raw, "failed repair preserves original marker")
         expect(a.permitsTermination, "repair failure releases common gate")
     }
+    // A multi-session run that stops after the first session committed: the
+    // failure is reported, and the uploader is still kicked, because the rows the
+    // completed session staged `pending` are real work waiting to drain.
+    do {
+        let f = try setup(), kicks = Box(0)
+        let hooks = AppState.OperationHooks(finalize: FinalizeHooks(
+            trash: syntheticTrash(f),
+            prepare: { preparation in
+                if preparation.date == "other" {
+                    throw FinalizeSafetyError("other is broken (check)")
+                }
+            }))
+        let a = app(f, hooks: hooks)
+        a.immichDidQueue = { kicks.with { $0 += 1 } }
+        await until("library listed") { a.sessionIDs.count == 2 }
+        a.selectedDates = ["date", "other"]; a.beginGlobalFinalize(); await ready(a)
+        a.confirmFinalize()
+        await until("partial completion") { a.bulkOperation == nil }
+        expect(a.errorMessage?.contains("other is broken") == true,
+               "a partial run reports why the rest did not finalize: \(a.errorMessage ?? "no error")")
+        expect(fm.fileExists(atPath: f.archive.appendingPathComponent("A.JPG").path),
+               "the session that did finalize is archived")
+        expect(!fm.fileExists(atPath: f.root.appendingPathComponent("archive/other/Z.JPG").path),
+               "the refused one moved nothing")
+        expect(kicks.with { $0 } == 1,
+               "a partial finalize still kicks the uploader for the rows it committed")
+    }
+
     print("FinalizeOperationChecks: \(checks) checks passed; artifacts: \(root.path)")
 }
 

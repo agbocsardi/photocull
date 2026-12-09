@@ -152,10 +152,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard Self.operationState?.prepareForTermination() != false else { return .terminateCancel }
-        guard RemoteCullWiring.installed else { return .terminateNow }
-        // Release the phone API's loopback listener before the process goes away.
+        // A decision already sent must reach the library before the process goes
+        // away: the quit is delayed (bounded by the queue's own timeout), never
+        // silently dropped. The phone API's loopback listener is released in the
+        // same breath.
         Task { @MainActor in
-            await RemoteCullWiring.shutdown()
+            await Self.operationState?.flushPendingWrites()
+            if RemoteCullWiring.installed { await RemoteCullWiring.shutdown() }
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
