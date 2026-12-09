@@ -27,7 +27,7 @@ usage() {
 }
 shift
 fixture=false
-regular=(core edit-rendering image-loading navigation finalize-core finalize-descriptors finalize-operation ingest-collectors)
+regular=(core edit-rendering image-loading navigation app-library finalize-core finalize-descriptors finalize-operation ingest-collectors)
 case "$mode" in
   all)
     case $# in
@@ -36,13 +36,13 @@ case "$mode" in
       *) usage ;;
     esac
     group=("${regular[@]}") ;;
-  fixture-startup) group=(finalize-operation navigation); fixture=true ;;
+  fixture-startup) group=(finalize-operation navigation app-library); fixture=true ;;
   finalize-safety)
     [[ -n ${OUT:-} ]] || refuse 'OUT must be an absolute dedicated output directory'
     group=(core finalize-core finalize-descriptors finalize-operation navigation) ;;
   finalize-planning) group=(core finalize-core) ;;
   ingest-collectors) group=(core ingest-collectors) ;;
-  edit-rendering|image-loading|navigation) group=("$mode") ;;
+  edit-rendering|image-loading|navigation|app-library) group=("$mode") ;;
   *) usage ;;
 esac
 [[ "$mode" == all || $# == 0 ]] || usage
@@ -98,6 +98,7 @@ run_regular() (
       edit-rendering) "$BUILD/EditRenderingChecks" ;;
       image-loading) "$BUILD/ImageLoadingChecks" ;;
       navigation) "$BUILD/NavigationChecks" ;;
+      app-library) "$BUILD/AppLibraryChecks" ;;
       finalize-core)
         if [[ "$mode" == finalize-planning ]]; then
           "$BUILD/FinalizeCoreChecks" --planning-only

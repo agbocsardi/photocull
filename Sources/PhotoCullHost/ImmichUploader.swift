@@ -189,6 +189,9 @@ public actor ImmichUploader {
     private let events: CullEventBus?
     private let log: @Sendable (String) -> Void
     private var worker: Task<Void, Never>?
+    /// The worker's current backoff sleep, cancelled by `kick()` so a fresh
+    /// finalize's rows are uploaded at once instead of up to a poll interval later.
+    private var sleepTask: Task<Void, Never>?
     /// True while a pass runs. The actor is reentrant across the upload's
     /// await, so a second pass must not read the same pending row meanwhile.
     private var passRunning = false
@@ -259,13 +262,28 @@ public actor ImmichUploader {
         worker = Task { [weak self] in
             while !Task.isCancelled {
                 guard let wait = await self?.runOnce() else { return }
-                do {
-                    try await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
-                } catch {
-                    return
+                guard !Task.isCancelled else { return }
+                // A cancellable sleep, so `kick()` ends it early and the loop
+                // looks at the queue again; `stop()` cancels this task too.
+                let sleep = Task { () -> Void in
+                    try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
                 }
+                await self?.setSleeping(sleep)
+                await sleep.value
+                await self?.setSleeping(nil)
             }
         }
+    }
+
+    /// Upload now instead of at the end of the current backoff. Called after a
+    /// finalize committed fresh rows (§5); idempotent and harmless while a pass
+    /// is running (the pass that follows picks up whatever it left).
+    public func kick() {
+        sleepTask?.cancel()
+    }
+
+    private func setSleeping(_ task: Task<Void, Never>?) {
+        sleepTask = task
     }
 
     deinit { worker?.cancel() }

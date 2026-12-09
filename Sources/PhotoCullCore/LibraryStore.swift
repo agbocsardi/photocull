@@ -460,6 +460,34 @@ public final class LibraryStore {
         return records
     }
 
+    /// Forgets a session the owner removed from disk (an empty session folder
+    /// that held nothing but its sidecar). Removes the row and, by cascade, its
+    /// photos and decisions.
+    ///
+    /// Only a session the store believes holds no photos can be discarded: a
+    /// folder removed out from under recorded photos is not an empty session but
+    /// a lost one, and the row is the only record of what it held. A `finalized`
+    /// session has no live folder, so it is refused too - its leftover rows are
+    /// history, not a session to clean up.
+    ///
+    /// Returns false when nothing was discarded (unknown id, or refused).
+    @discardableResult
+    public func discardSession(sessionID: String) throws -> Bool {
+        try db.transaction {
+            guard let record = try sessionRow(sessionID) else { return false }
+            guard record.status != .finalized else { return false }
+            let count = try db.prepare("SELECT COUNT(*) FROM photos WHERE session_id = :id")
+            try count.bindText(sessionID, named: ":id")
+            guard try count.step() == .row, (count.int64(at: 0) ?? 0) == 0 else { return false }
+            let delete = try db.prepare("DELETE FROM sessions WHERE id = :id")
+            try delete.bindText(sessionID, named: ":id")
+            guard try delete.step() == .done else {
+                throw LibraryStoreError.invalidValue("session delete returned a row")
+            }
+            return true
+        }
+    }
+
     /// Reads a session and refuses the write unless it is `open`. This is the
     /// guard the upload and edit paths call: a `recovering` or `finalizing`
     /// session can never be modified, and a `finalized` one is gone for good.

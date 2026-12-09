@@ -67,12 +67,28 @@ public enum Finalize {
         let sidecar = try FinalizeSidecar.capture(input)
         let session = try sidecar.session()
         try input.verifyVisible()
+        try sidecar.verify(input)
+        return try summary(input: input, date: date, cfg: cfg, session: session)
+    }
+
+    /// The same baseline for a host whose store is authoritative
+    /// (docs/ARCHITECTURE.md 2.4): the decisions, edits and the photo set come
+    /// from the store, the file identities from the session folder as it is now.
+    /// Nothing is written, and there is no sidecar to be stale.
+    package static func summarySnapshot(cfg: PCConfig, date: String,
+                                        session: Session) throws -> (stats: FinalizeStats, snapshot: FinalizeConsentSnapshot) {
+        let input = try FinalizeDirectory(inboxFolder(cfg: cfg, date: date))
+        try input.verifyVisible()
+        return try summary(input: input, date: date, cfg: cfg, session: session)
+    }
+
+    private static func summary(input: FinalizeDirectory, date: String, cfg: PCConfig,
+                                session: Session) throws -> (stats: FinalizeStats, snapshot: FinalizeConsentSnapshot) {
         let (pairs, orphans) = try FilePairs.scan(folder: input.url, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
         let sources = pairs.flatMap { [$0.jpg] + ($0.raw.map { [$0] } ?? []) } + orphans
         let identities = try sources.reduce(into: [String: FinalizeIdentity]()) {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
-        try sidecar.verify(input)
         var keep = 0, reject = 0, undecided = 0, keepRAW = 0, rejectRAW = 0
         var decisions: [String: Decision] = [:]
         for pair in pairs {
@@ -144,7 +160,6 @@ public enum Finalize {
         let identities = try sources.reduce(into: [String: FinalizeIdentity]()) {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
-        try sidecar.verify(input)
         // Keeper JPGs whose archive copy may be their edit, so a host can plan
         // the matching trash destinations before anything moves. Every keeper
         // with a RAW is listed, a superset of the ones this run replaces with
@@ -160,7 +175,7 @@ public enum Finalize {
         func rejectedOrphan(_ raw: URL) -> Bool {
             rejectOrphans && session.get(stem(of: raw)) == .reject
         }
-        let preparation = FinalizePreparation(
+        var preparation = FinalizePreparation(
             date: date,
             session: session,
             identities: identities,
@@ -255,6 +270,20 @@ public enum Finalize {
             }
             orphanPlans.append((raw, dst))
         }
+        // The archive name every source file will get, from the destinations
+        // planned above: a colliding name is suffixed, so an Immich row staged
+        // from the inbox name could point at a file the archive does not hold.
+        var plannedNames: [String: String] = [:]
+        for plan in plans {
+            if let dst = plan.jpgDst { plannedNames[plan.jpg.lastPathComponent] = dst.lastPathComponent }
+            if let raw = plan.raw, let dst = plan.rawDst {
+                plannedNames[raw.lastPathComponent] = dst.lastPathComponent
+            }
+        }
+        for (raw, dst) in orphanPlans {
+            if let dst { plannedNames[raw.lastPathComponent] = dst.lastPathComponent }
+        }
+        preparation.plannedArchiveNames = plannedNames
         try hooks.beforeMoves?(preparation)
         let invocation = UUID().uuidString
         let claims = try input.privateDirectory(".photocull-claims-\(invocation)-")
@@ -743,7 +772,10 @@ public enum Finalize {
         }
         return (total, nil)
     }
-    static func dumpFolderName(dates: [String]) -> String {
+    /// The export folder a multi-session run writes to: one date's name, or
+    /// "first to last". Shared with the Mac's finalize, which names the folder
+    /// before it runs each session (`LocalLibraryClient.finalize`).
+    package static func dumpFolderName(dates: [String]) -> String {
         let sorted = dates.sorted()
         guard let first = sorted.first else { return "" }
         return sorted.count > 1 ? first + " to " + sorted.last! : first

@@ -171,20 +171,20 @@ public struct CoreFinalizer: SessionFinalizer {
         let result: ServerFinalizeResult
         do {
             try ServerFinalize.writeSidecar(
-                try sidecarFromStore(store, sessionID: sessionID, folder: folder),
+                try FinalizeStorePolicy.sidecar(store: store, sessionID: sessionID, folder: folder),
                 cfg: cfg, date: date)
             result = try ServerFinalize.run(
                 cfg: cfg,
                 date: date,
-                beforeMoves: { session, pairs, orphanRAWs in
+                beforeMoves: { preparation in
                     // §2.4 step 4/§5: the queue rows describe exactly the keepers
                     // this run is about to move — the sidecar it acts on, the
-                    // files it moves, their mtimes read now — and they are
-                    // staged, invisible to the uploader, until the commit below.
+                    // files it moves, the names it will give them and their
+                    // mtimes read now — and they are staged, invisible to the
+                    // uploader, until the commit below.
                     if immichConfigured {
                         try FinalizeQueue.stage(store: store, sessionID: sessionID,
-                                                session: session, pairs: pairs,
-                                                orphanRAWs: orphanRAWs)
+                                                preparation: preparation)
                     }
                     movesMayHaveStarted = true
                 },
@@ -327,32 +327,22 @@ public struct CoreFinalizer: SessionFinalizer {
     }
 
     /// Refuses a session whose declared files are not all `complete`, the
-    /// store's equivalent of the legacy manifest's still-arriving check (§3.2):
-    /// a declared slot (`*_name` set) that is `missing` or `partial` is an
-    /// upload in flight, and moving the session now would strand it.
+    /// store's equivalent of the legacy manifest's still-arriving check (§3.2).
+    /// The check itself is `FinalizeStorePolicy.stillArriving`, shared with the
+    /// Mac's finalize (docs/SLICE-3-PLAN.md).
     private func refuseStillArriving(_ store: LibraryStore, sessionID: String, resumed: Bool) throws {
-        let rows: [PhotoRecord]
-        let rejected: Set<String>
+        let arriving: Int
         do {
-            rows = try store.photos(sessionID: sessionID)
-            rejected = Set(try store.decisions(sessionID: sessionID)
-                .filter { $0.decision == .reject }.map(\.stem))
+            arriving = try FinalizeStorePolicy.stillArriving(store: store, sessionID: sessionID)
         } catch {
             reopen(store, sessionID: sessionID, resumed: resumed)
             throw CullBackendError.scrubbedFailure("cannot read session \(sessionID)'s files: "
                 + "\(error.localizedDescription)", cfg: cfg)
         }
-        // A rejected photo's RAW is never sent (the client skips it, §4.2), so
-        // it is not waited for; the legacy readiness check excuses it the same way.
-        let arriving = rows.reduce(0) { count, row in
-            count + (row.jpgName != nil && row.jpgState != .complete ? 1 : 0)
-                + (row.rawName != nil && row.rawState != .complete
-                   && !rejected.contains(row.stem) ? 1 : 0)
-        }
         guard arriving == 0 else {
             reopen(store, sessionID: sessionID, resumed: resumed)
-            throw CullBackendError.conflict("session \(sessionID) has \(arriving) file(s) "
-                + "still arriving; finish the upload before finalizing")
+            throw CullBackendError.conflict(
+                FinalizeStorePolicy.stillArrivingMessage(sessionID: sessionID, count: arriving))
         }
     }
 
@@ -381,17 +371,6 @@ public struct CoreFinalizer: SessionFinalizer {
         }
     }
 
-    /// One store stamp per field, 0 when the store never stamped it.
-    private static func storeStamp(_ row: DecisionRecord?, _ field: SessionField) -> Int64 {
-        guard let row else { return 0 }
-        switch field {
-        case .decision: return row.decisionAt
-        case .rotation: return row.rotationAt
-        case .crop: return row.cropAt
-        case .tilt: return row.tiltAt
-        }
-    }
-
     /// Pushes every sidecar field stamped after the store's into the store, so
     /// the merge is the store's own (`applyChanges`: same LWW rules, clamped
     /// future stamps) and the Mac's later edits are not overwritten by the
@@ -413,7 +392,7 @@ public struct CoreFinalizer: SessionFinalizer {
         var changes: [PhotoCullCore.SessionChange] = []
         for (stem, fields) in disk.stamps where known.contains(stem) {
             for (field, at) in fields {
-                guard at > Self.storeStamp(rows[stem], field) else { continue }
+                guard at > FinalizeStorePolicy.storeStamp(rows[stem], field) else { continue }
                 switch field {
                 case .decision:
                     changes.append(.init(stem: stem, field: .decision,
@@ -441,49 +420,6 @@ public struct CoreFinalizer: SessionFinalizer {
                 + "\(error.localizedDescription)", cfg: cfg)
         }
         return true
-    }
-
-    /// The sidecar Finalize reads: the file on disk with every field the store
-    /// stamps at least as recently as the sidecar replaced by the store's value
-    /// (a pushed-newer sidecar field was already applied to the store, so an
-    /// equal stamp is the store's answer). Fields the store has no newer stamp
-    /// for stay exactly as the Mac wrote them — including `last_index` — and
-    /// every write carries the winning stamp, so a stamp is never lowered.
-    private func sidecarFromStore(_ store: LibraryStore, sessionID: String,
-                                  folder: URL) throws -> Session {
-        let detail = try detail(store, sessionID: sessionID)
-        // Read-only, and a corrupt or absent sidecar is simply no cursor and no
-        // fields to keep: only a real I/O error should refuse the finalize.
-        let session = (try? Session.load(folder: folder)) ?? Session(version: 1, decisions: [:],
-                                                                     lastIndex: 0, crops: [:])
-        // Every stem the store knows, field by field. Only fields the store has
-        // stamped are written; an unstamped sidecar value is left as it is.
-        var rows: [String: DecisionRecord] = [:]
-        for row in detail.decisions { rows[row.stem] = row }
-        for photo in detail.photos {
-            let row = rows[photo.stem]
-            for field in SessionField.allCases {
-                let storeAt = Self.storeStamp(row, field)
-                // The store never stamped this field: it has no value to assert,
-                // and an unstamped (legacy) sidecar value it never saw must stand.
-                guard storeAt > 0 else { continue }
-                // A field the sidecar stamped later is not ours to write: it was
-                // pushed into the store above and the sidecar already holds it.
-                guard storeAt >= session.stamp(photo.stem, field) else { continue }
-                switch field {
-                case .decision:
-                    session.set(photo.stem, row?.decision ?? .undecided, at: storeAt)
-                case .rotation:
-                    session.setQuarter(photo.stem, row?.rotation ?? 0, at: storeAt)
-                case .crop:
-                    session.setCrop(photo.stem, row?.crop, at: storeAt)
-                case .tilt:
-                    let tilt = row?.tilt ?? 0
-                    session.setTilt(photo.stem, abs(tilt) < 0.05 ? nil : tilt, at: storeAt)
-                }
-            }
-        }
-        return session
     }
 
     /// The store's record for `sessionID`, or 404. Whether its inbox folder is

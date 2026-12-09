@@ -328,25 +328,25 @@ func suiteLocalLibraryClient() throws {
                    "the refused batch wrote nothing")
     }
 
-    // MARK: - Finalize is not wired through the client yet (Slice 3b)
+    // MARK: - Finalize goes through the same client (the Mac flow is its own suite)
 
-    asyncBlock("finalize-todo") {
+    asyncBlock("finalize-through-client") {
         let (root, cfg) = try tempLibrary("finalize")
         defer { try? FileManager.default.removeItem(at: root) }
         try writeFile(folderURL(root, "2026-03-08").appendingPathComponent("DSCF0030.JPG"), tinyJPEG)
-        let client = try LocalLibraryClient(cfg: cfg, mode: .real)
+        // A synthetic trash seam: the checks never touch the owner's macOS Trash.
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real, trash: { owned in owned })
         let session = try await client.sessions().first!
-        do {
-            _ = try await client.finalize(LibraryFinalizeRequest(sessionIDs: [session.session.id],
-                                                                 exportJPGs: false,
-                                                                 cropMode: .original))
-            check(false, "finalize answered")
-        } catch let error as LibraryClientError {
-            checkEqual(error, .finalizePendingAppState(sessionID: session.session.id),
-                       "finalize points at Slice 3b instead of pretending")
-        }
-        checkEqual(try await client.session(id: session.session.id).session.status, .open,
-                   "a refused finalize left the session untouched")
+        _ = try await client.apply(changes: [
+            PhotoCullCore.SessionChange(stem: "DSCF0030", field: .decision,
+                                        value: .decision(.keep), at: t0),
+        ], sessionID: session.session.id)
+        let outcome = try await client.finalize(LibraryFinalizeRequest(
+            sessionIDs: [session.session.id], exportJPGs: false, cropMode: .original))
+        checkEqual(outcome.finalized.count, 1, "the client finalizes the session on the store")
+        checkEqual(outcome.result.archived, 1, "the keeper was archived by Finalize itself")
+        checkEqual(try await client.sessions().count, 0, "a finalized session leaves the list")
+        // `Tests_MacFinalize` covers Trash, dump, suffixing, refusals and recovery.
     }
 
     // MARK: - a phone write through the embedded server reaches the client

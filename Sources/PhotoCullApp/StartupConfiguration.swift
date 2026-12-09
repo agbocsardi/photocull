@@ -22,7 +22,13 @@ struct StartupConfiguration {
         return StartupConfiguration(fixtureConfig: try PCConfig.loadFixture(from: arguments[1]))
     }
 
-    @MainActor func makeAppState() -> AppState {
-        AppState(cfg: fixtureConfig, fixtureMode: isFixture)
+    /// Builds the fixture's AppState around the caller's client. The client
+    /// itself is built outside this file: the headless checks compile every app
+    /// source against Core only, so they pass their own test-local client, while
+    /// the entry point passes the mode-gated `LocalLibraryClient`
+    /// (docs/SLICE-3-PLAN.md, Wiring).
+    @MainActor func makeAppState(
+        makeClient: @escaping (PCConfig) throws -> LibraryClient) -> AppState {
+        AppState(cfg: fixtureConfig, makeClient: makeClient, fixtureMode: isFixture)
     }
 }

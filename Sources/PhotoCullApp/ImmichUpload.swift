@@ -104,12 +104,27 @@ final class ImmichUploads: ObservableObject {
             status = key.isEmpty ? "Enter the Immich API key again." : "Enter the Immich server address again."
         }
         pending = retries.dates
-        retryPending()
+        targetDidChange?()
     }
 
     func updateConfig(_ cfg: PCConfig) {
         self.cfg = cfg
+        targetDidChange?()
     }
+
+    /// The target the store-backed uploader at this library root uses (Slice
+    /// 3b): Finalize stages `immich_queue` rows and the one `ImmichUploader`
+    /// drains them (docs/ARCHITECTURE.md §5). Nil while nothing is configured,
+    /// in fixture mode, or when a home server owns the hand-off.
+    var target: (origin: URL, apiKey: String)? {
+        guard mode != .fixture, configured, let origin, !ownedByServer else { return nil }
+        return (origin, secret)
+    }
+
+    /// Called whenever `target` may have changed (installed, saved,
+    /// disconnected, config applied), so the entry point starts or stops the
+    /// one uploader for this root.
+    var targetDidChange: (() -> Void)?
 
     func stop() {
         generation &+= 1
@@ -172,7 +187,7 @@ final class ImmichUploads: ObservableObject {
         testNote = nil
         status = "Ready"
         pending = retries.dates
-        retryPending()
+        targetDidChange?()
         return true
     }
 
@@ -200,6 +215,7 @@ final class ImmichUploads: ObservableObject {
         status = removed
             ? "Not configured"
             : "Disconnected; could not remove the Immich API key from your Keychain."
+        targetDidChange?()
     }
 
     /// `GET /api/server/ping` against the address in the field (or the saved
@@ -247,88 +263,7 @@ final class ImmichUploads: ObservableObject {
         var jobs: [ImmichEdits.Job] = []
     }
 
-    /// Renders the edited keepers of sessions that are about to be finalized,
-    /// while their inbox sidecar still exists. Called before `Finalize.runMulti`
-    /// from `AppState.confirmFinalize`; a no-op unless this mode may and will
-    /// upload. A failed render is only shown: the original still uploads and
-    /// Finalize never sees an error from here.
-    ///
-    /// `progress` receives the same text as `status`, so the main window's
-    /// Finalize toast shows this pass instead of an unexplained wait.
-    func prepareEdits(dates: [String], cfg: PCConfig,
-                      progress: (@MainActor (String) -> Void)? = nil) async -> EditRenderSummary {
-        self.cfg = cfg
-        var summary = EditRenderSummary()
-        guard mode != .fixture, configured, sender != nil, let origin else { return summary }
-        guard ImmichArchive.refusal(origin: origin, mode: mode) == nil else { return summary }
-        guard !ownedByServer else { return summary }
-        let gen = generation
-        func report(_ text: String) {
-            status = text
-            progress?(text)
-        }
-        for date in dates {
-            guard gen == generation, !Task.isCancelled else { return summary }
-            do {
-                let planned = try await Self.planEdits(cfg: cfg, date: date)
-                // A date still queued for an Immich retry keeps its renders: the
-                // retry may run at any moment, and they describe the session it
-                // is uploading. Every other date is a fresh run, so an older
-                // run's renders (or none at all) must not be uploaded as current.
-                let queued = retries.dates.contains(date)
-                if !queued, planned.isEmpty {
-                    await Self.removeEdits(cfg: cfg, date: date)
-                    continue
-                }
-                try await Self.prepareEditFolder(cfg: cfg, date: date, keepingExisting: queued)
-                // Render into a private stage: nothing reaches the live folder
-                // (where a retry pass of this date could upload it) until
-                // `attachEdits` publishes it under the confirmed archive name.
-                let stage = try await Self.stagingFolder(cfg: cfg, date: date)
-                let jobs = planned.map { job -> ImmichEdits.Job in
-                    var staged = job
-                    staged.destination = stage.appendingPathComponent(job.destination.lastPathComponent)
-                    return staged
-                }
-                var failed = 0
-                defer { if failed == jobs.count { ImmichEdits.discardStaging(stage) } }
-                for (index, job) in jobs.enumerated() {
-                    guard gen == generation, !Task.isCancelled else { return summary }
-                    report("Rendering edits for Immich \(index + 1)/\(jobs.count)…")
-                    do {
-                        try await Self.renderEdit(job)
-                        summary.jobs.append(job)
-                    } catch {
-                        failed += 1
-                        report("Could not render \(job.stem) for Immich: \(error.localizedDescription)")
-                    }
-                }
-                summary.rendered += jobs.count - failed
-                summary.failed += failed
-                let done = failed == 0
-                    ? "Rendered \(jobs.count) edit(s) for \(date)"
-                    : "Rendered edits for \(date); \(failed) could not be made"
-                report(done)
-            } catch {
-                report("Could not render edits for \(date): \(error.localizedDescription)")
-            }
-        }
-        return summary
-    }
 
-    /// Names the renders on the archive names Finalize actually used, and drops
-    /// any whose source was not archived (see `ImmichEdits.rekey`). Runs right
-    /// after `Finalize.runMulti`, before the upload is queued, so the upload pass
-    /// can never attach an edit to a different photo that shares its stem.
-    func attachEdits(_ summary: EditRenderSummary, archivedNames: [String: [String: String]], cfg: PCConfig) async {
-        self.cfg = cfg
-        for date in Set(summary.jobs.map(\.date)) {
-            let jobs = summary.jobs.filter { $0.date == date }
-            let names = archivedNames[date] ?? [:]
-            do { try await Self.publishEdits(jobs, archivedNames: names) }
-            catch { status = "Could not name the Immich edits of \(date): \(error.localizedDescription)" }
-        }
-    }
 
     /// The scan, the renders and the cleanup are file work: `nonisolated
     /// async`, so they run off the main actor (SE-0338). Each tries; a render
@@ -370,18 +305,6 @@ final class ImmichUploads: ObservableObject {
     /// work (or its renders) that arrived after the pass snapshotted the archive.
     private var dateRevision: [String: UInt64] = [:]
 
-    /// Called after a successful Mac Finalize. Queues the dates and starts the
-    /// pass unless this mode, the configuration or the home server says no.
-    func enqueue(dates: [String], cfg: PCConfig) {
-        self.cfg = cfg
-        guard mode != .fixture, configured, sender != nil, !ownedByServer else { return }
-        for date in dates where ImmichRetryList.plausible(date) {
-            dateRevision[date, default: 0] &+= 1
-            retries.add(date)
-        }
-        pending = retries.dates
-        retryPending()
-    }
 
     /// Uploads every queued session that has not been tried in this pass. Safe
     /// to call from the Retry button, at launch and after Finalize; a running

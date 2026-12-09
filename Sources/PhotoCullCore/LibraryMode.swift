@@ -71,7 +71,9 @@ public enum LibraryMode: Equatable, Sendable {
     /// Whether `path` is (or resolves into) the real library or the real config
     /// folder. Read-only: it stats ancestors, it never creates anything.
     public static func realDataContains(_ path: String) -> Bool {
-        realDataRoots().contains { contains(path, root: canonical($0) ?? $0) }
+        realDataRoots().contains {
+            contains(path, root: canonical($0) ?? $0) || nominallyUnder(path, $0)
+        }
     }
 
     /// `<parent of inbox>`: the library root that holds `.photocull/state.db`,
@@ -82,6 +84,14 @@ public enum LibraryMode: Equatable, Sendable {
     /// parent, so an inbox that is its own parent (`/`) has no library root at
     /// all. `requireLibraryRoots` uses it, and `PCConfig.validate` reports the
     /// same root the client opens.
+    /// The uploader's data root for a config: `<parent of inbox>`, the same
+    /// derivation the root gate uses, as a URL for a host that builds one client
+    /// per library (docs/ARCHITECTURE.md §5). Read-only: the mode gate is still
+    /// `requireLibraryRoots`.
+    public static func uploaderRoot(forInbox inbox: String) -> URL {
+        URL(fileURLWithPath: libraryRoot(forInbox: PCConfig.expandHome(inbox)))
+    }
+
     public static func libraryRoot(forInbox inbox: String) -> String {
         var path = PCConfig.expandHome(inbox)
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
@@ -153,10 +163,13 @@ public enum LibraryMode: Equatable, Sendable {
                     + "\(inbox) resolves outside it")
             }
         case .real:
-            guard !contains(inbox, root: dev) else {
+            // Refusals also match the nominal path: when the dev library does
+            // not exist yet, realpath can't resolve it and a resolved-only check
+            // would let REAL open a library inside it.
+            guard !contains(inbox, root: dev), !nominallyUnder(inbox, devRoot) else {
                 throw refuse(inbox, "the installed app (REAL) never opens the development library: \(inbox)")
             }
-            guard !contains(root, root: dev) else {
+            guard !contains(root, root: dev), !nominallyUnder(root, devRoot) else {
                 throw refuse(root, "the installed app (REAL) never opens the development library: \(root)")
             }
         case .fixture:
@@ -179,6 +192,15 @@ public enum LibraryMode: Equatable, Sendable {
             }
         }
         return LibraryRoots(inbox: inbox, root: root)
+    }
+
+    /// Plain path-string containment, without resolving anything. Only ever
+    /// used to *refuse*: it catches a path under a folder that does not exist
+    /// yet, which the resolved check cannot see.
+    private static func nominallyUnder(_ path: String, _ root: String) -> Bool {
+        let p = (PCConfig.expandHome(path) as NSString).standardizingPath
+        let r = (PCConfig.expandHome(root) as NSString).standardizingPath
+        return p == r || p.hasPrefix(r + "/")
     }
 
     /// Canonical containment of `path` in `root`, for an existing or not-yet

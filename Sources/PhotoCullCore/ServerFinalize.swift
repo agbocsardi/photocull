@@ -146,9 +146,7 @@ public enum ServerFinalize {
     /// whose render failed or could not preserve EXIF, so its original JPG
     /// stayed in the archive (docs/REMOTE-CULL.md §8).
     public static func run(cfg: PCConfig, date: String,
-                           beforeMoves: ((_ session: Session,
-                                          _ jpgPairs: [(stem: String, jpg: URL, raw: URL?)],
-                                          _ orphanRAWs: [(stem: String, raw: URL)]) throws -> Void)? = nil,
+                           beforeMoves: ((FinalizePreparation) throws -> Void)? = nil,
                            commit: (() throws -> Void)? = nil,
                            log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
         try FinalizeDirectory.basename(date)
@@ -172,12 +170,7 @@ public enum ServerFinalize {
                     .map(\.jpg)
                 try mover.verifyDestinations(names)
             },
-            beforeMoves: beforeMoves.map { callback in
-                { preparation in
-                    try callback(preparation.session, preparation.jpgPairs,
-                                 preparation.orphanRAWs)
-                }
-            },
+            beforeMoves: beforeMoves,
             strictDestinations: true,
             allMoved: {
                 try recordFinalized(cfg: cfg, date: date)

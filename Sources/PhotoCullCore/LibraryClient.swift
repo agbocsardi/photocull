@@ -53,15 +53,23 @@ public struct LibrarySessionSnapshot: Sendable, Equatable {
     public var decisions: [DecisionRecord]
     public var counts: SessionCullCounts
     public var upload: SessionUploadProgress
+    /// Where each photo's display bytes are, keyed by uppercased stem. Filled in
+    /// the same call as the rows on purpose: a UI that opened the session would
+    /// otherwise make one `image(…)` round trip per photo, and each round trip
+    /// is its own store connection (or, for a remote client, its own request).
+    /// A photo with no usable display source is absent.
+    public var assets: [String: LibraryImageAsset]
 
     public init(session: SessionRecord, photos: [PhotoRecord],
                 decisions: [DecisionRecord], counts: SessionCullCounts,
-                upload: SessionUploadProgress) {
+                upload: SessionUploadProgress,
+                assets: [String: LibraryImageAsset] = [:]) {
         self.session = session
         self.photos = photos
         self.decisions = decisions
         self.counts = counts
         self.upload = upload
+        self.assets = assets
     }
 
     public func photo(_ stem: String) -> PhotoRecord? {
@@ -149,11 +157,34 @@ public struct LibraryFinalizeRequest: Sendable, Equatable {
     /// Write keeper JPGs to the configured `dump/` folder ([finalize] in config).
     public var exportJPGs: Bool
     public var cropMode: CropExportMode
+    /// The consent baseline the Finalize sheet showed, keyed by folder name:
+    /// what the owner reviewed when the sheet opened (`finalizeSummary`). A
+    /// session whose decisions, files or edits differ by the time the claim is
+    /// taken is refused with nothing moved, so a phone edit made while the sheet
+    /// was open cannot be archived behind the owner's back.
+    public var expectations: [String: FinalizeConsentSnapshot]
 
-    public init(sessionIDs: [String], exportJPGs: Bool, cropMode: CropExportMode) {
+    public init(sessionIDs: [String], exportJPGs: Bool, cropMode: CropExportMode,
+                expectations: [String: FinalizeConsentSnapshot] = [:]) {
         self.sessionIDs = sessionIDs
         self.exportJPGs = exportJPGs
         self.cropMode = cropMode
+        self.expectations = expectations
+    }
+}
+
+/// What the Finalize sheet shows and what confirming it consents to.
+public struct LibraryFinalizeSummary: Sendable, Equatable {
+    public var session: SessionRecord
+    public var stats: FinalizeStats
+    /// The baseline to hand back in `LibraryFinalizeRequest.expectations`.
+    public var consent: FinalizeConsentSnapshot
+
+    public init(session: SessionRecord, stats: FinalizeStats,
+                consent: FinalizeConsentSnapshot) {
+        self.session = session
+        self.stats = stats
+        self.consent = consent
     }
 }
 
@@ -163,34 +194,65 @@ public struct LibraryFinalizeRequest: Sendable, Equatable {
 public struct LibraryFinalizeOutcome: Sendable, Equatable {
     public var result: FinalizeResult
     public var finalized: [SessionRecord]
+    /// A run that stopped after some sessions were already finalized: no error
+    /// is thrown then, because the moves that did happen must still be reported
+    /// and their derived data dropped. Nil when every requested session
+    /// finalized. Thrown instead when the *first* session failed and nothing
+    /// moved, so a plain refusal reads like one.
+    public var failure: String?
 
-    public init(result: FinalizeResult, finalized: [SessionRecord]) {
+    public init(result: FinalizeResult, finalized: [SessionRecord], failure: String? = nil) {
         self.result = result
         self.finalized = finalized
+        self.failure = failure
     }
 }
 
 // MARK: - Errors
 
-public enum LibraryClientError: Error, Equatable, Sendable {
+public enum LibraryClientError: Error, Equatable, Sendable, LocalizedError {
     /// The library root this client was handed is not one the current mode may
     /// open. Checked before any file or database is touched, so a refused root
     /// never gets a `.photocull/state.db`.
     case refusedRoot(path: String, reason: String)
+    /// The session the caller addressed has no folder on disk any more, so a
+    /// finalize has nothing to move.
+    case sessionFolderMissing(sessionID: String)
+    /// A finalize was refused before it moved anything: the session is writable
+    /// again and nothing is queued for Immich. `reason` is what to show.
+    case finalizeRefused(sessionID: String, reason: String)
+    /// A finalize may have moved files and the session is held `recovering` for
+    /// a repair (its recovery record says what to inspect).
+    case finalizeFailed(sessionID: String, reason: String)
     /// The session exists but holds no such photo.
     case unknownPhoto(sessionID: String, stem: String)
     /// The stem has no file of the requested kind (no complete JPG, no display
     /// source at all).
     case imageUnavailable(sessionID: String, stem: String, variant: LibraryImageVariant)
-    /// Mac Finalize is not wired through the client yet: it needs AppState's
-    /// context (dump exports, macOS Trash, the Immich render pass and its
-    /// progress/toast reporting). Slice 3b.
-    case finalizePendingAppState(sessionID: String)
     /// Ingest copied a card into these folders, but the store refused to register
     /// at least one of them as a session, so it is not in the store (and not in
     /// any list) until a later reconcile. The copies are on disk; this is never
     /// reported as a clean ingest.
     case ingestRegistrationFailed(folders: [String], reason: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .refusedRoot(path, reason):
+            return "PhotoCull may not open \(path): \(reason)"
+        case let .unknownPhoto(_, stem):
+            return "This session has no photo \(stem)."
+        case let .imageUnavailable(_, stem, variant):
+            return variant == .original
+                ? "No full-resolution JPG is available for \(stem)."
+                : "No displayable file is available for \(stem)."
+        case let .sessionFolderMissing(sessionID):
+            return "Session \(sessionID) has no folder on disk any more."
+        case let .finalizeRefused(_, reason), let .finalizeFailed(_, reason):
+            return reason
+        case let .ingestRegistrationFailed(folders, reason):
+            return "Copied \(folders.count) folder(s) but could not register them: \(reason)"
+        }
+    }
 }
 
 // MARK: - The client
@@ -226,8 +288,16 @@ public protocol LibraryClient: Sendable {
     func ingest(source: URL?,
                 progress: @escaping @Sendable (IngestProgress) -> Void) async throws -> IngestResult
 
+    /// What the Finalize sheet shows and consents to, per session: the store's
+    /// decisions and edits, and the session folder's files as they are now.
+    func finalizeSummary(sessionIDs: [String]) async throws -> [LibraryFinalizeSummary]
+
     /// Finalize sessions. Blocking file moves; call it off the main actor.
     func finalize(_ request: LibraryFinalizeRequest) async throws -> LibraryFinalizeOutcome
+
+    /// Forget sessions the owner removed from disk (an empty session folder).
+    /// The folder itself is the caller's native concern; this drops the rows.
+    func discardSessions(ids: [String]) async throws
 
     /// The live change stream. Each call is its own subscription; the stream
     /// ends when the caller stops iterating.

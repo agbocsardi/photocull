@@ -65,7 +65,7 @@ func finalizePOSIX(_ action: String, code: Int32 = errno) -> Error {
             userInfo: [NSLocalizedDescriptionKey: "\(action): \(String(cString: strerror(code)))"])
 }
 
-package struct FinalizeIdentity: Codable, Equatable, Sendable {
+public struct FinalizeIdentity: Codable, Equatable, Sendable {
     let device: Int32, inode: UInt64, type: UInt16, size: Int64, seconds: Int64, nanos: Int64
     init(_ st: stat) {
         #if canImport(Darwin)
@@ -338,13 +338,13 @@ final class FinalizeRecovery {
 /// One keeper JPG whose archive copy may be its edit instead of the original
 /// bytes. Only a photo with a RAW is listed: a JPG-only photo has no backup and
 /// is always archived unchanged (`docs/CORE-SPEC.md` §7).
-package struct FinalizeEditedKeeper: Sendable, Equatable {
+public struct FinalizeEditedKeeper: Sendable, Equatable {
     /// UPPERCASED filename stem.
-    package let stem: String
+    public let stem: String
     /// The inbox JPG's filename. Its archive copy may become the edit, and the
     /// original JPG would then join this run's trash moves.
-    package let jpg: String
-    package init(stem: String, jpg: String) {
+    public let jpg: String
+    public init(stem: String, jpg: String) {
         self.stem = stem; self.jpg = jpg
     }
 }
@@ -352,16 +352,16 @@ package struct FinalizeEditedKeeper: Sendable, Equatable {
 /// Snapshot of reviewed session decisions and file identities captured when a
 /// Finalize confirmation sheet is prepared, verified under the session lock
 /// before any file moves.
-package struct FinalizeConsentSnapshot: Sendable, Equatable {
-    package let date: String
-    package let decisions: [String: Decision]
-    package let fileIdentities: [String: FinalizeIdentity]
+public struct FinalizeConsentSnapshot: Sendable, Equatable {
+    public let date: String
+    public let decisions: [String: Decision]
+    public let fileIdentities: [String: FinalizeIdentity]
     /// Effective per-stem edit (nil = identity) the owner reviewed; a remote
     /// crop/tilt/rotation change while the sheet is open needs fresh consent.
-    package let edits: [String: FinalizeStemEdit]
+    public let edits: [String: FinalizeStemEdit]
 
-    package init(date: String, decisions: [String: Decision], fileIdentities: [String: FinalizeIdentity],
-                 edits: [String: FinalizeStemEdit]) {
+    public init(date: String, decisions: [String: Decision], fileIdentities: [String: FinalizeIdentity],
+                edits: [String: FinalizeStemEdit]) {
         self.date = date
         self.decisions = decisions
         self.fileIdentities = fileIdentities
@@ -383,10 +383,10 @@ package struct FinalizeConsentSnapshot: Sendable, Equatable {
 
 /// The edit Finalize would apply to one stem: crop, clamped tilt and
 /// normalized quarter turns, or nil when the stem is unedited.
-package struct FinalizeStemEdit: Sendable, Equatable {
-    package let crop: CropRect?
-    package let tilt: Double
-    package let turns: Int
+public struct FinalizeStemEdit: Sendable, Equatable {
+    public let crop: CropRect?
+    public let tilt: Double
+    public let turns: Int
 
     package static func effective(in session: Session, stem: String) -> FinalizeStemEdit? {
         let crop = session.crop(for: stem)
@@ -402,35 +402,45 @@ package struct FinalizeStemEdit: Sendable, Equatable {
 /// Everything the session holds, captured under the session lock and before any
 /// destination exists. Handed to `FinalizeHooks.prepare` so a host can refuse a
 /// session without moving a byte (`docs/REMOTE-CULL.md` §8).
-package struct FinalizePreparation {
+/// What Finalize is about to move, handed to the host's hooks under the session
+/// lock: the sidecar it acts on, the files on disk and the state it read. Public
+/// because `ServerFinalize.run` hands it to a host's `beforeMoves` and the Mac's
+/// `LibraryClient` stages its Immich rows from it (docs/ARCHITECTURE.md §5).
+public struct FinalizePreparation {
     /// Session date folder name.
-    package let date: String
+    public let date: String
     /// The sidecar as Finalize read it.
-    package let session: Session
+    public let session: Session
     /// Every scanned source file identity (JPGs, RAWs, orphans) keyed by filename.
-    package let identities: [String: FinalizeIdentity]
+    public let identities: [String: FinalizeIdentity]
     /// Every JPG pair on disk in this session folder (uppercased stem, source
     /// JPG path, and the RAW that goes with it when there is one). Uses plain
     /// value fields so `FinalizeSafety.swift` stays standalone for focused check
     /// builds.
-    package let jpgPairs: [(stem: String, jpg: URL, raw: URL?)]
+    public let jpgPairs: [(stem: String, jpg: URL, raw: URL?)]
     /// Every RAW that has no JPG beside it, keyed by uppercased stem: Finalize
     /// archives those too (unless the host trashes a rejected one), so a host can
     /// describe them the way it describes a JPG pair's files.
-    package let orphanRAWs: [(stem: String, raw: URL)]
+    public let orphanRAWs: [(stem: String, raw: URL)]
     /// Every photo on disk, by uppercased stem: JPG pairs and orphan RAWs. A
     /// host adds the upload manifest's stems to get the same photo set the
     /// other API routes serve.
-    package let stems: [String]
+    public let stems: [String]
     /// Filenames this run will move to the host's trash: rejected JPGs, their
     /// RAWs, and (with `rejectOrphanRAWs`) rejected orphan RAWs. Inert for the
     /// Mac; a host checks them against its trash folder before anything moves.
-    package let rejectedNames: [String]
+    public let rejectedNames: [String]
     /// Every keeper with a RAW — the JPGs the server's Finalize may replace in
     /// the archive with its own render — so a host can check those trash
     /// destinations too. These are candidates; the sidecar's edits decide
     /// which are really replaced.
-    package let editedKeepers: [FinalizeEditedKeeper]
+    public let editedKeepers: [FinalizeEditedKeeper]
+    /// Source filename -> the name this run will give it in `archive/<date>/`,
+    /// filled in once every destination is planned and before `beforeMoves`
+    /// runs (the same map `FinalizeResult.archivedNames` reports afterwards).
+    /// Finalize suffixes a colliding name, so the inbox name is not the archived
+    /// one; a host stages its Immich rows from this map (docs/ARCHITECTURE.md 5).
+    public var plannedArchiveNames: [String: String] = [:]
 }
 
 /// Only per-invocation seams. Production never reads a Trash override from config/environment.

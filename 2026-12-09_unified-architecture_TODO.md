@@ -37,11 +37,11 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [x] Legacy `.photocull-immich/` file queue: never auto-imported; startup warns per leftover date and `--immich-requeue-archive-date` re-queues one date explicitly
 
 ## Slice 3 — Local Mac on `LibraryStore` + `LibraryClient` protocol
-- [ ] Define `LibraryClient` protocol in `PhotoCullApp` (sessions list, session detail, preview/original image access, decision/edit writes, ingest, finalize, live change stream)
-- [ ] Implement `LocalLibraryClient` backed by `LibraryStore` + unified `ImmichUploader`
-- [ ] Refactor `AppState` to drive all UI state through `LibraryClient`
-- [ ] Remove `.photocull.json` writes, `SessionStore` flock retry loops, and `AppState`'s 1-second sidecar polling timer (embedded `CullServer` notifies `LocalLibraryClient` directly in-process)
-- [ ] Verify `scripts/check-all.sh --with-fixture-startup` and real-data isolation
+- [x] Define `LibraryClient` protocol in `PhotoCullCore` (sessions list, session detail, preview/original image access, decision/edit writes, ingest, Mac finalize, live change stream) — 3a; extended in 3b with the per-photo display assets, `finalizeSummary`, `discardSessions` and the finalize consent baseline
+- [x] Implement `LocalLibraryClient` backed by `LibraryStore` + unified `ImmichUploader` — 3a (list/detail/write/image/ingest/stream), 3b (Mac Finalize on the store: claim, shared still-arriving check, store-built sidecar, queue rows from the planned archive names, commit/reopen/recovering)
+- [x] Refactor `AppState` to drive all UI state through `LibraryClient` (decisions/edits as one stamped batch per action, the one change stream, the Finalize sheet and run through the client, ingest through the client)
+- [ ] Remove `.photocull.json` writes, `SessionStore` flock retry loops, and the sidecar machinery nothing reads any more — 3b removed AppState's writes and its 1-second poll; what is left (`SessionStore.merge` for the finalize write-through, `ServerSync`/`DecisionSync`/`SyncClient`, `ImmichUpload`/`ImmichArchive`, `HeadlessCheck`'s sidecar read) is 3c
+- [x] Verify `scripts/check-all.sh --with-fixture-startup` and real-data isolation
 
 ## Slice 4 — `RemoteLibraryClient` (Home Server mode on Mac)
 - [ ] Implement `RemoteClientStore` (`~/Library/Caches/PhotoCull/remote/<mode>/client.db`: `spool_sessions`, `spool_files`, `outbox`, `cache_index`)
@@ -64,6 +64,14 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - [ ] Run full verification: `scripts/check-all.sh --with-fixture-startup`, pinned Linux Docker build, and real-data isolation check
 
 ## Log
+
+### 2026-12-11 (Slice 3b)
+- AppState runs on `LibraryClient` (docs/SLICE-3-PLAN.md, "3b: what landed"): the session list with the store's counts and crop rollup, the open session's photo list from the snapshot's display assets, one stamped `SessionChange` batch per decision/edit/undo, and one `changes()` subscription instead of the 1 s sidecar poll and the four `NotificationCenter` observers. Nothing in the window reads or writes a `.photocull.json` any more; the cursor moved to `AppDefaults`, keyed by library root + folder.
+- Mac Finalize on the store (3b's corrected order): `beginFinalize` claim → the shared `FinalizeStorePolicy.stillArriving` → the undecided count reported (undecided stays keep) → the sidecar written through from the store → `Finalize.run` with `beforeMoves` staging `immich_queue` rows from `FinalizePreparation.plannedArchiveNames` and `allMoved` committing finalized + staged→pending in one transaction; a refusal reopens, a failure that may have moved files holds the session `recovering`. Multi-session runs stay partial. `discardSession` drops a removed empty session's row; `sessions()` hides a session whose folder is gone.
+- Immich on the Mac is one `ImmichUploader` per library root, started by the entry point from the saved settings, kicked after a finalize commits rows; `ImmichUploads` keeps only the settings, the Keychain key and a legacy retry list. `prepareEdits`/`attachEdits`/`enqueue` are gone.
+- Tests: `PhotoCullTests --suite MacFinalize` (46 checks: archive/trash/dump, undecided-as-keep, Immich rows staged→pending with a suffixed name, still-arriving and stale-consent refusals, failure → recovering, discard), new app check `app-library` (20 checks: store writes, change stream, phone write, finalize sheet from the store), plus the reworked `navigation`, `finalize-operation` and fixture-startup checks (156 fixture checks, both candidates prepared and never launched).
+- Validation: `scripts/test.sh` PASS (1913 checks), `scripts/check-all.sh --with-fixture-startup` PASS, `swift build --build-system native --product PhotoCull` and `--product photocull-serve`, `find ~/Pictures/PhotoCull ~/.config/photocull -newer <marker>` empty.
+- Next: 3c — delete the sidecar writer and poll leftovers named in the plan, hide the dead home-server sync entry point, and update §6.
 
 ### 2026-12-09 (Slice 2 follow-ups)
 - `/api/health` reports `api: 2` (`HealthResponse`'s default) while the legacy `/api/sync` routes stay registered for the Mac's `SyncClient`, whose guard now accepts any `api >= 1` and still keys on `upload` for whether those routes exist. The PWA never gated on `api`; `HOME-SERVER.md` §7/§9 and `REMOTE-CULL.md` §health say `2`.

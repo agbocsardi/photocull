@@ -43,15 +43,22 @@ import PhotoCullCore
 enum FinalizeQueue {
     /// Stages this finalize's keeper rows as `staged`, replacing whatever an
     /// earlier run of the same session staged for the same files (§2.4 step 4).
-    /// Runs under the session lock and before any move, so it is also the point
-    /// where an unreadable source refuses the finalize.
-    static func stage(store: LibraryStore, sessionID: String, session: Session,
-                      pairs: [(stem: String, jpg: URL, raw: URL?)],
-                      orphanRAWs: [(stem: String, raw: URL)]) throws {
+    /// Runs from Finalize's `beforeMoves` hook - under the session lock, after
+    /// every refusal check and before any move - so it is also the point where
+    /// an unreadable source refuses the finalize.
+    ///
+    /// The archived name of each row comes from `preparation.plannedArchiveNames`,
+    /// the names this run planned: a colliding name is suffixed, and a row named
+    /// after the inbox file would point at a file the archive does not hold.
+    static func stage(store: LibraryStore, sessionID: String,
+                      preparation: FinalizePreparation) throws {
         try store.stageImmichRows(
             sessionID: sessionID,
-            entries: try entries(session: session, pairs: pairs, orphanRAWs: orphanRAWs),
-            plannedStems: Set(pairs.map(\.stem) + orphanRAWs.map(\.stem)))
+            entries: try entries(session: preparation.session,
+                                 pairs: preparation.jpgPairs,
+                                 orphanRAWs: preparation.orphanRAWs,
+                                 archiveNames: preparation.plannedArchiveNames),
+            plannedStems: Set(preparation.stems))
     }
 
     /// The transaction that ends the session: `finalizing` → `finalized`,
@@ -64,21 +71,28 @@ enum FinalizeQueue {
     /// file, each one as the file it will be.
     static func entries(session: Session,
                         pairs: [(stem: String, jpg: URL, raw: URL?)],
-                        orphanRAWs: [(stem: String, raw: URL)]) throws -> [ImmichQueueEntry] {
+                        orphanRAWs: [(stem: String, raw: URL)],
+                        archiveNames: [String: String] = [:]) throws -> [ImmichQueueEntry] {
+        // The name this run will give `source` in `archive/<date>/`: identical to
+        // the inbox name unless it collided. Without the map (a caller outside
+        // Finalize, such as the tests) the source name is the archived one.
+        func archived(_ source: URL) -> String {
+            archiveNames[source.lastPathComponent] ?? source.lastPathComponent
+        }
         var entries: [ImmichQueueEntry] = []
         for pair in pairs {
             // A reject is trashed, never queued; an undecided photo is refused
             // before this hook runs, so only `keep` is left.
             guard session.get(pair.stem) == .keep else { continue }
             entries.append(ImmichQueueEntry(
-                stem: pair.stem, kind: .jpg, archivePath: pair.jpg.lastPathComponent,
+                stem: pair.stem, kind: .jpg, archivePath: archived(pair.jpg),
                 captureMTime: try captureMTime(pair.jpg),
                 // A RAW-bearing keeper is archived as its edit already, so only
                 // a JPG-only keeper carries one.
                 editJSON: pair.raw == nil ? edit(in: session, stem: pair.stem)?.json : nil))
             if let raw = pair.raw {
                 entries.append(ImmichQueueEntry(
-                    stem: pair.stem, kind: .raw, archivePath: raw.lastPathComponent,
+                    stem: pair.stem, kind: .raw, archivePath: archived(raw),
                     captureMTime: try captureMTime(raw)))
             }
         }
@@ -87,7 +101,7 @@ enum FinalizeQueue {
         // check below is what keeps it out of the queue).
         for orphan in orphanRAWs where session.get(orphan.stem) == .keep {
             entries.append(ImmichQueueEntry(
-                stem: orphan.stem, kind: .raw, archivePath: orphan.raw.lastPathComponent,
+                stem: orphan.stem, kind: .raw, archivePath: archived(orphan.raw),
                 captureMTime: try captureMTime(orphan.raw)))
         }
         entries.sort { left, right in
