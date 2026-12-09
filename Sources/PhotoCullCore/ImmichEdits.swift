@@ -11,18 +11,22 @@ import Glibc
 // Finalize moves the originals, while the inbox sidecar still exists, into a
 // derived dot-folder outside the inbox, archive and dump:
 //
-//     Mac:    <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
-//     Server: <parent of inbox>/.photocull-edits/<date>/<STEM>-edit.jpg
+//     Mac: <parent of inbox>/.photocull-immich-renders/<date>/<STEM>-edit.jpg
 //
 // The render is what reaches Immich as that photo's JPG, under the archived
 // JPG's own name, so Immich gets one JPG per photo rather than a second edited
 // one. A keeper with a RAW is archived as this same render (`CORE-SPEC.md` §7):
 // the archive holds the edit, and the RAW its original pixels.
 //
-// Both dot-folders share the shape of `.photocull-previews/` and
-// `.photocull-incoming/`: they are never seen by Library, Ingest or Finalize,
-// and live in the already mode-gated library root, so a DEV run can only ever
+// The dot-folder shares the shape of `.photocull-previews/` and
+// `.photocull-incoming/`: it is never seen by Library, Ingest or Finalize, and
+// lives in the already mode-gated library root, so a DEV run can only ever
 // write inside the dev library. Nothing here touches the originals.
+//
+// `render` is also what `ImmichUploader` calls on demand for a JPG-only edited
+// keeper (`immich_queue.edit_json`, docs/ARCHITECTURE.md §5), into its own
+// disposable `immich-tmp/` — the unified hand-off needs no long-lived render
+// folder, and Finalize renders a RAW-backed keeper straight into the archive.
 
 public enum ImmichEdits {
     /// `<parent of inbox>/.photocull-immich-renders`.
@@ -35,8 +39,7 @@ public enum ImmichEdits {
         public var stem: String
         /// The inbox JPG the edit was made on.
         public var source: URL
-        /// `<cache>/<date>/<STEM>-edit.jpg`. `rekey` may rename it once
-        /// Finalize has archived the source under a suffixed name.
+        /// `<cache>/<date>/<STEM>-edit.jpg`.
         public var destination: URL
         public var crop: CropRect?
         public var tilt: Double
@@ -86,21 +89,16 @@ public enum ImmichEdits {
     // MARK: - What to render
 
     /// The keep/undecided photos in one session whose sidecar edit is not the
-    /// identity. The Mac rule treats `undecided` as a keeper, so only `reject`
-    /// is excluded; a RAW-only stem has no decodable source and is skipped.
-    ///
-    /// `destinationFolder` defaults to this cache's date folder (the Mac's
-    /// pre-Finalize renders, §10). The server's own Finalize passes its
-    /// `.photocull-edits/<date>/` so the render lands where the hand-off reads
-    /// and uploads from (§8/§9).
-    public static func plan(cfg: PCConfig, date: String,
-                            destinationFolder: URL? = nil) throws -> [Job] {
+    /// identity, rendered into this cache's date folder (the Mac's pre-Finalize
+    /// renders, §10). The Mac rule treats `undecided` as a keeper, so only
+    /// `reject` is excluded; a RAW-only stem has no decodable source and is
+    /// skipped.
+    public static func plan(cfg: PCConfig, date: String) throws -> [Job] {
         let folder = Library.inboxFolder(cfg: cfg, date: date)
         let session = try Session.load(folder: folder)
         let (pairs, _) = try FilePairs.scan(folder: folder, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
-        let cache = try destinationFolder ?? directory(cfg: cfg, date: date)
         return plan(session: session, jpgPairs: pairs.map { ($0.stem, $0.jpg) },
-                    date: date, destinationFolder: cache)
+                    date: date, destinationFolder: try directory(cfg: cfg, date: date))
     }
 
     /// True when `stem` is a non-rejected photo with a non-identity edit.
@@ -196,8 +194,8 @@ public enum ImmichEdits {
     /// Publishes renders staged by `stagingDirectory` into their live date
     /// folder under the archive name Finalize gave each source, and drops
     /// renders whose source was not archived. The staging folders are removed
-    /// either way. Like `rekey`, every job is attempted and failures are
-    /// reported together after their render was already removed.
+    /// either way. Every job is attempted and failures are reported together
+    /// after their render was already removed.
     public static func publish(_ jobs: [Job], archivedNames: [String: String]) throws {
         var failures: [String] = []
         let byStage = Dictionary(grouping: jobs, by: { $0.destination.deletingLastPathComponent() })
@@ -230,69 +228,6 @@ public enum ImmichEdits {
             try? live.removeEmptyChild(stage, requireVisible: false)
             if !failures.isEmpty { continue }
             _ = fsync(live.fd)
-        }
-        guard failures.isEmpty else { throw EditError.cannotName(failures.joined(separator: "; ")) }
-    }
-
-    /// Renames each render to the archive name its source was given, using
-    /// `FinalizeResult.archivedNames` for the date.
-    ///
-    /// Finalize suffixes a name that collides with an older archived file
-    /// (`IMG_0001.JPG` → `IMG_0001_2.JPG`). A render named for the inbox stem
-    /// would then be grouped with the older photo's originals on upload — its
-    /// capture date and `deviceAssetId` would describe the wrong photo. Keying
-    /// the render on the archive name instead keeps the edit with its own
-    /// capture. A render whose source was not archived is removed: an edit is
-    /// never attached to somebody else's group, and never sent alone.
-    ///
-    /// Every job is attempted; the failures are reported together, and each of
-    /// them had its render removed already, so a half-finished pass can never
-    /// leave an edit on a stem Finalize reused.
-    public static func rekey(_ jobs: [Job], archivedNames: [String: String]) throws {
-        var failures: [String] = []
-        // Group by directory and perform two-phase exclusive renames so
-        // rekeying `A-edit.jpg` -> `A_2-edit.jpg` can never overwrite
-        // `A_2-edit.jpg` before it is moved to `A_2_2-edit.jpg`.
-        let byFolder = Dictionary(grouping: jobs, by: { $0.destination.deletingLastPathComponent() })
-        for (folder, folderJobs) in byFolder {
-            let directory: FinalizeDirectory
-            do { directory = try FinalizeDirectory(folder) } catch {
-                failures.append("\(folder.path): \(error.localizedDescription)")
-                continue
-            }
-            struct Staged {
-                let job: Job
-                let tempName: String
-                let wanted: String
-            }
-            var staged: [Staged] = []
-            // Phase 1: remove unarchived renders; move renamed renders to unique temp names.
-            for job in folderJobs {
-                let renderName = job.destination.lastPathComponent
-                guard let archived = archivedNames[job.source.lastPathComponent] else {
-                    _ = try? directory.unlink(renderName)
-                    continue
-                }
-                let stem = URL(fileURLWithPath: archived).deletingPathExtension().lastPathComponent
-                let wanted = stem.uppercased() + "-edit.jpg"
-                guard wanted != renderName else { continue }
-                let tempName = ".rekey-\(UUID().uuidString).jpg"
-                if exclusiveRename(directory.fd, renderName, directory.fd, tempName) == 0 {
-                    staged.append(Staged(job: job, tempName: tempName, wanted: wanted))
-                } else {
-                    let reason = String(cString: strerror(errno))
-                    _ = try? directory.unlink(renderName)
-                    failures.append("\(renderName): \(folder.path)/\(renderName) → \(wanted): \(reason)")
-                }
-            }
-            // Phase 2: promote every staged temp render to its final archive stem exclusively.
-            for item in staged {
-                if exclusiveRename(directory.fd, item.tempName, directory.fd, item.wanted) != 0 {
-                    let reason = String(cString: strerror(errno))
-                    _ = try? directory.unlink(item.tempName)
-                    failures.append("\(item.job.destination.lastPathComponent): \(folder.path)/\(item.wanted): \(reason)")
-                }
-            }
         }
         guard failures.isEmpty else { throw EditError.cannotName(failures.joined(separator: "; ")) }
     }

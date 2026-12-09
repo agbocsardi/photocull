@@ -1,5 +1,6 @@
 import Foundation
 import PhotoCullCore
+import PhotoCullImmich
 import PhotoCullServer
 
 // CoreFinalizer.swift — the `/api/sessions/{id}/finalize` side of a host that
@@ -21,23 +22,31 @@ import PhotoCullServer
 // have moved files marks it `recovering` (the crash-recovery guard), and a
 // `recovering` session resumes only once that repair is really done.
 //
+// When an Immich target is configured (§5) the transaction that marks the
+// session `finalized` also writes its keepers into `immich_queue`, so the host's
+// one `ImmichUploader` has durable work the moment the finalize is recorded.
+//
 // Blocking file and database I/O throughout: the server awaits it from its own
 // tasks.
 
 public struct CoreFinalizer: SessionFinalizer {
     public let cfg: PCConfig
-    /// True when a §9 Immich hand-off is configured: it uploads this date's
-    /// rendered edits after the finalize, so the server renders them itself
-    /// (from the authoritative sidecar) and they must survive the cleanup.
-    private let keepsEditsForImmich: Bool
-    /// Where a skipped render or archive-edit fallback is reported. Renders are
-    /// derived data, so a failure is logged and the finalize goes on (§8).
+    /// True when an Immich target is configured (§5): the keepers this finalize
+    /// archives are written to `immich_queue` in the same transaction that marks
+    /// the session `finalized`. Without a target nothing is queued.
+    private let immichConfigured: Bool
+    /// Live-sync notifications (§3.1); nil in a host without one.
+    private let events: CullEventBus?
+    /// Where a skipped queue entry or archive-edit fallback is reported. Renders
+    /// are derived data, so a failure is logged and the finalize goes on (§8).
     private let log: @Sendable (String) -> Void
 
-    public init(cfg: PCConfig, keepsEditsForImmich: Bool = false,
+    public init(cfg: PCConfig, immichConfigured: Bool = false,
+                events: CullEventBus? = nil,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.cfg = cfg
-        self.keepsEditsForImmich = keepsEditsForImmich
+        self.immichConfigured = immichConfigured
+        self.events = events
         self.log = log
     }
 
@@ -123,11 +132,15 @@ public struct CoreFinalizer: SessionFinalizer {
         // (still only fields whose store stamp is at least the sidecar's, so no
         // Mac edit is overwritten and no stamp is lowered), through the same
         // pinned, no-follow folder Finalize will open.
-        // Rendering runs inside `run`'s `beforeMoves` hook — under the session
-        // lock, after every refusal check (locked, undecided, still-arriving,
-        // collision) has passed, from the exact locked sidecar and scanned
-        // pairs, and before any photo moves.
-        var rendered: EditRenderPlan?
+        // The §8 policy runs inside `run`'s `beforeMoves` hook — under the
+        // session lock, after every refusal check (locked, undecided,
+        // still-arriving, collision) has passed, and before any photo moves.
+        // RAW-backed edited keepers are rendered there by Finalize itself.
+        //
+        // `keeperSession` is that exact snapshot: the queue rows are built from
+        // the sidecar Finalize moved on, not from a second read that a racing
+        // edit could have changed.
+        var keeperSession: Session?
         // Set by `run`'s `beforeMoves` hook: from that point the session lock is
         // held and every refusal check has passed, so a failure now may have
         // moved a file. An ENOENT before it means the folder (or a source) went
@@ -141,11 +154,9 @@ public struct CoreFinalizer: SessionFinalizer {
             result = try ServerFinalize.run(
                 cfg: cfg,
                 date: date,
-                beforeMoves: { session, jpgPairs in
+                beforeMoves: { session, _ in
                     movesMayHaveStarted = true
-                    if keepsEditsForImmich {
-                        rendered = renderEdits(session: session, jpgPairs: jpgPairs, date: date)
-                    }
+                    keeperSession = session
                 },
                 log: log)
         } catch let error as ServerFinalizeRefusal {
@@ -194,12 +205,15 @@ public struct CoreFinalizer: SessionFinalizer {
         // Every file moved: commit the final row before anything derived is
         // dropped, so a failure here leaves a `finalizing` session that still
         // knows its folder rather than one that looks open again.
+        //
+        // §2.4 step 4: the keeper rows of `immich_queue` are written by this same
+        // transaction, so a finalized session can never have a half-built queue.
+        let entries = immichConfigured
+            ? immichEntries(date: date, session: keeperSession, archivedNames: result.archivedNames)
+            : []
         let finalized: SessionRecord
         do {
-            // The §9 Immich queue switch is a later slice: the file-based
-            // hand-off keeps enqueueing the date after this returns, so the
-            // store's own queue rows are left empty.
-            finalized = try store.finalize(sessionID: sessionID, immich: [])
+            finalized = try store.finalize(sessionID: sessionID, immich: entries)
         } catch {
             markRecovering(store, sessionID: sessionID)
             throw CullBackendError.scrubbedFailure(
@@ -210,13 +224,13 @@ public struct CoreFinalizer: SessionFinalizer {
         // The photos are gone from the inbox and the durable §7 marker is
         // already written: `ServerFinalize` records it as soon as the last photo
         // has moved, before the session folder and its sidecar are removed.
-        // Only now is the server's render set final: prune stems that no longer
-        // carry an edit and key the surviving renders on the archive names
-        // Finalize gave each source.
-        if keepsEditsForImmich, let rendered {
-            finishEdits(rendered, date: date, archivedNames: result.archivedNames)
-        }
         dropDerivedData(date: date)
+        // §3.1: the session is out of every list now, and the uploader has fresh
+        // rows to drain.
+        events?.publish(.sessionFinalized(id: finalized.id))
+        if !entries.isEmpty, let counts = try? store.immichQueueCounts() {
+            events?.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
+        }
         return SessionSummary(id: finalized.id, date: date,
                               status: finalized.status.rawValue, rev: finalized.rev,
                               total: result.total, keep: result.keep,
@@ -487,92 +501,87 @@ public struct CoreFinalizer: SessionFinalizer {
         }
     }
 
-    // MARK: - Edited keepers (§8/§9)
+    // MARK: - The Immich queue (§5)
 
-    private struct EditRenderPlan {
-        /// Renders present on disk to key on `archivedNames`: everything this
-        /// finalize rendered.
-        var rekeyJobs: [ImmichEdits.Job]
-        /// Filenames expected for edited keepers in `.photocull-edits/<date>/`.
-        /// Any other file (cleared edit, rejected photo) is pruned once the
-        /// moves finish.
-        var keepingNames: Set<String>
-    }
-
-    /// Renders every edited keeper this date finalizes, straight into the folder
-    /// the §9 hand-off uploads from, so nothing has to be copied there later.
-    /// Runs under the session lock from the locked sidecar snapshot. A failed
-    /// render is reported and skipped: that keeper's original uploads without
-    /// an edit.
-    private func renderEdits(session: Session, jpgPairs: [(stem: String, jpg: URL)], date: String) -> EditRenderPlan? {
-        guard SyncStore.validDate(date) else {
-            log("immich edits: \(date): not a dated session folder; no edited keepers rendered")
-            return nil
+    /// The `immich_queue` rows of a just-finalized session: exactly the keeper
+    /// files Finalize archived, each one as the file it really is.
+    ///
+    /// - A keeper **with a RAW** is archived as its rendered edit already
+    ///   (docs/CORE-SPEC.md §7), so its archived JPG and its RAW are plain rows —
+    ///   the uploader sends both as they are.
+    /// - A **JPG-only** edited keeper keeps the uncropped original in the archive
+    ///   and carries the edit on its row (`edit_json`): the uploader renders it
+    ///   on demand with `image-core` (§5) under the archived JPG's own name, so
+    ///   Immich receives one JPG per photo.
+    /// - `trash/` is never read: a reject is not in `archivedNames` at all.
+    ///
+    /// `archivedNames` is what Finalize actually moved (inbox name → name in
+    /// `archive/<folder>/`), so no row can name a file that is not there.
+    /// `capture_mtime` is that archived file's modification time — the legacy
+    /// hand-off's `fileCreatedAt` for the same file, because Finalize keeps the
+    /// source's time on an archived edit too — and the uploader takes Immich's
+    /// `fileModifiedAt` from the file itself.
+    private func immichEntries(date: String, session: Session?,
+                               archivedNames: [String: String]) -> [ImmichQueueEntry] {
+        let archive = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive))
+            .appendingPathComponent(date, isDirectory: true)
+        let jpgExts = cfg.jpgExtSet
+        let rawExts = cfg.rawExtSet
+        let stems = archivedNames.values.compactMap { name -> (name: String, stem: String, kind: ImmichQueueEntry.Kind)? in
+            let ext = (name as NSString).pathExtension.uppercased()
+            let kind: ImmichQueueEntry.Kind
+            if jpgExts.contains(ext) { kind = .jpg } else if rawExts.contains(ext) { kind = .raw } else { return nil }
+            return (name, (name as NSString).deletingPathExtension.uppercased(), kind)
         }
-        do {
-            // Check whether anything needs a render before creating the folder.
-            guard jpgPairs.contains(where: { ImmichEdits.isEdited(session: session, stem: $0.stem) }) else {
-                return EditRenderPlan(rekeyJobs: [], keepingNames: [])
+        let withRAW = Set(stems.filter { $0.kind == .raw }.map(\.stem))
+        // The order §9 promises: by stem, a photo's JPG before its RAW, then by
+        // name. The queue carries no order of its own, so insert order is it.
+        let ordered = stems.sorted { left, right in
+            if left.stem != right.stem {
+                return left.stem.utf8.lexicographicallyPrecedes(right.stem.utf8)
             }
-            let folder = try SyncStore.prepareEditsDirectory(cfg: cfg, date: date)
-            let jobs = ImmichEdits.plan(session: session, jpgPairs: jpgPairs, date: date,
-                                        destinationFolder: folder)
-            var rekeyJobs: [ImmichEdits.Job] = []
-            var keepingNames = Set<String>()
-            for job in jobs {
-                let fileName = job.destination.lastPathComponent
-                guard fileName.utf8.count <= 255 else {
-                    log("immich edits: \(date): skipping \(job.stem): render name exceeds 255 bytes")
-                    continue
-                }
-                do {
-                    try ImmichEdits.render(job)
-                    // Only a fresh render is kept: a failed one must not leave
-                    // an older `-edit.jpg` for the Immich queue to upload.
-                    keepingNames.insert(fileName)
-                    rekeyJobs.append(job)
-                } catch {
-                    log("immich edits: \(date): could not render \(job.stem): "
-                        + "\(error.localizedDescription) — its original uploads without an edit")
-                }
+            if left.kind != right.kind { return left.kind == .jpg }
+            return left.name.utf8.lexicographicallyPrecedes(right.name.utf8)
+        }
+        var entries: [ImmichQueueEntry] = []
+        for item in ordered {
+            let archived = archive.appendingPathComponent(item.name)
+            let stamp: Date
+            switch ImmichSourceProbe.inspect(archived) {
+            case .readable(let modified):
+                stamp = modified
+            case .transient, .permanent:
+                // The file was just moved here; a row the uploader can never
+                // read would only become a permanent failure. Say so and go on.
+                log("immich: archive/\(date)/\(item.name) cannot be read; not queued")
+                continue
             }
-            return EditRenderPlan(rekeyJobs: rekeyJobs, keepingNames: keepingNames)
-        } catch {
-            log("immich edits: \(date): could not prepare the renders: \(error.localizedDescription)")
-            return nil
+            var editJSON: String?
+            if item.kind == .jpg, !withRAW.contains(item.stem), let session,
+               ImmichEdits.isEdited(session: session, stem: item.stem) {
+                // The same normalisation Finalize and the Mac apply: a tilt
+                // below 0.05° is cleared and quarter turns wrap to 0..3.
+                let rawTilt = session.tilt(for: item.stem)
+                let tilt = rawTilt.isFinite ? min(max(rawTilt, -45), 45) : 0
+                editJSON = ImmichEdit(crop: session.crop(for: item.stem),
+                                      tilt: abs(tilt) < 0.05 ? 0 : tilt,
+                                      quarterTurns: ((session.quarterTurns(for: item.stem) % 4) + 4) % 4).json
+            }
+            entries.append(ImmichQueueEntry(
+                stem: item.stem, kind: item.kind, archivePath: item.name,
+                captureMTime: Int64((stamp.timeIntervalSince1970 * 1000).rounded()),
+                editJSON: editJSON))
         }
-    }
-
-    /// After a successful finalize: drop renders for stems that no longer carry
-    /// an edit (using pinned descriptors, never path-based recursive removal),
-    /// then key the surviving renders on the archive names Finalize reported. A
-    /// render whose source was not archived is removed by `rekey` — an edit is
-    /// never attached to another photo's group.
-    private func finishEdits(_ plan: EditRenderPlan, date: String,
-                             archivedNames: [String: String]) {
-        do {
-            try SyncStore.pruneEdits(cfg: cfg, date: date, keeping: plan.keepingNames)
-        } catch {
-            log("immich edits: \(date): could not prune stale renders: \(error.localizedDescription)")
-        }
-        guard !plan.rekeyJobs.isEmpty else { return }
-        do {
-            try ImmichEdits.rekey(plan.rekeyJobs, archivedNames: archivedNames)
-        } catch {
-            log("immich edits: \(date): \(error.localizedDescription)")
-        }
+        return entries
     }
 
     /// Nothing derived survives a finalized date: this date's upload staging
     /// (§7: manifest, partials, receipts) and its preview cache are disposable.
-    /// The rendered edited keepers are the exception while a §9 hand-off is
-    /// configured — it uploads them with the archived originals, then deletes
-    /// them — so a host without a hand-off deletes them here. Best effort: a
-    /// leftover folder is inert, and the host never fails a finalize that
-    /// already moved the photos for it.
+    /// The archive itself is the keepers' only copy and is never touched. Best
+    /// effort: a leftover folder is inert, and the host never fails a finalize
+    /// that already moved the photos for it.
     private func dropDerivedData(date: String) {
         try? SyncStore.removeIncoming(cfg: cfg, date: date)
         try? PreviewStore.remove(cfg: cfg, date: date)
-        if !keepsEditsForImmich { try? SyncStore.removeEdits(cfg: cfg, date: date) }
     }
 }

@@ -103,13 +103,18 @@ public struct LibraryCullBackend: CullBackend {
     /// where sessions' folders live. It is not assumed to be named `inbox` — the
     /// owner sets that path, so the host reads the folders PhotoCull itself reads.
     public let inboxURL: URL
+    /// Live-sync notifications (§3.1); nil in a host without one.
+    private let events: CullEventBus?
 
     /// - Parameters:
     ///   - hostName: shown by `GET /api/health`.
     ///   - cfg: the mode-gated configuration whose `inbox` names the library.
-    public init(cfg: PCConfig, hostName: String) {
+    ///   - events: the host's bus, notified after a write commits so a connected
+    ///     client sees the new `rev` instead of polling for it.
+    public init(cfg: PCConfig, hostName: String, events: CullEventBus? = nil) {
         self.cfg = cfg
         self.hostName = hostName
+        self.events = events
         let inbox = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox))
         self.inboxURL = inbox
         self.rootURL = inbox.deletingLastPathComponent()
@@ -268,6 +273,10 @@ public struct LibraryCullBackend: CullBackend {
             throw CullBackendError.scrubbedFailure("could not save session \(id): \(error.localizedDescription)",
                                                    cfg: cfg)
         }
+        // §3.1: the write is committed, so tell connected clients the session's
+        // new revision. A listener compares it with what it holds and refetches
+        // only when it is behind.
+        events?.publish(.sessionUpdated(id: record.id, rev: record.rev))
         return try wireDetail(store, id: record.id)
     }
 

@@ -502,7 +502,12 @@ public final class LibraryStore {
                             :edit, 'pending', 0, 0)
                     """)
                 try insert.bindText(sessionID, named: ":session")
-                try insert.bindText(current.date, named: ":date")
+                // The row names the archive folder Finalize archived into, which
+                // is the session's own folder, not its display date: a v2 upload
+                // session's folder is named after its id (the finalize route keys
+                // every file on the folder name), so `archive/<date>/<path>` has
+                // to be built from that name to find the file.
+                try insert.bindText(current.folderName, named: ":date")
                 try insert.bindText(entry.stem.uppercased(), named: ":stem")
                 try insert.bindText(entry.kind.rawValue, named: ":kind")
                 try insert.bindText(entry.archivePath, named: ":path")

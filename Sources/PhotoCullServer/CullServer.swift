@@ -58,7 +58,9 @@ public actor CullServer {
                       backend: some CullBackend,
                       sync: (any SyncReceiver)? = nil,
                       upload: (any UploadReceiver)? = nil,
-                      finalize: (any SessionFinalizer)? = nil) async throws {
+                      finalize: (any SessionFinalizer)? = nil,
+                      events: CullEventBus? = nil,
+                      immich: (any ImmichQueueHost)? = nil) async throws {
         guard self.running == nil, !self.starting else { throw CullServerError.alreadyRunning }
         guard !token.isEmpty else { throw CullServerError.emptyToken }
         self.starting = true
@@ -70,6 +72,7 @@ public actor CullServer {
         let application = Self.makeApplication(host: host, port: port, token: token,
                                                staticRoot: staticRoot, backend: backend,
                                                sync: sync, upload: upload, finalize: finalize,
+                                               events: events, immich: immich,
                                                signal: signal, logger: logger)
         let group = ServiceGroup(services: [application], logger: logger)
         let task = Task {
@@ -111,6 +114,8 @@ extension CullServer {
                                         sync: (any SyncReceiver)?,
                                         upload: (any UploadReceiver)?,
                                         finalize: (any SessionFinalizer)?,
+                                        events: CullEventBus?,
+                                        immich: (any ImmichQueueHost)?,
                                         signal: StartupSignal,
                                         logger: Logger) -> Application<RouterResponder<BasicRequestContext>> {
         let router = Router<BasicRequestContext>()
@@ -122,7 +127,7 @@ extension CullServer {
         // `upload` is true when this host accepts a client's library at all:
         // the legacy `/api/sync` routes or the v2 `/api/uploads` ones.
         addRoutes(to: router, backend: backend, upload: sync != nil || upload != nil,
-                  finalize: finalize)
+                  finalize: finalize, events: events, immich: immich)
         if let sync {
             addSyncRoutes(to: router, sync: sync)
         }
@@ -141,13 +146,18 @@ extension CullServer {
     }
 
     private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend,
-                                  upload: Bool, finalize: (any SessionFinalizer)?) {
+                                  upload: Bool, finalize: (any SessionFinalizer)?,
+                                  events: CullEventBus?, immich: (any ImmichQueueHost)?) {
         router.get("api/health") { _, _ in
-            // §9: only a host with the Immich hand-off answers with the field.
-            // §8: only a host with the finalize route says so (`finalize: true`).
-            let immich = await finalize?.immichHealth()
+            // §3.1: only a host with a configured Immich target answers with the
+            // queue's depth. §8: only a host with the finalize route says so
+            // (`finalize: true`).
+            var queue: ImmichHealth?
+            if let immich, let status = try? await immich.immichStatus() {
+                queue = ImmichHealth(pending: status.pending, failed: status.failed)
+            }
             return try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
-                                                   upload: upload, immich: immich,
+                                                   upload: upload, immich: queue,
                                                    finalize: finalize == nil ? nil : true))
         }
 
@@ -197,6 +207,72 @@ extension CullServer {
                 return try jsonResponse(try await finalize.finalize(sessionID: id))
             }
         }
+
+        // §3.1: the live-sync stream. Registered on both hosts — the Mac's
+        // embedded one publishes from the same backends — and only when the host
+        // has a bus, so a bare server has no route here.
+        if let events {
+            router.get("api/events") { _, _ in
+                eventStream(events)
+            }
+        }
+
+        // §3.1/§5: the Immich queue's depth, its failed rows and a retry, for a
+        // host that uploads at all. Without one these paths 404.
+        if let immich {
+            router.get("api/immich/status") { _, _ in
+                try jsonResponse(try await immich.immichStatus())
+            }
+
+            router.post("api/immich/retry") { _, _ in
+                let requeued = try await immich.retryFailedImmich()
+                let status = try await immich.immichStatus()
+                return try jsonResponse(ImmichRetryResponse(requeued: requeued,
+                                                           pending: status.pending,
+                                                           failed: status.failed))
+            }
+        }
+    }
+
+    /// `GET /api/events`: one SSE response whose body is this client's own event
+    /// stream plus a comment heartbeat. Leaving the loop (a disconnected client,
+    /// a shutdown) drops the subscription, so the bus never accumulates dead
+    /// connections.
+    private static func eventStream(_ bus: CullEventBus) -> Response {
+        /// Comment frames tell a client (and anything in between) that the
+        /// stream is alive while nothing happens.
+        let heartbeatSeconds: Int64 = 15
+        let (stream, continuation) = AsyncStream<ByteBuffer>.makeStream(
+            bufferingPolicy: .bufferingNewest(256))
+        let events = bus.subscribe()
+        let producer = Task.detached {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await event in events {
+                        continuation.yield(ByteBuffer(string: event.frame))
+                    }
+                }
+                group.addTask {
+                    while !Task.isCancelled {
+                        do {
+                            try await Task.sleep(nanoseconds: UInt64(heartbeatSeconds) * 1_000_000_000)
+                        } catch {
+                            return
+                        }
+                        continuation.yield(ByteBuffer(string: ": heartbeat\n\n"))
+                    }
+                }
+                await group.next()
+                group.cancelAll()
+            }
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in producer.cancel() }
+        var headers = HTTPFields()
+        headers[.contentType] = "text/event-stream"
+        headers[.cacheControl] = "no-store"
+        headers[.connection] = "keep-alive"
+        return Response(status: .ok, headers: headers, body: .init(asyncSequence: stream))
     }
 
     /// One JPEG response with the shared cache contract: a quoted `ETag`,

@@ -6,6 +6,7 @@ import Glibc
 #endif
 import PhotoCullCore
 import PhotoCullImmich
+import PhotoCullServer
 
 // ImmichUploader.swift — the one post-Finalize Immich uploader
 // (docs/ARCHITECTURE.md §5).
@@ -72,13 +73,15 @@ extension ImmichClient: ImmichAssetSender {}
 /// clamped, and text that is not an edit at all is `nil` — because an
 /// unreadable edit must cost at most the edit, never the photo.
 public struct ImmichEdit: Codable, Sendable, Equatable {
-    public var crop: CropRect?
+    /// `PhotoCullCore.CropRect`: `PhotoCullServer` has a wire twin of the same
+    /// name, and the stored edit is the culling model's.
+    public var crop: PhotoCullCore.CropRect?
     /// Degrees, -45..45 (the culling UI's quarter-degree grid).
     public var tilt: Double
     /// Quarter turns, 0..3.
     public var quarterTurns: Int
 
-    public init(crop: CropRect? = nil, tilt: Double = 0, quarterTurns: Int = 0) {
+    public init(crop: PhotoCullCore.CropRect? = nil, tilt: Double = 0, quarterTurns: Int = 0) {
         self.crop = crop
         self.tilt = tilt
         self.quarterTurns = quarterTurns
@@ -181,6 +184,9 @@ public actor ImmichUploader {
     /// The clock every settle reads: the backoff starts when the failure
     /// happened, not when the row was read. Injectable so tests can move it.
     private let clock: @Sendable () -> Int64
+    /// Live-sync notifications (§3.1): the queue's depth after every settle.
+    /// nil in a host with no bus.
+    private let events: CullEventBus?
     private let log: @Sendable (String) -> Void
     private var worker: Task<Void, Never>?
     /// True while a pass runs. The actor is reentrant across the upload's
@@ -201,12 +207,14 @@ public actor ImmichUploader {
     ///   - mode: the host's measured library mode, so the fixture and loopback
     ///     gates are decided on what the process actually is.
     ///   - clock: the wall clock, in Unix ms; tests pass a movable one.
+    ///   - events: the host's live-sync bus, notified after every settle.
     ///
     /// Throws `Refusal.alreadyRunning` when another uploader holds the root.
     public init(root: URL, origin: URL, apiKey: String = "",
                 sender: (any ImmichAssetSender)? = nil,
                 mode: LibraryMode = LibraryMode.current,
                 clock: @escaping @Sendable () -> Int64 = { LibraryStore.nowMilliseconds() },
+                events: CullEventBus? = nil,
                 log: @escaping @Sendable (String) -> Void = { _ in }) throws {
         if mode == .fixture { throw Refusal.fixture }
         if mode != .real, !ImmichOrigin.isLoopback(origin.host) {
@@ -232,6 +240,7 @@ public actor ImmichUploader {
         self.archiveRoot = root.appendingPathComponent("archive", isDirectory: true)
         self.store = try LibraryStore(root: root)
         self.clock = clock
+        self.events = events
         self.log = scrubLog
         self.sender = sender ?? ImmichClient(baseURL: origin, apiKey: apiKey,
                                              spoolDirectory: work)
@@ -379,6 +388,7 @@ public actor ImmichUploader {
                 guard let attempt = try store.scheduleImmichRetry(
                     id: row.id, lastError: "cannot render the edit: \(reason)", now: clock())
                 else { return .unsettled }
+                publishQueueDepth()
                 guard renderFailures[row.id, default: 0] >= Self.renderFallbackAttempts else {
                     let seconds = max(0, attempt.nextRetryAt - clock()) / 1000
                     log("immich: \(label): retrying in \(seconds)s to render the edit: \(reason)")
@@ -409,6 +419,7 @@ public actor ImmichUploader {
             return .unsettled
         }
         log("immich: uploaded \(label)")
+        publishQueueDepth()
         return .uploaded
     }
 
@@ -420,6 +431,7 @@ public actor ImmichUploader {
             return .unsettled
         }
         log("immich: \(row.stem): skipped for good: \(reason)")
+        publishQueueDepth()
         return .failed
     }
 
@@ -435,7 +447,16 @@ public actor ImmichUploader {
         }
         let seconds = max(0, attempt.nextRetryAt - now) / 1000
         log("immich: \(row.stem): retrying in \(seconds)s: \(reason)")
+        publishQueueDepth()
         return .retrying
+    }
+
+    /// §3.1: `immich_updated` after a row settled, so a connected UI sees the
+    /// queue drain without polling. Best effort — a count read that fails only
+    /// costs the notification.
+    private func publishQueueDepth() {
+        guard let events, let counts = try? store.immichQueueCounts() else { return }
+        events.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
     }
 
     // MARK: - Rendering
@@ -463,12 +484,38 @@ public actor ImmichUploader {
 
     /// Requeues every failed row — the API's "retry failed uploads" — and
     /// returns how many are pending again. They are due by this actor's own
-    /// clock, like every other queue write it makes.
+    /// clock, like every other queue write it makes, so the worker's next pass
+    /// (at most one poll interval away) uploads them; nothing here starts a pass
+    /// of its own, which would race that loop.
     @discardableResult
     public func retryFailed() throws -> Int {
         let count = try store.retryFailedImmichRows(now: clock())
-        if count > 0 { log("immich: requeued \(count) failed upload(s)") }
+        if count > 0 {
+            log("immich: requeued \(count) failed upload(s)")
+            publishQueueDepth()
+        }
         return count
+    }
+
+    // MARK: - The API's view of the queue (§3.1)
+
+    /// `GET /api/immich/status`: pending/done/failed counts plus the failed rows,
+    /// so an owner can see why a photo never arrived without SSHing into the host.
+    public func immichStatus() async throws -> ImmichStatusResponse {
+        let counts = try status()
+        let failed = try store.immichFailedRows(limit: ImmichStatusResponse.failedItemLimit)
+        return ImmichStatusResponse(pending: Int(counts.pending), done: Int(counts.done),
+                                    failed: Int(counts.failed),
+                                    items: failed.map {
+                                        ImmichFailedItem(stem: $0.stem, date: $0.date,
+                                                         lastError: $0.lastError)
+                                    })
+    }
+
+    /// `POST /api/immich/retry`: requeue every failed row, through this uploader
+    /// so the retry is really attempted.
+    public func retryFailedImmich() async throws -> Int {
+        try retryFailed()
     }
 
     // MARK: - Helpers
@@ -513,6 +560,10 @@ public actor ImmichUploader {
         return ImmichSecret.scrub(text, secret: secret)
     }
 }
+
+// MARK: - The API's queue
+
+extension ImmichUploader: ImmichQueueHost {}
 
 // MARK: - One uploader per library root
 

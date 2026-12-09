@@ -4,15 +4,70 @@ import Foundation
 // Field names, value ranges and null-ness are part of that contract: do not
 // rename a property without changing the contract and the PWA together.
 
-/// Immich hand-off queue depth for `GET /api/health` (docs/REMOTE-CULL.md §3).
-/// Present only on a host with the §9 hand-off configured.
+/// Immich queue depth for `GET /api/health` (docs/ARCHITECTURE.md §3.1, §5).
+/// Present only on a host with a configured Immich target.
 public struct ImmichHealth: Codable, Sendable, Equatable {
-    /// Dates queued and still to upload.
+    /// Files still to upload.
     public var pending: Int
-    /// Dates dropped because retrying cannot help (their reason is on disk).
+    /// Files given up on for good (each retryable from `POST /api/immich/retry`).
     public var failed: Int
 
     public init(pending: Int, failed: Int) {
+        self.pending = pending
+        self.failed = failed
+    }
+}
+
+/// One `failed` file in the Immich queue (`GET /api/immich/status`).
+public struct ImmichFailedItem: Codable, Sendable, Equatable {
+    /// UPPERCASED photo stem: the queue row's id for that photo's file.
+    public var stem: String
+    /// The archive folder the file was queued from.
+    public var date: String
+    /// Why it was given up on, already scrubbed of the API key.
+    public var lastError: String?
+
+    public init(stem: String, date: String, lastError: String?) {
+        self.stem = stem
+        self.date = date
+        self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case stem, date
+        case lastError = "last_error"
+    }
+}
+
+/// Body of `GET /api/immich/status` (docs/ARCHITECTURE.md §3.1, §5): the queue's
+/// depth plus the rows that failed, so an owner can see why without SSHing in.
+public struct ImmichStatusResponse: Codable, Sendable, Equatable {
+    public var pending: Int
+    public var done: Int
+    public var failed: Int
+    /// The `failed` rows (oldest first), at most `ImmichStatusResponse.failedItemLimit`.
+    public var items: [ImmichFailedItem]
+
+    /// A status body is a diagnostic, not an archive of every failure.
+    public static let failedItemLimit = 200
+
+    public init(pending: Int, done: Int, failed: Int, items: [ImmichFailedItem]) {
+        self.pending = pending
+        self.done = done
+        self.failed = failed
+        self.items = items
+    }
+}
+
+/// Body of `POST /api/immich/retry`: how many failed rows were requeued, and the
+/// queue's depth afterwards.
+public struct ImmichRetryResponse: Codable, Sendable, Equatable {
+    public var requeued: Int
+    public var pending: Int
+    public var failed: Int
+
+    public init(requeued: Int, pending: Int, failed: Int) {
+        self.requeued = requeued
         self.pending = pending
         self.failed = failed
     }

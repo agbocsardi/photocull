@@ -49,8 +49,14 @@ let allRunners: [(String, () throws -> Void)] = {
     // The finalize route on that store: claim, store-authoritative sidecar,
     // finalized commit, and the reopen/recovering responses to a refusal.
     runners.append(("CoreFinalizer", suiteCoreFinalizer))
+    // Finalize's Immich queue rows: the keepers it archived, in the same
+    // transaction that finalizes the session (Slice 2e).
+    runners.append(("FinalizeImmichQueue", suiteFinalizeImmichQueue))
     // The v2 upload routes end to end: real CullServer on loopback, temp library.
     runners.append(("UploadRoutes", suiteUploadRoutes))
+    // The Immich queue and live-sync routes, on a host assembled like
+    // photocull-serve's (Slice 2e).
+    runners.append(("ImmichRoutes", suiteImmichRoutes))
     return runners
 }()
 

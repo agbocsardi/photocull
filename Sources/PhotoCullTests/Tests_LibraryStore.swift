@@ -200,7 +200,11 @@ func suiteLibraryStore() throws {
         let queue = try store.immichQueue(sessionID: "s")
         checkEqual(queue.count, 2, "both keepers are queued in the same transaction")
         checkEqual(queue.first?.status, .pending, "queued keepers are pending")
-        checkEqual(queue.first?.date, "2026-12-09", "queue rows carry the session date")
+        // The row names the archive folder the uploader resolves its file
+        // against — the session's folder, not its display date: a v2 upload
+        // session's folder is named after its id.
+        checkEqual(queue.first?.date, "2026-12-09_a",
+                   "queue rows carry the session folder the archive lives in")
         checkEqual(queue.first?.attempts, 0, "queue rows start with zero attempts")
         checkEqual(queue.map(\.stem), ["A", "B"], "queue rows are listed in insert order")
 

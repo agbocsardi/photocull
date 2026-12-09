@@ -243,6 +243,24 @@ extension LibraryStore {
         }
     }
 
+    /// Every `failed` row, oldest first (`GET /api/immich/status`): what the
+    /// queue gave up on and why, so an owner can see it from the UI. Read-only,
+    /// and a status body is a diagnostic, not an archive of every failure.
+    public func immichFailedRows(limit: Int = 200) throws -> [ImmichQueueRecord] {
+        try withDatabase { db in
+            let statement = try db.prepare("""
+                SELECT id FROM immich_queue WHERE status = 'failed'
+                ORDER BY date, stem, id LIMIT :limit
+                """)
+            try statement.bindInt64(Int64(max(0, limit)), named: ":limit")
+            var ids: [Int64] = []
+            while try statement.step() == .row {
+                if let id = statement.int64(at: 0) { ids.append(id) }
+            }
+            return ids.compactMap { try? immichRow(db, id: $0) }
+        }
+    }
+
     // MARK: - Row helpers
 
     /// One queue row by id. The column list and the mapping match

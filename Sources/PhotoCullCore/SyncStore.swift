@@ -139,11 +139,6 @@ public enum SyncError: Error, Equatable, CustomStringConvertible {
 public enum SyncStore {
     /// `<parent of inbox>/.photocull-incoming`.
     public static let folderName = ".photocull-incoming"
-    /// `<parent of inbox>/.photocull-edits` — the edited keepers a server
-    /// Finalize renders for its Immich hand-off (§8, §9). Outside the inbox,
-    /// like the preview cache: session folders keep holding only photos and the
-    /// sidecar.
-    public static let editsFolderName = ".photocull-edits"
     /// `<parent of inbox>/.photocull-finalized` — one marker file per date a
     /// server-side Finalize moved (§8). Durable, so the Mac's next upload pass
     /// cannot recreate the session that was finalized.
@@ -157,7 +152,12 @@ public enum SyncStore {
     /// component (`<STEM>-edit.jpg`), so a stem that fits is never a name that
     /// fails on the host. A longer stem still syncs its originals; only its
     /// derived edit cannot be rendered.
+    static let editSuffix = "-edit.jpg"
     public static let maxEditStemBytes = 255 - editSuffix.utf8.count
+
+    /// The render's file name for `stem` (`ImmichEdits.remove` drops it).
+    static func editName(_ stem: String) -> String { stem.uppercased() + editSuffix }
+
     /// Largest manifest body.
     public static let maxManifestBytes = 8 << 20
     public static let maxPhotos = 20_000
@@ -1009,190 +1009,6 @@ public enum SyncStore {
             throw error
         } catch {
             throw SyncError.failure("cannot store preview: \(error)")
-        }
-    }
-
-    // MARK: - Rendered edited keepers
-
-    /// One stem's server-rendered edited keeper as this host holds it (§9).
-    public struct SyncEdit: Sendable, Equatable {
-        public var stem: String
-        public var url: URL
-
-        public init(stem: String, url: URL) {
-            self.stem = stem; self.url = url
-        }
-    }
-
-    /// `<parent of inbox>/.photocull-edits` — never inside the inbox.
-    public static func editsRoot(cfg: PCConfig) throws -> URL {
-        URL(fileURLWithPath: try incomingRoot(cfg: cfg).deletingLastPathComponent().path)
-            .appendingPathComponent(editsFolderName)
-    }
-
-    /// The render's suffix, appended to the stem (`maxEditStemBytes`).
-    static let editSuffix = "-edit.jpg"
-
-    /// The render's file name for `stem`. Renders are named for the inbox stem,
-    /// like the Mac's own cache, so a collision-suffixed archive name (§10) can
-    /// never attach an edit to another photo.
-    static func editName(_ stem: String) -> String { stem.uppercased() + editSuffix }
-
-    /// The edits this host holds for `date`, by ascending stem. Only regular,
-    /// non-symlink `<STEM>-edit.jpg` entries inside a real date folder count.
-    public static func edits(cfg: PCConfig, date: String) throws -> [SyncEdit] {
-        guard validDate(date) else { return [] }
-        guard let root = try openExistingDirectory(try editsRoot(cfg: cfg)) else { return [] }
-        let folder: FinalizeDirectory?
-        do {
-            folder = try root.openExistingChildDirectory(date)
-        } catch {
-            throw SyncError.failure("\(date) is not a real directory")
-        }
-        guard let folder else { return [] }
-        try folder.verifyVisible()
-        let names: [String]
-        do {
-            names = try folder.entryNames()
-        } catch {
-            throw SyncError.failure("cannot read the edits for \(date)")
-        }
-        let suffix = editSuffix
-        var found: [SyncEdit] = []
-        // Exact match, like the name `editName` uses: a hand-placed
-        // `-edit.JPG` is not this host's render and is not listed.
-        for name in names where name.hasSuffix(suffix) {
-            let stem = String(name.dropLast(suffix.count))
-            guard plainComponent(stem) else { continue }
-            var st = stat()
-            guard fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-                  st.st_mode & S_IFMT == S_IFREG else { continue }
-            found.append(SyncEdit(stem: stem, url: folder.url.appendingPathComponent(name)))
-        }
-        return found.sorted { $0.stem.utf8.lexicographicallyPrecedes($1.stem.utf8) }
-    }
-
-    /// Drops one stem's stored render once its archived JPG reached Immich in
-    /// its place (§9). The date is finalized and Immich's by then, and the
-    /// render is derived data: the JPG slot is filled, so a later pass must not
-    /// upload the edited frame beside the original — Immich dedupes by
-    /// checksum, not by name, so that would be a second JPG asset for the same
-    /// photo.
-    ///
-    /// A missing render is already the desired state, a symlink is never
-    /// followed, and the date folder (with an empty root) goes with its last
-    /// render, like `removeEdits`.
-    public static func removeEdit(cfg: PCConfig, date: String, stem: String) throws {
-        try requireDate(date)
-        let stem = stem.uppercased()
-        // No render can exist under a name that is not one path component or
-        // that does not fit one file-name component.
-        guard plainComponent(stem), editName(stem).utf8.count <= 255 else { return }
-        let rootURL = try editsRoot(cfg: cfg)
-        guard let root = try openExistingDirectory(rootURL) else { return }
-        let folder: FinalizeDirectory?
-        do {
-            folder = try root.openExistingChildDirectory(date)
-        } catch {
-            throw SyncError.failure("\(date) is not a real directory")
-        }
-        guard let folder else { return }
-        try folder.verifyVisible()
-        let name = editName(stem)
-        var st = stat()
-        if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard st.st_mode & S_IFMT == S_IFREG else { return }
-            do { try folder.unlink(name) } catch {
-                throw SyncError.failure("cannot remove \(name)")
-            }
-        } else if errno != ENOENT {
-            throw SyncError.failure("cannot inspect \(name)")
-        }
-        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
-            throw SyncError.failure("cannot remove the edits for \(date)")
-        }
-        rmdir(rootURL.path)
-    }
-
-    /// Drops one date's rendered edits — derived data, like previews. Called
-    /// after the §9 hand-off confirmed every asset of the date, on a terminal
-    /// Immich failure, and by a Finalize with no hand-off configured. A missing
-    /// folder is a no-op; the inbox, archive and trash are never touched.
-    public static func removeEdits(cfg: PCConfig, date: String) throws {
-        guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
-        let rootURL = try editsRoot(cfg: cfg)
-        guard let root = try openExistingDirectory(rootURL) else { return }
-        let folder: FinalizeDirectory?
-        do {
-            folder = try root.openExistingChildDirectory(date)
-        } catch {
-            throw SyncError.failure("\(date) is not a real directory")
-        }
-        guard let folder else { return }
-        try folder.verifyVisible()
-        let names: [String]
-        do { names = try folder.entryNames() } catch {
-            throw SyncError.failure("cannot enumerate the edits for \(date)")
-        }
-        for name in names { _ = unlinkat(folder.fd, name, 0) }
-        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
-            throw SyncError.failure("cannot remove the edits for \(date)")
-        }
-        rmdir(rootURL.path)
-    }
-
-    /// Creates `<parent of inbox>/.photocull-edits/<date>/` for a render the
-    /// host makes itself (the server's Finalize, §8), refusing a symlinked root
-    /// or date folder like every other write here. Nothing else is implied: the
-    /// caller writes and replaces the renders inside it.
-    public static func prepareEditsDirectory(cfg: PCConfig, date: String) throws -> URL {
-        try requireDate(date)
-        return try ensureEditsDirectory(cfg: cfg, date: date).url
-    }
-
-    /// Removes every entry in `<parent of inbox>/.photocull-edits/<date>/` not
-    /// in `keeping`, using pinned directory descriptors (`unlinkat`, never
-    /// path-based recursive removal). Drops the date folder (and an empty root)
-    /// when nothing remains.
-    public static func pruneEdits(cfg: PCConfig, date: String, keeping: Set<String>) throws {
-        guard plainComponent(date) else { throw SyncError.badRequest("invalid date") }
-        let rootURL = try editsRoot(cfg: cfg)
-        guard let root = try openExistingDirectory(rootURL) else { return }
-        let folder: FinalizeDirectory?
-        do {
-            folder = try root.openExistingChildDirectory(date)
-        } catch {
-            throw SyncError.failure("\(date) is not a real directory")
-        }
-        guard let folder else { return }
-        try folder.verifyVisible()
-        let names: [String]
-        do { names = try folder.entryNames() } catch {
-            throw SyncError.failure("cannot enumerate the edits for \(date)")
-        }
-        var remaining = false
-        for name in names {
-            if keeping.contains(name) {
-                remaining = true
-                continue
-            }
-            _ = unlinkat(folder.fd, name, 0)
-        }
-        if !remaining {
-            if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
-                throw SyncError.failure("cannot remove the edits for \(date)")
-            }
-            rmdir(rootURL.path)
-        }
-    }
-
-    private static func ensureEditsDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
-        guard validDate(date) else { throw SyncError.notFound("unknown session \(date)") }
-        let root = try ensureDirectory(try editsRoot(cfg: cfg))
-        do {
-            return try root.ensureChildDirectory(date)
-        } catch {
-            throw SyncError.failure("\(date) is not a real directory")
         }
     }
 

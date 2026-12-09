@@ -23,12 +23,17 @@ import Glibc
 
 /// A real baseline JPEG, 32×24, encoded once and embedded so the render path is
 /// exercised the same way on macOS and Linux (image-core decodes it in both).
-private let baselineJPEG = Data(base64Encoded: """
+/// Shared with `FinalizeImmichQueue`, which finalizes a RAW-backed edited keeper
+/// to prove its archived JPG is already the render.
+let baselineJPEG = Data(base64Encoded: """
 /9j/4AAQSkZJRgABAQAASABIAAD/4QBARXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAIKADAAQAAAABAAAAGAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAGAAgAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAQEBAQEBAgEBAgMCAgIDBAMDAwMEBQQEBAQEBQYFBQUFBQUGBgYGBgYGBgcHBwcHBwgICAgICQkJCQkJCQkJCf/bAEMBAQEBAgICBAICBAkGBQYJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCf/dAAQAAv/aAAwDAQACEQMRAD8A+2KK/nP/AOH/AJ/1Sb/yvf8A3uo/4f8An/VJv/K9/wDe6v5P/wCJMfEr/oW/+VaH/wAsP+VH/in54u/9Cj/yvhv/AJcf6UFFfgf/AMPwf+qYf+Vr/wC4KP8Ah+D/ANUw/wDK1/8AcFf5E/8AEp3iB/0L/wDyrR/+WH/ex/xI14pf9Cv/AMrYf/5af//Q/h3ooor/AEwPy8/rwooor/Ec/wC5A//Z
 """)!
 
 private let queueDate = "2024-05-03"
 private let queueSession = "session-1"
+/// The session folder (what Finalize archives into); its display date differs on
+/// purpose, so a row keyed on the date instead of the folder would not resolve.
+private let queueFolder = "2024-05-03-shoot"
 /// Fixed clock for the queue and backoff checks: 2024-05-03T00:00:00Z.
 private let queueNow: Int64 = 1_714_694_400_000
 private let immichOrigin = URL(string: "http://127.0.0.1:2283")!
@@ -43,15 +48,17 @@ private func tempLibrary(_ tag: String) throws -> URL {
 /// path Finalize uses, so the queue rows are whatever the schema allows.
 private func queue(_ root: URL, _ entries: [ImmichQueueEntry]) throws -> LibraryStore {
     let store = try LibraryStore(root: root)
-    try store.createSession(id: queueSession, date: queueDate, folderName: "2024-05-03-shoot")
+    try store.createSession(id: queueSession, date: queueDate, folderName: queueFolder)
     try store.beginFinalize(sessionID: queueSession)
     try store.finalize(sessionID: queueSession, immich: entries)
     return store
 }
 
+/// `archive/<folder>/`, keyed like `LibraryStore.finalize` keys a queue row: the
+/// session's folder name, which is what Finalize archived into.
 private func archiveURL(_ root: URL, _ name: String) -> URL {
     root.appendingPathComponent("archive", isDirectory: true)
-        .appendingPathComponent(queueDate, isDirectory: true)
+        .appendingPathComponent(queueFolder, isDirectory: true)
         .appendingPathComponent(name)
 }
 
@@ -573,7 +580,7 @@ func suiteImmichUploader() throws {
         let gone = try row(store, "GONE")
         checkEqual(gone?.status, .failed, "a missing archived file fails its row")
         checkEqual(gone?.attempts, 0, "a permanent failure charges no retry attempt")
-        check(gone?.lastError?.contains("archive/\(queueDate)/GONE.JPG") == true,
+        check(gone?.lastError?.contains("archive/\(queueFolder)/GONE.JPG") == true,
               "the failure names the missing file")
         checkEqual(try row(store, "TERMINAL")?.status, .failed, "a 400 fails the row for good")
         check(try row(store, "TERMINAL")?.lastError?.contains("400") == true,
