@@ -20,13 +20,13 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 
 ## Slice 2 — `photocull-serve` + HTTP API v2
 - [x] Add EXIF summary extraction to `image-core` / `PhotoCullCore` (using `kamadak-exif`) so Linux servers populate `photos.exif_json`
-- [ ] Migrate `CoreCullBackend`, `CoreSyncReceiver`, and `CoreFinalizer` to `LibraryStore` (session IDs instead of bare date keys; monotonic `rev`; `recovering` 409 guard)
-- [ ] Add API v2 routes to `CullServer`:
+- [x] Migrate `CoreCullBackend`, `CoreSyncReceiver`, and `CoreFinalizer` to `LibraryStore` (session IDs instead of bare date keys; monotonic `rev`; `recovering` 409 guard)
+- [x] Add API v2 routes to `CullServer`:
   - `GET /api/sessions/{id}/photos/{stem}/original` (verified full-res JPG, ETag/304/immutable)
   - `POST /api/uploads/sessions` + `GET /api/uploads/sessions/{id}` + `PUT .../previews/{stem}` + `PUT .../files/{name}?offset=N`
   - `GET /api/events` (SSE stream for live session/upload/Immich updates)
   - `GET /api/immich/status` and `POST /api/immich/retry`
-- [ ] Replace file-based `ImmichQueue` / `ImmichHandoff` with unified SQLite-backed `ImmichUploader` (per-file status, `immich_asset_id` capture, on-demand `image-core` render for JPG-only edited keepers, DEV loopback safety gate)
+- [x] Replace file-based `ImmichQueue` / `ImmichHandoff` with unified SQLite-backed `ImmichUploader` (per-file status, `immich_asset_id` capture, on-demand `image-core` render for JPG-only edited keepers, DEV loopback safety gate)
 - [ ] End-to-end DEV validation of `photocull-serve` in `swift:6.2-noble` Docker container + `HOME-SERVER.md` update
 
 ## Slice 3 — Local Mac on `LibraryStore` + `LibraryClient` protocol
@@ -110,3 +110,9 @@ Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull
 - Review fixes: Finalize refuses (409, reopens) while any declared file is not `complete`, except a rejected photo's RAW (never sent, as in the legacy check); a landed RAW previews a stem whose JPG hasn't arrived.
 - Untested at runtime: a client disconnecting mid-body and two concurrent PUTs of one file (the core's per-file lock covers the latter).
 - Next: Slice 2e — Finalize → `immich_queue` + `ImmichUploader` on `photocull-serve` (retire `ImmichQueue`/`ImmichHandoff`), `/api/events` SSE, `/api/immich/status|retry`, Linux end-to-end.
+
+### 2026-12-09 (Slice 2e merged)
+- photocull-serve now runs on the SQLite store end to end: Finalize stages `immich_queue` rows in its `beforeMoves` hook (under the session-folder lock, from the exact sidecar + files it moves) and commits `finalized` + staged→pending in its `allMoved` hook; a crash between leaves the session `recovering` with rows staged, never uploaded early. `ImmichUploader` replaces `ImmichHandoff`/`ImmichQueue` (deleted, with the server-side `.photocull-edits` renders). `/api/health` Immich counts, `/api/immich/status|retry`, `/api/events` SSE on both hosts.
+- Took four review rounds; two designs (rebuild-from-store, guess-completion-from-folders) were thrown away. Coordinator fixes on top of round 3: `resumeFinalize` is no longer idempotent (one resumer), a resumed session's refusal returns to `recovering` keeping its staged rows, and staging drops earlier staged rows for every stem the run moves (a re-decided reject can't publish its old keeper row).
+- Not imported: a legacy `.photocull-immich/` file queue (pending owner answer on whether the server has any).
+- Next: Linux end-to-end DEV validation of photocull-serve in `swift:6.2-noble` + HOME-SERVER.md update — the last Slice 2 item.
