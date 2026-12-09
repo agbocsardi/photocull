@@ -64,10 +64,7 @@ may already serve another app there).
 Errors: `{"error": "<message>"}` with 400 (bad input), 401 (bad or missing
 token), 404 (unknown session or stem), 409 (session locked, e.g. Finalize is
 running: retry later; or the request conflicts with the session's state, §8),
-500. One 409 — a legacy date-addressed upload for a date a Finalize already
-moved — adds `"finalized": true` to that body. The field is optional and absent
-everywhere else, so a client that does not know it keeps seeing an ordinary 409.
-The v2 routes answer `410` for a finalized session instead.
+500, and 410 for a finalized session.
 
 `date` must exactly equal a session folder name returned by `GET /api/sessions`.
 `stem` must exactly equal a stem in that session (uppercased). Anything else
