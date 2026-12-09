@@ -270,7 +270,7 @@ private func runAppLibraryChecks() async throws {
         queue.enqueue(client: oldClient, sessionID: oldID,
                       changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
                                                             value: .decision(.keep), at: stamp)],
-                      prior: [], token: 1)
+                      token: 1)
         await until("first write in flight") { control.entered == 1 }
         expect(queue.pending(sessionID: oldID).count == 1,
                "the queue knows which fields the store has not acknowledged")
@@ -281,7 +281,7 @@ private func runAppLibraryChecks() async throws {
         queue.enqueue(client: newClient, sessionID: newID,
                       changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
                                                             value: .decision(.reject), at: stamp + 1)],
-                      prior: [], token: 2)
+                      token: 2)
         let finished = Flag()
         let flushing = Task { await queue.flush(); finished.raise() }
         try? await Task.sleep(nanoseconds: 150_000_000)
@@ -301,11 +301,11 @@ private func runAppLibraryChecks() async throws {
         queue.enqueue(client: oldClient, sessionID: oldID,
                       changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
                                                             value: .decision(.reject), at: stamp + 2)],
-                      prior: [], token: 3)
+                      token: 3)
         queue.enqueue(client: oldClient, sessionID: oldID,
                       changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
                                                             value: .decision(.keep), at: stamp + 3)],
-                      prior: [], token: 4)
+                      token: 4)
         await queue.flush()
         expect((try? storeRows(old, oldID))?.first?.decision == .keep,
                "two batches for one session apply in the order they were made")
@@ -320,7 +320,7 @@ private func runAppLibraryChecks() async throws {
             owner.enqueue(client: oldClient, sessionID: oldID,
                           changes: [PhotoCullCore.SessionChange(stem: "P00", field: .decision,
                                                                 value: .decision(.reject), at: stamp + 4)],
-                          prior: [], token: 5)
+                          token: 5)
             await until("released owner's write in flight") { control.entered == 5 }
         }
         expect(released != nil, "the drain keeps the queue alive while a write is in flight")
@@ -428,6 +428,148 @@ private func runAppLibraryChecks() async throws {
         expect(app.toast == "Undid cropping P00",
                "the refused edit is not left in the undo history")
         expect(app.decision(for: "P00") == .undecided, "and the decision stays rolled back")
+    }
+
+    // MARK: - monotonic stamps
+
+    // Two edits to one field in the same millisecond: the second is stamped
+    // after the first, so it wins in the store (on an equal stamp the store's
+    // tie-break would have kept `keep` over `reject`).
+    do {
+        let f = try fixture("same-ms")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-10", count: 2)
+        let control = TestWriteControl()
+        let (app, _) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-06-10")
+        await until("session open") { app.pairs.count == 2 }
+        let id = app.openSessionID ?? ""
+        control.hold()
+        app.mark(.keep)   // P00
+        app.setIndex(0)
+        app.mark(.reject) // P00 again, no clock tick in between
+        control.release()
+        await until("both writes answered") { control.entered == 2 }
+        await app.flushPendingWrites(timeout: nil)
+        expect((try? storeRows(f, id))?.first { $0.stem == "P00" }?.decision == .reject,
+               "the second of two same-millisecond edits wins in the store")
+        expect(app.decision(for: "P00") == .reject, "and in the view")
+    }
+
+    // A store stamp ahead of this clock (another writer's skew) cannot make a
+    // newer local edit lose.
+    do {
+        let f = try fixture("ahead")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-11", count: 2)
+        let (app, client) = makeApp(f)
+        await until("library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-06-11")
+        await until("session open") { app.pairs.count == 2 }
+        let id = app.openSessionID ?? ""
+        let store = try LibraryStore(root: f.root)
+        let updated = try store.applyChanges(sessionID: id, changes: [
+            PhotoCullCore.SessionChange(stem: "P00", field: .decision, value: .decision(.keep),
+                                        at: Session.nowStamp() + 30_000),
+        ])
+        store.close()
+        client.feed.publish(.sessionChanged(id: id, rev: updated.rev))
+        await until("skewed write reached the window") { app.decision(for: "P00") == .keep }
+        app.setIndex(0)
+        app.mark(.reject)
+        await app.flushPendingWrites(timeout: nil)
+        expect((try? storeRows(f, id))?.first { $0.stem == "P00" }?.decision == .reject,
+               "a local edit after a stamp from the future still wins in the store")
+        expect(app.decision(for: "P00") == .reject, "and the view agrees")
+    }
+
+    // MARK: - refusals restore what the store confirmed
+
+    // A then B on one field, both refused: the view goes back to the store's
+    // last confirmed value, not to A.
+    do {
+        let f = try fixture("refuse-two")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-12", count: 2)
+        let control = TestWriteControl()
+        let (app, _) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-06-12")
+        await until("session open") { app.pairs.count == 2 }
+        let id = app.openSessionID ?? ""
+        app.mark(.reject) // confirmed by the store
+        await app.flushPendingWrites(timeout: nil)
+        expect((try? storeRows(f, id))?.first?.decision == .reject, "the store confirmed reject")
+        control.refuseNext()
+        control.refuseNext()
+        app.setIndex(0)
+        app.mark(.keep)        // A (auto-advances)
+        app.setIndex(0)
+        app.clearDecision()    // B
+        await app.flushPendingWrites(timeout: nil)
+        expect(app.errorMessage != nil, "the refusals are visible")
+        expect(app.decision(for: "P00") == .reject,
+               "two refused edits restore the last confirmed value, not the first edit")
+        expect((try? storeRows(f, id))?.first?.decision == .reject, "the store is unchanged")
+    }
+
+    // A refusal that answers after the session was closed and reopened rolls
+    // back the reopened view, not the object the write started from.
+    do {
+        let f = try fixture("refuse-reopen")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-13", count: 2)
+        try addSession(f, "2026-06-14", count: 2)
+        let control = TestWriteControl()
+        let (app, _) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 2 }
+        app.open(date: "2026-06-13")
+        await until("session open") { app.activeDate == "2026-06-13" && app.pairs.count == 2 }
+        let id = app.openSessionID ?? ""
+        control.hold()
+        app.mark(.keep) // P00: parked in the client
+        await until("first write in flight") { control.entered == 1 }
+        control.refuseNext()
+        app.mark(.keep) // P01: waits behind it, and will be refused
+        app.open(date: "2026-06-14")
+        await until("other session open") { app.activeDate == "2026-06-14" && app.pairs.count == 2 }
+        app.open(date: "2026-06-13")
+        await until("reopened") { app.activeDate == "2026-06-13" && app.openSessionID == id }
+        expect(app.decision(for: "P01") == .keep, "the reopened view keeps the pending edit")
+        control.release()
+        await app.flushPendingWrites(timeout: nil)
+        expect(app.errorMessage != nil, "the refusal is visible")
+        expect(app.decision(for: "P01") == .undecided, "the reopened view rolls the refused edit back")
+        expect(app.decision(for: "P00") == .keep, "and keeps the write that landed")
+    }
+
+    // Undoing an edit whose write is then refused leaves nothing to redo: the
+    // undo's own replay landing later cannot resurrect it.
+    do {
+        let f = try fixture("refuse-undo")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-06-15", count: 2)
+        let control = TestWriteControl()
+        let (app, _) = makeApp(f, control: control)
+        await until("library listed") { app.sessions.count == 1 }
+        app.open(date: "2026-06-15")
+        await until("session open") { app.pairs.count == 2 }
+        control.hold()
+        app.setIndex(1)
+        app.mark(.keep) // P01: parked, unrelated
+        await until("first write in flight") { control.entered == 1 }
+        control.refuseNext()
+        app.setIndex(0)
+        app.mark(.keep) // P00: will be refused
+        app.undo()      // its replay is queued behind it
+        control.release()
+        await app.flushPendingWrites(timeout: nil)
+        expect(app.errorMessage != nil, "the refusal is visible")
+        expect(app.decision(for: "P00") == .undecided, "the refused edit is not shown")
+        app.redo()
+        expect(app.toast == "Nothing to redo", "the refused edit is not resurrected as a redo")
+        expect(app.decision(for: "P00") == .undecided, "and the view still does not show it")
     }
 
     print("AppLibraryChecks: \(checks) checks passed")

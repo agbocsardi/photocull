@@ -25,9 +25,13 @@ import PhotoCullCore
 //     value, and `merge(_:sessionID:)` lays those back over any snapshot — a
 //     pending local value always wins, every other field takes the snapshot. No
 //     echo detection is needed for that to be correct;
+//   * per (session, stem, field) the queue also keeps the last value and stamp
+//     the store confirmed (every successful write's snapshot, and every
+//     snapshot the owner reads, via `confirm(_:)`);
 //   * a refused batch reports exactly its own fields that no later batch owns,
-//     with the values and stamps they held before it (`Outcome.released`): the
-//     only thing that goes back.
+//     each with that last *confirmed* value (`Outcome.released`): the only
+//     thing that goes back. Not the value the view held when the batch was
+//     enqueued — that may itself have been a write the store later refused.
 //
 // There is no UI in it: the headless checks drive it with the store-backed
 // `TestLibraryClient` and read its outcomes, so the races are deterministic.
@@ -59,7 +63,7 @@ final class LibraryWriteQueue {
         let token: Int
         let result: Result<LibrarySessionSnapshot, Error>
         /// The batch's own fields that no later batch owns, each carrying the
-        /// value and stamp the view held before the batch: what a refusal puts
+        /// last value and stamp the store confirmed for it: what a refusal puts
         /// back, and nothing else.
         let released: [SessionChange]
     }
@@ -71,8 +75,6 @@ final class LibraryWriteQueue {
         let client: LibraryClient
         let sessionID: String
         let changes: [SessionChange]
-        /// The value and stamp each of `changes`' fields held before the batch.
-        let prior: [SessionChange]
         let token: Int
     }
 
@@ -87,6 +89,8 @@ final class LibraryWriteQueue {
     /// Batches waiting for their turn, in the order the owner made them.
     private var entries: [Entry] = []
     private var held: [String: [Field: Held]] = [:]
+    /// Per session, the last value and stamp the store confirmed for each field.
+    private var confirmed: [String: [Field: SessionChange]] = [:]
     /// The drain, kept strongly until it ends: `deinit` of the owner must not
     /// cancel a write that is already on its way.
     private var drain: Task<Void, Never>?
@@ -95,13 +99,12 @@ final class LibraryWriteQueue {
 
     /// Put one batch on the queue. `client` is captured here on purpose: the
     /// batch must land in the library it was written against even if the window
-    /// is repointed while it waits. `prior` carries, for each of `changes`'
-    /// fields, the value and stamp the view held before the batch.
+    /// is repointed while it waits.
     func enqueue(client: LibraryClient, sessionID: String, changes: [SessionChange],
-                 prior: [SessionChange], token: Int) {
+                 token: Int) {
         guard !changes.isEmpty else { return }
         entries.append(Entry(client: client, sessionID: sessionID, changes: changes,
-                             prior: prior, token: token))
+                             token: token))
         for change in changes {
             let field = Field(change)
             var fields = held[sessionID] ?? [:]
@@ -128,6 +131,7 @@ final class LibraryWriteQueue {
             } catch {
                 result = .failure(error)
             }
+            if case .success(let snapshot) = result { confirm(snapshot) }
             let released = release(entry)
             onOutcome?(Outcome(sessionID: entry.sessionID, token: entry.token,
                               result: result, released: released))
@@ -136,10 +140,8 @@ final class LibraryWriteQueue {
     }
 
     /// Drop this batch's claim on its fields. The fields no later batch owns any
-    /// more come back as the values a refusal must restore.
+    /// more come back with their last confirmed values: what a refusal restores.
     private func release(_ entry: Entry) -> [SessionChange] {
-        let priors = Dictionary(entry.prior.map { (Field($0), $0) },
-                                uniquingKeysWith: { first, _ in first })
         var released: [SessionChange] = []
         for change in entry.changes {
             let field = Field(change)
@@ -149,11 +151,50 @@ final class LibraryWriteQueue {
                 fields[field] = local
             } else {
                 fields.removeValue(forKey: field)
-                if let prior = priors[field] { released.append(prior) }
+                released.append(confirmed[entry.sessionID]?[field]
+                                ?? Self.unset(change.stem, change.field))
             }
             held[entry.sessionID] = fields
         }
         return released
+    }
+
+    // MARK: - What the store confirmed
+
+    /// Record a snapshot's values and stamps as confirmed. A field keeps the
+    /// newer of what it had and what the snapshot says, so a stale read cannot
+    /// regress it.
+    func confirm(_ snapshot: LibrarySessionSnapshot) {
+        let id = snapshot.session.id
+        var fields = confirmed[id] ?? [:]
+        for row in snapshot.decisions {
+            let stem = row.stem
+            for change in [
+                SessionChange(stem: stem, field: .decision, value: .decision(row.decision),
+                              at: row.decisionAt),
+                SessionChange(stem: stem, field: .crop, value: .crop(row.crop), at: row.cropAt),
+                SessionChange(stem: stem, field: .tilt, value: .tilt(row.tilt), at: row.tiltAt),
+                SessionChange(stem: stem, field: .rotation, value: .rotation(row.rotation),
+                              at: row.rotationAt),
+            ] {
+                let key = Field(change)
+                if let known = fields[key], known.at > change.at { continue }
+                fields[key] = change
+            }
+        }
+        confirmed[id] = fields
+    }
+
+    /// A field the store holds no row for: its default value, never stamped.
+    private static func unset(_ stem: String, _ field: SessionField) -> SessionChange {
+        let value: SessionChange.Value
+        switch field {
+        case .decision: value = .decision(.undecided)
+        case .crop: value = .crop(nil)
+        case .tilt: value = .tilt(0)
+        case .rotation: value = .rotation(0)
+        }
+        return SessionChange(stem: stem, field: field, value: value, at: 0)
     }
 
     // MARK: - What the view must keep
@@ -177,7 +218,7 @@ final class LibraryWriteQueue {
     }
 
     /// Put one change's value and stamp on a view. Also how a refusal restores a
-    /// field: the change carries the value and stamp the field held before.
+    /// field: the change carries its last confirmed value and stamp.
     static func apply(_ change: SessionChange, to session: Session) {
         switch change.value {
         case .decision(let value): session.set(change.stem, value, at: change.at)

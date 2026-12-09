@@ -663,6 +663,7 @@ final class AppState: ObservableObject {
         // change: the store's values and stamps win, but the identity survives.
         // The merge is field by field (`LibraryWriteQueue`), so a refetch cannot
         // undo an edit this window has already made and not seen acknowledged.
+        writeQueue.confirm(snapshot)
         let view = writeQueue.merge(Self.viewSession(snapshot), sessionID: snapshot.session.id)
         if !fresh, let current = session { current.adopt(view) } else { session = view }
         openSessionID = snapshot.session.id
@@ -726,6 +727,7 @@ final class AppState: ObservableObject {
     private func mergeOpen(_ snapshot: LibrarySessionSnapshot) {
         guard snapshot.session.id == openSessionID, let current = session,
               snapshot.session.rev >= openRev else { return }
+        writeQueue.confirm(snapshot)
         current.adopt(writeQueue.merge(Self.viewSession(snapshot),
                                        sessionID: snapshot.session.id))
         openRev = snapshot.session.rev
@@ -793,11 +795,17 @@ final class AppState: ObservableObject {
 
     // MARK: - Writes (one stamped batch per action)
 
-    /// One batch in flight: the view object it changed, and how it entered the
-    /// undo history.
+    /// One batch in flight: the undo entry it carries and how it entered the
+    /// undo history. There is deliberately no captured view: an answer acts on
+    /// whatever view is open for its session *now* (`applyWrite`), so a session
+    /// closed and reopened meanwhile still gets its rollback.
     private struct WriteContext {
-        let target: Session
         let kind: WriteKind
+        /// The undo entry this batch carries (an edit's own token, or the
+        /// replayed edit's id), its session's folder and its fields.
+        let editID: Int
+        let date: String
+        let fields: Set<LibraryWriteQueue.Field>
     }
 
     private enum WriteKind {
@@ -809,81 +817,97 @@ final class AppState: ObservableObject {
     /// now, applies batches in the order the owner made them, and answers
     /// through `applyWrite`.
     private func enqueue(_ changes: [PhotoCullCore.SessionChange], client: LibraryClient,
-                         sessionID: String, target: Session, before: Session,
+                         sessionID: String, date: String, editID: Int,
                          token: Int, kind: WriteKind) {
         guard !changes.isEmpty else { return }
-        writeContexts[token] = WriteContext(target: target, kind: kind)
-        writeQueue.enqueue(client: client, sessionID: sessionID, changes: changes,
-                           prior: changes.map { Self.prior($0, in: before) }, token: token)
-    }
-
-    /// The value and stamp a field held before a batch: what a refusal puts back.
-    private static func prior(_ change: PhotoCullCore.SessionChange,
-                              in view: Session) -> PhotoCullCore.SessionChange {
-        let value: PhotoCullCore.SessionChange.Value
-        switch change.field {
-        case .decision: value = .decision(view.get(change.stem))
-        case .crop: value = .crop(view.crop(for: change.stem))
-        case .tilt: value = .tilt(view.tilt(for: change.stem))
-        case .rotation: value = .rotation(view.quarterTurns(for: change.stem))
-        }
-        return PhotoCullCore.SessionChange(stem: change.stem, field: change.field,
-                                           value: value,
-                                           at: view.stamp(change.stem, change.field))
+        writeContexts[token] = WriteContext(kind: kind, editID: editID, date: date,
+                                            fields: Set(changes.map(LibraryWriteQueue.Field.init)))
+        writeQueue.enqueue(client: client, sessionID: sessionID, changes: changes, token: token)
     }
 
     /// One finished batch. The store's answer is adopted only for the session
-    /// this window has open, field by field; a refusal puts back exactly the
-    /// batch's own fields that no later local write owns, and the undo entry it
-    /// made dies with it (the window can no longer promise that edit).
+    /// this window has open, field by field. A refusal puts back, on the view
+    /// open for that session now (if any), exactly the batch's own fields that
+    /// no later local write owns, each to the store's last confirmed value; a
+    /// closed session needs nothing, its next open reads the store.
+    ///
+    /// The undo history cannot promise a refused edit, nor anything built on
+    /// it: the refused entry, every later entry of the same session touching
+    /// one of its fields, and the whole redo stack go, and a replay of any of
+    /// them still in flight will not put it back on a stack.
     private func applyWrite(_ outcome: LibraryWriteQueue.Outcome) {
         let context = writeContexts.removeValue(forKey: outcome.token)
         switch outcome.result {
         case .success(let snapshot):
             mergeOpen(snapshot)
             updateOpenRow(snapshot)
-            if case .replay(let edit, let undo) = context?.kind {
+            if case .replay(let edit, let undo) = context?.kind, !deadEdits.contains(edit.id) {
                 if undo { redoStack.append(edit) } else { undoStack.append(edit) }
                 toastMessage(undo ? "Undid \(edit.what)" : "Redid \(edit.what)")
             }
         case .failure(let error):
-            if let target = context?.target, !outcome.released.isEmpty {
-                for change in outcome.released { LibraryWriteQueue.apply(change, to: target) }
-                if target === session { revision += 1 }
+            if outcome.sessionID == openSessionID, let open = session, !outcome.released.isEmpty {
+                for change in outcome.released { LibraryWriteQueue.apply(change, to: open) }
+                revision += 1
             }
-            undoStack.removeAll { $0.id == outcome.token }
-            redoStack.removeAll { $0.id == outcome.token }
+            if let context { dropHistory(after: context) }
             fail("Could not save: \(error.localizedDescription)")
         }
     }
 
-    /// The field-by-field diff of two views, every changed field stamped with
-    /// the moment of the action: the store's last-writer-wins is the only merge
-    /// rule, and an undo is a new last writer, never a replay of an old stamp.
+    /// Edits that a refusal removed from the history: a replay of one still in
+    /// flight must not put it back on a stack when it lands.
+    private var deadEdits: Set<Int> = []
+
+    private func dropHistory(after refused: WriteContext) {
+        let dependent: (Edit) -> Bool = { edit in
+            edit.id == refused.editID
+                || (edit.id > refused.editID && edit.date == refused.date
+                    && !edit.fields.isDisjoint(with: refused.fields))
+        }
+        deadEdits.insert(refused.editID)
+        for edit in undoStack where dependent(edit) { deadEdits.insert(edit.id) }
+        for edit in redoStack { deadEdits.insert(edit.id) }
+        // A dependent edit whose undo or redo is still in flight is on neither
+        // stack: it must not land back on one.
+        for context in writeContexts.values {
+            if case .replay(let edit, _) = context.kind, dependent(edit) { deadEdits.insert(edit.id) }
+        }
+        undoStack.removeAll(where: dependent)
+        redoStack.removeAll()
+    }
+
+    /// The field-by-field diff of two views. Each changed field is stamped
+    /// monotonically: max(now, the field's stamp before the action + 1), and
+    /// that same stamp is put on the view, so the optimistic value and the
+    /// queued change agree. Two edits in one millisecond, or a store stamp
+    /// ahead of this clock, therefore cannot make the newer edit lose the
+    /// store's last-writer-wins; an undo or redo is a new, larger stamp too.
     private static func changes(from before: Session, to after: Session) -> [PhotoCullCore.SessionChange] {
-        let at = Session.nowStamp()
         var stems = Set(before.decisions.keys)
         stems.formUnion(after.decisions.keys)
         stems.formUnion(before.crops.keys); stems.formUnion(after.crops.keys)
         stems.formUnion(before.tilts.keys); stems.formUnion(after.tilts.keys)
         stems.formUnion(before.rotations.keys); stems.formUnion(after.rotations.keys)
         var changes: [PhotoCullCore.SessionChange] = []
+        func add(_ stem: String, _ field: SessionField, _ value: PhotoCullCore.SessionChange.Value) {
+            let at = max(before.nextStamp(for: stem, field), after.stamp(stem, field))
+            let change = PhotoCullCore.SessionChange(stem: stem, field: field, value: value, at: at)
+            LibraryWriteQueue.apply(change, to: after)
+            changes.append(change)
+        }
         for stem in stems.sorted() {
             if before.get(stem) != after.get(stem) {
-                changes.append(.init(stem: stem, field: .decision,
-                                     value: .decision(after.get(stem)), at: at))
+                add(stem, .decision, .decision(after.get(stem)))
             }
             if before.crop(for: stem) != after.crop(for: stem) {
-                changes.append(.init(stem: stem, field: .crop,
-                                     value: .crop(after.crop(for: stem)), at: at))
+                add(stem, .crop, .crop(after.crop(for: stem)))
             }
             if before.tilt(for: stem) != after.tilt(for: stem) {
-                changes.append(.init(stem: stem, field: .tilt,
-                                     value: .tilt(after.tilt(for: stem)), at: at))
+                add(stem, .tilt, .tilt(after.tilt(for: stem)))
             }
             if before.quarterTurns(for: stem) != after.quarterTurns(for: stem) {
-                changes.append(.init(stem: stem, field: .rotation,
-                                     value: .rotation(after.quarterTurns(for: stem)), at: at))
+                add(stem, .rotation, .rotation(after.quarterTurns(for: stem)))
             }
         }
         return changes
@@ -899,6 +923,9 @@ final class AppState: ObservableObject {
         let id: Int
         let what: String
         let date: String
+        /// The (stem, field)s the edit wrote: a refusal also drops every later
+        /// entry that touches one of them.
+        let fields: Set<LibraryWriteQueue.Field>
         let target: Session
         let change: (Session) -> Void
         let revert: (Session) -> Void
@@ -919,11 +946,12 @@ final class AppState: ObservableObject {
         guard !changes.isEmpty else { return }
         nextWriteToken &+= 1
         let token = nextWriteToken
-        undoStack.append(Edit(id: token, what: what, date: date, target: target,
-                              change: change, revert: revert))
+        undoStack.append(Edit(id: token, what: what, date: date,
+                              fields: Set(changes.map(LibraryWriteQueue.Field.init)),
+                              target: target, change: change, revert: revert))
         redoStack.removeAll()
         revision += 1
-        enqueue(changes, client: client, sessionID: id, target: target, before: before,
+        enqueue(changes, client: client, sessionID: id, date: date, editID: token,
                 token: token, kind: .edit)
     }
 
@@ -946,22 +974,19 @@ final class AppState: ObservableObject {
     private func replay(_ edit: Edit, _ apply: (Session) -> Void, undo: Bool) {
         let before = Self.snapshot(edit.target)
         apply(edit.target)
-        if edit.target === session { revision += 1 }
         let changes = Self.changes(from: before, to: edit.target)
         guard !changes.isEmpty,
               let id = sessionIDs[edit.date] ?? (edit.target === session ? openSessionID : nil),
               let client else {
-            // Nothing was sent: put this edit's own fields back and leave the
-            // stack entry where it was.
-            for change in changes.map({ Self.prior($0, in: before) }) {
-                LibraryWriteQueue.apply(change, to: edit.target)
-            }
-            if edit.target === session { revision += 1 }
+            // Nothing was sent: put the view back exactly and leave the stack
+            // entry where it was.
+            edit.target.adopt(before)
             if undo { undoStack.append(edit) } else { redoStack.append(edit) }
             return
         }
+        if edit.target === session { revision += 1 }
         nextWriteToken &+= 1
-        enqueue(changes, client: client, sessionID: id, target: edit.target, before: before,
+        enqueue(changes, client: client, sessionID: id, date: edit.date, editID: edit.id,
                 token: nextWriteToken, kind: .replay(edit, undo: undo))
     }
 
