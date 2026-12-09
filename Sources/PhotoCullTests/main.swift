@@ -34,6 +34,8 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("SQLite", suiteSQLite))
     // The unified host storage on top of it: temp dirs only, no real library.
     runners.append(("LibraryStore", suiteLibraryStore))
+    // Disk reconciliation of an inbox folder against the photos table.
+    runners.append(("InboxReconcile", suiteInboxReconcile))
     return runners
 }()
 
