@@ -4,10 +4,10 @@ Design spec: `docs/ARCHITECTURE.md`.
 Hard safety rules: `AGENTS.md` (never touch `~/Pictures` or `~/.config/photocull`; verify with `find ~/Pictures/PhotoCull ~/.config/photocull -newer <marker>` after startup/storage changes; build with `--build-system native`).
 
 ## Slice 0 — Remove obsolete Mac→Server edit-render uploads
-- [ ] Delete `PUT/DELETE /api/sync/sessions/{date}/edits/{stem}`, `X-Photocull-Edit-Rotation`, and edit-upload handling in `CullServer`, `CoreSyncReceiver`, and `SyncStore`
-- [ ] Delete `SyncClient.syncEdits`, `EditFingerprint`, and `.edits.json` cache logic
-- [ ] Simplify `CoreFinalizer` to always render edited keepers on the server via `image-core` (no Mac-upload fallback)
-- [ ] Verify macOS (`scripts/test.sh`, `PhotoCull` build) and pinned `swift:6.2-noble` Linux `photocull-serve` build
+- [x] Delete `PUT/DELETE /api/sync/sessions/{date}/edits/{stem}`, `X-Photocull-Edit-Rotation`, and edit-upload handling in `CullServer`, `CoreSyncReceiver`, and `SyncStore`
+- [x] Delete `SyncClient.syncEdits`, `EditFingerprint`, and `.edits.json` cache logic
+- [x] Simplify `CoreFinalizer` to always render edited keepers on the server via `image-core` (no Mac-upload fallback)
+- [x] Verify macOS (`scripts/test.sh`, `PhotoCull` build) and pinned `swift:6.2-noble` Linux `photocull-serve` build
 
 ## Slice 1 — `CSQLite` + `LibraryStore` in `PhotoCullCore`
 - [ ] Add `Sources/CSQLite` target with vendored SQLite amalgamation (`sqlite3.c` / `sqlite3.h`, WAL + FTS off / minimal flags) so macOS and static Linux Docker builds share the exact same SQLite with zero system deps

@@ -145,11 +145,10 @@ public enum Finalize {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
         try sidecar.verify(input)
-        // Keeper JPGs whose archive copy may be their edit, so a host can pick
-        // the stored renders it can trust and plan the matching trash
-        // destinations before anything moves. Every keeper with a RAW is listed:
-        // crop and tilt never reach a host (docs/REMOTE-CULL.md §7), so only the
-        // host's stored renders say which keepers were really edited.
+        // Keeper JPGs whose archive copy may be their edit, so a host can plan
+        // the matching trash destinations before anything moves. Every keeper
+        // with a RAW is listed: crop and tilt never reach the host policy here,
+        // so the renders it makes itself decide which keepers were edited.
         let editedStems = Set(pairs.compactMap { pair -> String? in
             guard pair.raw != nil, session.get(pair.stem) != .reject else { return nil }
             return pair.stem
@@ -232,26 +231,16 @@ public enum Finalize {
                 } else { dumpDst = dst }
             }
             // An edited keeper is archived as the edit only where a RAW keeps
-            // the original pixels. A host that cannot render supplies the
-            // Mac-rendered copy through `archiveEdit` instead; it is asked here,
-            // before the recovery record, so the plan can say which JPGs are
-            // replaced. Only a host's stored renders say which keepers the Mac
-            // really edited — crop and tilt never reach it (§7 of REMOTE-CULL).
+            // the original pixels.
             var editJob: Int?
-            var hostRender: URL?
-            if !rejected, pair.raw != nil {
-                if let pairEdit, hooks.archiveEdit == nil {
-                    editJob = jobs.count
-                    jobs.append(ExportJob(src: pair.jpg, dst: jpgDst!, crop: pairEdit.crop, tilt: pairEdit.tilt,
-                                          turns: pairEdit.turns, target: .edit))
-                } else if let hook = hooks.archiveEdit {
-                    hostRender = hook(pair.stem)
-                }
+            if !rejected, pair.raw != nil, let pairEdit {
+                editJob = jobs.count
+                jobs.append(ExportJob(src: pair.jpg, dst: jpgDst!, crop: pairEdit.crop, tilt: pairEdit.tilt,
+                                      turns: pairEdit.turns, target: .edit))
             }
             plans.append(Plan(rejected: rejected, jpg: pair.jpg, raw: pair.raw, dumpDst: dumpDst,
                               dumpJob: dumpJob, jpgDst: jpgDst, rawDst: rawDst,
-                              editedKeeper: pairEdit != nil && pair.raw != nil, editJob: editJob,
-                              hostRender: hostRender))
+                              editedKeeper: pairEdit != nil && pair.raw != nil, editJob: editJob))
         }
         // Raw-only stems are archived, except under the opt-in host policy that
         // moves a RAW-only stem decided `reject` to the trash seam too (§8). A
@@ -330,7 +319,7 @@ public enum Finalize {
         var recordRemoved = false
         do {
             // Phase 3 is serial. A failing pair can retain a completed dump/JPG prefix.
-            for (index, plan) in plans.enumerated() {
+            for plan in plans {
                 // A dump that never ran reports the failure that stopped it, not
                 // a placeholder; an edit that never ran is a fallback below.
                 if let i = plan.dumpJob, let error = outcomes[i].error { throw error }
@@ -367,36 +356,18 @@ public enum Finalize {
                 }
                 // The keeper JPG. An edited keeper with a RAW is archived as the
                 // edit itself and its original goes to the trash: the RAW is the
-                // only other copy of those pixels (docs/CORE-SPEC.md §7). A host
-                // is asked for every RAW-backed keeper, because only its stored
-                // renders say which keepers the Mac really edited (§7).
+                // only other copy of those pixels (docs/CORE-SPEC.md §7).
                 let jpgDst = plan.jpgDst!, jpgIdentity = identities[plan.jpg.lastPathComponent]!
                 var staged: (name: String, directory: FinalizeDirectory)?
                 if let i = plan.editJob {
                     // A failed or never-started render falls back to the original
-                    // JPG like an unusable host render: one photo's render must
-                    // not decide the fate of the others (review M1).
+                    // JPG: one photo's render must not decide the fate of the
+                    // others (review M1).
                     if outcomes[i].error == nil, !outcomes[i].notRun, let directory = editDirectory {
                         staged = ("edit-\(i)", directory)
                     } else if let error = outcomes[i].error {
                         hooks.log?("\(plan.jpg.lastPathComponent): keeping the original JPG: "
                             + "\(error.localizedDescription)")
-                    }
-                } else if let render = plan.hostRender {
-                    // A host's stored render: copied into Finalize's own
-                    // staging area first, so the archive only ever receives a
-                    // complete file, and derived data is never consumed.
-                    let name = "render-\(index)"
-                    do {
-                        if editDirectory == nil {
-                            editDirectory = try claims.privateDirectory(".photocull-edit-stage-")
-                        }
-                        try copyRegularFile(render, to: editDirectory!.url.appendingPathComponent(name))
-                        staged = (name, editDirectory!)
-                    } catch {
-                        staged = nil  // unreadable render: keep the original
-                        hooks.log?("\(plan.jpg.lastPathComponent): keeping the original JPG: "
-                            + "\(render.lastPathComponent) cannot be read (\(error.localizedDescription))")
                     }
                 }
                 if let staged {
@@ -408,15 +379,6 @@ public enum Finalize {
                     archived += 1; archivedEdits += 1
                     archivedNames[plan.jpg.lastPathComponent] = jpgDst.lastPathComponent
                     try record!.completed(plan.jpg, at: jpgDst, action: "archive edited")
-                    if !plan.editedKeeper {
-                        // Nothing in this session says the photo is edited, but a
-                        // host cannot see crop or tilt and trusts its renders: say
-                        // that the archive's JPG is a render, not the camera's
-                        // file, so a cleared edit whose withdraw has not arrived
-                        // is never silent (§8's residual window).
-                        hooks.log?("\(plan.jpg.lastPathComponent): archived its stored rendered edit "
-                            + "although this session shows no edit")
-                    }
                     try hooks.boundary?("editedOriginalTrash", claims.url.appendingPathComponent(plan.jpg.lastPathComponent))
                     try verifyOwned(plan.jpg, claims: claims, input: input, expected: jpgIdentity)
                     let owned = claims.url.appendingPathComponent(plan.jpg.lastPathComponent)
@@ -426,7 +388,7 @@ public enum Finalize {
                     trashed += 1
                     try record!.completed(plan.jpg, at: destination, action: "edited keeper original to Trash")
                 } else {
-                    if plan.editedKeeper || plan.hostRender != nil { editFallbacks += 1 }
+                    if plan.editedKeeper { editFallbacks += 1 }
                     try hooks.boundary?("archiveJPG", jpgDst)
                     try archiveClaimed(plan.jpg, to: archive, destination: jpgDst, claims: claims, input: input,
                                        expected: jpgIdentity, hooks: hooks)
@@ -537,9 +499,7 @@ public enum Finalize {
         }
     }
 
-    /// Copies a regular, non-symlink file Finalize does not own into its own
-    /// staging area. Used for a host's stored render (`FinalizeHooks.archiveEdit`),
-    /// which is derived data and must never be moved out of its folder.
+    /// Copies a regular, non-symlink file into its own staging area.
     private static func copyRegularFile(_ source: URL, to destination: URL) throws {
         var st = stat()
         guard lstat(source.path, &st) == 0 else { throw finalizePOSIX("inspect \(source.path)") }
@@ -838,20 +798,14 @@ public enum Finalize {
         let editedKeeper: Bool
         /// This run renders the edit (`ImagePipeline.export`).
         let editJob: Int?
-        /// A host's stored, verified render to archive instead of the original.
-        let hostRender: URL?
         /// Whether this run means to archive a render instead of the original:
-        /// a render job that finished, or a host render it will try to stage. A
-        /// render job that failed or never ran keeps the original, and the
-        /// recovery record then plans no trash move for it (review M2). A host
-        /// render counts even when this session shows no edit: the edit it was
-        /// rendered for may have been cleared after the last sync pass, and the
-        /// host can only see the render it still holds (review F1).
+        /// a render job that finished. A render job that failed or never ran
+        /// keeps the original, and the recovery record then plans no trash move
+        /// for it (review M2).
         func archivesEdit(if outcomes: [ExportOutcome]) -> Bool {
-            // A render job exists only for an edited RAW-backed keeper, so this
-            // and the host-render case below are the only ways to archive one.
+            // A render job exists only for an edited RAW-backed keeper.
             if let editJob { return outcomes[editJob].error == nil && !outcomes[editJob].notRun }
-            return hostRender != nil
+            return false
         }
     }
     private struct ExportJob: Sendable {

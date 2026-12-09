@@ -111,8 +111,6 @@ public struct SyncSessionState: Sendable, Equatable {
     public var date: String
     /// Stems whose preview matches the manifest's preview source.
     public var previews: [String]
-    /// Stems whose rendered edited keeper this host holds (docs/REMOTE-CULL.md §7).
-    public var edits: [String]
     /// Manifest order, JPG before RAW per photo.
     public var files: [SyncFileState]
 }
@@ -141,9 +139,10 @@ public enum SyncError: Error, Equatable, CustomStringConvertible {
 public enum SyncStore {
     /// `<parent of inbox>/.photocull-incoming`.
     public static let folderName = ".photocull-incoming"
-    /// `<parent of inbox>/.photocull-edits` — the Mac-rendered edited keepers a
-    /// server Finalize hands to Immich (§7, §9). Outside the inbox, like the
-    /// preview cache: session folders keep holding only photos and the sidecar.
+    /// `<parent of inbox>/.photocull-edits` — the edited keepers a server
+    /// Finalize renders for its Immich hand-off (§8, §9). Outside the inbox,
+    /// like the preview cache: session folders keep holding only photos and the
+    /// sidecar.
     public static let editsFolderName = ".photocull-edits"
     /// `<parent of inbox>/.photocull-finalized` — one marker file per date a
     /// server-side Finalize moved (§8). Durable, so the Mac's next upload pass
@@ -154,18 +153,11 @@ public enum SyncStore {
     public static let maxFileBytes: Int64 = 1 << 30
     /// Largest uploaded preview.
     public static let maxPreviewBytes = 16 << 20
-    /// Largest uploaded rendered edit. A render is full resolution at the
-    /// export quality, not a preview, so it is sized like a big JPEG; the
-    /// pixel limit is the JPEG format's own 16-bit SOF fields.
-    public static let maxEditBytes = 64 << 20
-    static let maxEditPixel = 65_535
-    /// Largest stem whose derived names still fit one 255-byte file-name
-    /// component. Sized on the longest of them — `<STEM>-edit.json`, the render's
-    /// fingerprint, is one byte longer than `<STEM>-edit.jpg` — so a stem that
-    /// fits is never a name that fails on the host (review L1). A longer stem
-    /// still syncs its originals; only its derived edit cannot be stored (the
-    /// Mac does not render it).
-    public static let maxEditStemBytes = 255 - max(editSuffix.utf8.count, fingerprintSuffix.utf8.count)
+    /// Largest stem whose render name still fits one 255-byte file-name
+    /// component (`<STEM>-edit.jpg`), so a stem that fits is never a name that
+    /// fails on the host. A longer stem still syncs its originals; only its
+    /// derived edit cannot be rendered.
+    public static let maxEditStemBytes = 255 - editSuffix.utf8.count
     /// Largest manifest body.
     public static let maxManifestBytes = 8 << 20
     public static let maxPhotos = 20_000
@@ -978,10 +970,7 @@ public enum SyncStore {
             }
             if current { previews.append(photo.stem) }
         }
-        // Derived data, and only for the Mac's own bookkeeping: an unreadable
-        // edits folder must not fail the status every other route needs.
-        let stored = ((try? edits(cfg: cfg, date: date)) ?? []).map(\.stem)
-        return SyncSessionState(date: date, previews: previews, edits: stored, files: files)
+        return SyncSessionState(date: date, previews: previews, files: files)
     }
 
     // MARK: - Previews
@@ -1025,7 +1014,7 @@ public enum SyncStore {
 
     // MARK: - Rendered edited keepers
 
-    /// One stem's rendered edited keeper as this host holds it (§7).
+    /// One stem's server-rendered edited keeper as this host holds it (§9).
     public struct SyncEdit: Sendable, Equatable {
         public var stem: String
         public var url: URL
@@ -1041,28 +1030,13 @@ public enum SyncStore {
             .appendingPathComponent(editsFolderName)
     }
 
-    /// The render and its fingerprint suffixes. Both are appended to the stem,
-    /// so the stem limit has to fit the longer one (`maxEditStemBytes`).
+    /// The render's suffix, appended to the stem (`maxEditStemBytes`).
     static let editSuffix = "-edit.jpg"
-    static let fingerprintSuffix = "-edit.json"
 
     /// The render's file name for `stem`. Renders are named for the inbox stem,
     /// like the Mac's own cache, so a collision-suffixed archive name (§10) can
     /// never attach an edit to another photo.
     static func editName(_ stem: String) -> String { stem.uppercased() + editSuffix }
-
-    /// The render's fingerprint file name: what the Mac rendered `stem` with,
-    /// stored beside the JPEG so a server-side Finalize can refuse a render the
-    /// session has moved past (§8).
-    static func editFingerprintName(_ stem: String) -> String { stem.uppercased() + fingerprintSuffix }
-
-    /// What a stored render describes (docs/REMOTE-CULL.md §7). The Mac sends
-    /// `rotation` with the render; crop and tilt never leave it, so the host can
-    /// only check the field both sides share — see `editedKeeperRender`.
-    struct EditFingerprint: Codable, Sendable, Equatable {
-        /// Quarter turns (0…3) the render was made with.
-        var rotation: Int
-    }
 
     /// The edits this host holds for `date`, by ascending stem. Only regular,
     /// non-symlink `<STEM>-edit.jpg` entries inside a real date folder count.
@@ -1085,8 +1059,8 @@ public enum SyncStore {
         }
         let suffix = editSuffix
         var found: [SyncEdit] = []
-        // Exact match, like the name `storeEdit` and `withdrawEdit` use: a
-        // hand-placed `-edit.JPG` is not this host's render and is not listed.
+        // Exact match, like the name `editName` uses: a hand-placed
+        // `-edit.JPG` is not this host's render and is not listed.
         for name in names where name.hasSuffix(suffix) {
             let stem = String(name.dropLast(suffix.count))
             guard plainComponent(stem) else { continue }
@@ -1098,214 +1072,12 @@ public enum SyncStore {
         return found.sorted { $0.stem.utf8.lexicographicallyPrecedes($1.stem.utf8) }
     }
 
-    /// Stores an edited keeper the Mac rendered from its own sidecar (§7).
-    /// Compatibility-only for older servers: a host that renders its own edits
-    /// at Finalize overwrites or prunes these from the authoritative sidecar (§8).
-    ///
-    /// The stem must be a JPG the manifest declares, so an edit can only ever
-    /// describe a photo this session really holds. `renderedRotation` is the
-    /// rotation the render was made with; it is stored beside the JPEG (after
-    /// it, so the pair never describes an older render) for the server-side
-    /// Finalize's staleness check. Without it the render is still stored — the
-    /// Immich hand-off can use it — but the archive keeps the original JPG
-    /// (`editedKeeperRender`).
-    ///
-    /// Written atomically, like every other derived file here; a symlinked
-    /// folder or file is refused.
-    public static func storeEdit(_ jpeg: Data, cfg: PCConfig, date: String, stem: String,
-                                 renderedRotation: Int? = nil) throws {
-        try requireDate(date)
-        // Ahead of every other validation so a finalized date always answers
-        // 409 `finalized`, whatever the stem or body; re-checked under the
-        // session lock below.
-        try refuseFinalized(cfg: cfg, date: date)
-        let stem = try editStem(stem, cfg: cfg, date: date)
-        guard jpeg.count <= maxEditBytes else {
-            throw SyncError.tooLarge("edit is larger than \(maxEditBytes) bytes")
-        }
-        guard isValidPreviewJPEG(jpeg, maxPixel: maxEditPixel) else {
-            throw SyncError.badRequest("edit must be a valid JPEG with dimensions 1…\(maxEditPixel) px")
-        }
-        do {
-            // Serialized with a Finalize (and with `saveManifest`) like every
-            // other write: a render must not land after a Finalize's in-lock
-            // readiness check and then outlive it as an orphan folder (L1).
-            let session = try lockSessionForEdit(cfg: cfg, date: date)
-            defer { session?.releaseLock() }
-            let folder = try ensureEditsDirectory(cfg: cfg, date: date)
-            try writeAtomicFile(jpeg, name: editName(stem), in: folder)
-            let fingerprintName = editFingerprintName(stem)
-            if let renderedRotation {
-                let normalized = ((renderedRotation % 4) + 4) % 4
-                let data = try JSONEncoder().encode(EditFingerprint(rotation: normalized))
-                try writeAtomicFile(data, name: fingerprintName, in: folder)
-            } else {
-                // A render with no fingerprint must not inherit an older one.
-                var st = stat()
-                if fstatat(folder.fd, fingerprintName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                    guard st.st_mode & S_IFMT == S_IFREG else {
-                        throw SyncError.failure("\(fingerprintName) is not a regular file")
-                    }
-                    try folder.unlink(fingerprintName)
-                } else if errno != ENOENT {
-                    throw SyncError.failure("cannot inspect \(fingerprintName)")
-                }
-            }
-            guard fsync(folder.fd) == 0 else {
-                throw SyncError.failure("cannot flush the edits for \(date)")
-            }
-        } catch let error as SyncError {
-            throw error
-        } catch {
-            throw SyncError.failure("cannot store the edit for \(stem): \(error)")
-        }
-    }
-
-    /// Withdraws one stem's stored edit: its edit returned to the identity, or
-    /// the photo was decided reject (§7). A missing edit is already the desired
-    /// state, so a retry is free.
-    public static func withdrawEdit(cfg: PCConfig, date: String, stem: String) throws {
-        try requireDate(date)
-        // Ahead of the stem checks, so a finalized date always answers the
-        // documented 409 `finalized`.
-        try refuseFinalized(cfg: cfg, date: date)
-        guard plainComponent(stem) else {
-            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
-        }
-        // Serialized with a Finalize like `storeEdit` (L1).
-        let session = try lockSessionForEdit(cfg: cfg, date: date)
-        defer { session?.releaseLock() }
-        // No render can exist under a name that does not fit one component, so
-        // withdrawing it is already the desired state (L2).
-        guard editName(stem).utf8.count <= 255 else { return }
-        let rootURL = try editsRoot(cfg: cfg)
-        guard let root = try openExistingDirectory(rootURL) else { return }
-        let folder: FinalizeDirectory?
-        do {
-            folder = try root.openExistingChildDirectory(date)
-        } catch {
-            throw SyncError.failure("\(date) is not a real directory")
-        }
-        guard let folder else { return }
-        try folder.verifyVisible()
-        // The render and the fingerprint that describes it go together: a
-        // leftover fingerprint must never be read as describing a later render.
-        // A name too long to exist (the fingerprint of a stem at the boundary) is
-        // absent, not a failure (review L1).
-        for name in [editName(stem), editFingerprintName(stem)] {
-            var st = stat()
-            if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                guard st.st_mode & S_IFMT == S_IFREG else {
-                    throw SyncError.failure("\(name) is not a regular file")
-                }
-                do { try folder.unlink(name) } catch {
-                    throw SyncError.failure("cannot withdraw \(name)")
-                }
-            } else if errno != ENOENT && errno != ENAMETOOLONG {
-                throw SyncError.failure("cannot inspect \(name)")
-            }
-        }
-
-        // The folder is derived data: drop the date (and an empty root) once
-        // its last edit went, so a date with no edits leaves nothing behind.
-        if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
-            throw SyncError.failure("cannot remove the edits for \(date)")
-        }
-        rmdir(rootURL.path)
-    }
-
-    /// Why a stored render cannot stand in for a stem's original JPG in the
-    /// archive (docs/REMOTE-CULL.md §8).
-    public enum EditRenderIssue: Error, CustomStringConvertible, Sendable, Equatable {
-        /// No render stored for this stem.
-        case missing
-        /// A render is there but is not a readable regular file.
-        case unreadable(String)
-        /// The render's recorded rotation (nil: stored before a fingerprint was
-        /// sent) is not the session's rotation. Crop and tilt never leave the
-        /// Mac, so a changed crop is not observable here (docs §7).
-        case stale(rendered: Int?, current: Int)
-        /// A render can exist for this stem, but the name its fingerprint must
-        /// have is longer than 255 bytes, so no fingerprint can sit beside it
-        /// and the render can never be checked (review N7).
-        case unverifiable
-
-        public var description: String {
-            switch self {
-            case .missing:
-                return "no rendered edit was uploaded"
-            case .unreadable(let detail):
-                return "the rendered edit is unreadable: \(detail)"
-            case .stale(let rendered, let current):
-                let was = rendered.map(String.init) ?? "unknown (stored without a fingerprint)"
-                return "the rendered edit was made with rotation \(was), the session says \(current)"
-            case .unverifiable:
-                return "the rendered edit cannot be verified: the name of its fingerprint is too long"
-            }
-        }
-    }
-
-    /// A stored rendered edited keeper as a server-side Finalize may use it.
-    public enum EditedKeeperRender: Sendable, Equatable {
-        /// The JPEG to archive under the original JPG's name.
-        case usable(URL)
-        case unusable(EditRenderIssue)
-    }
-
-    /// Whether `stem`'s stored render (§7) may replace its original JPG in the
-    /// archive (§8): it must exist as a regular non-symlink file, and the
-    /// rotation the Mac rendered it with must still be the session's rotation.
-    /// Anything else keeps the original: a server-hosted archived photo always
-    /// has a JPG, and a possibly stale render is never archived silently.
-    /// Crop and tilt are Mac-only, so a crop changed after the last sync pass
-    /// is not detectable here (docs §7/§8).
-    public static func editedKeeperRender(cfg: PCConfig, date: String, stem: String,
-                                          rotation: Int) -> EditedKeeperRender {
-        guard validDate(date), plainComponent(stem) else { return .unusable(.missing) }
-        let stem = stem.uppercased()
-        // The render's own name must fit: a stem the host could never store one
-        // for simply has none. A stem whose fingerprint name is too long can
-        // still hold a render, but never a verifiable one (review N7).
-        guard editName(stem).utf8.count <= 255 else { return .unusable(.missing) }
-        guard editFingerprintName(stem).utf8.count <= 255 else { return .unusable(.unverifiable) }
-        let current = ((rotation % 4) + 4) % 4
-        do {
-            guard let root = try openExistingDirectory(try editsRoot(cfg: cfg)),
-                  let folder = try root.openExistingChildDirectory(date) else {
-                return .unusable(.missing)
-            }
-            try folder.verifyVisible()
-            let name = editName(stem)
-            var st = stat()
-            guard fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if errno == ENOENT { return .unusable(.missing) }
-                return .unusable(.unreadable("\(editsFolderName)/\(date)/\(name)"))
-            }
-            guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else {
-                return .unusable(.unreadable("\(editsFolderName)/\(date)/\(name) is not a regular file"))
-            }
-            guard let data = try readRegularFile(in: folder, name: editFingerprintName(stem), maxBytes: 4096),
-                  let fingerprint = try? JSONDecoder().decode(EditFingerprint.self, from: data) else {
-                return .unusable(.stale(rendered: nil, current: current))
-            }
-            guard ((fingerprint.rotation % 4) + 4) % 4 == current else {
-                return .unusable(.stale(rendered: fingerprint.rotation, current: current))
-            }
-            return .usable(folder.url.appendingPathComponent(name))
-        } catch let error as SyncError {
-            return .unusable(.unreadable(error.description))
-        } catch {
-            return .unusable(.unreadable("\(editsFolderName)/\(date)/"))
-        }
-    }
-
-    /// Drops one stem's stored render, without `withdrawEdit`'s finalized-date
-    /// refusal: that call is the API's "the edit returned to the identity",
-    /// this is the §9 hand-off's "the archived JPG reached Immich in its place".
-    /// The date is finalized and Immich's by then, and the render is derived
-    /// data: the JPG slot is filled, so a later pass must not upload the edited
-    /// frame beside the original — Immich dedupes by checksum, not by name, so
-    /// that would be a second JPG asset for the same photo.
+    /// Drops one stem's stored render once its archived JPG reached Immich in
+    /// its place (§9). The date is finalized and Immich's by then, and the
+    /// render is derived data: the JPG slot is filled, so a later pass must not
+    /// upload the edited frame beside the original — Immich dedupes by
+    /// checksum, not by name, so that would be a second JPG asset for the same
+    /// photo.
     ///
     /// A missing render is already the desired state, a symlink is never
     /// followed, and the date folder (with an empty root) goes with its last
@@ -1313,9 +1085,8 @@ public enum SyncStore {
     public static func removeEdit(cfg: PCConfig, date: String, stem: String) throws {
         try requireDate(date)
         let stem = stem.uppercased()
-        // No render can exist under a name that is not one path component. A
-        // stem at the limit can still have its render (its fingerprint is the
-        // too-long name), so the loop treats that errno as absent (review L1).
+        // No render can exist under a name that is not one path component or
+        // that does not fit one file-name component.
         guard plainComponent(stem), editName(stem).utf8.count <= 255 else { return }
         let rootURL = try editsRoot(cfg: cfg)
         guard let root = try openExistingDirectory(rootURL) else { return }
@@ -1327,18 +1098,15 @@ public enum SyncStore {
         }
         guard let folder else { return }
         try folder.verifyVisible()
-        // The render and the fingerprint that describes it go together: a
-        // leftover fingerprint must never be read as describing a later render.
-        for name in [editName(stem), editFingerprintName(stem)] {
-            var st = stat()
-            if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                guard st.st_mode & S_IFMT == S_IFREG else { return }
-                do { try folder.unlink(name) } catch {
-                    throw SyncError.failure("cannot remove \(name)")
-                }
-            } else if errno != ENOENT && errno != ENAMETOOLONG {
-                throw SyncError.failure("cannot inspect \(name)")
+        let name = editName(stem)
+        var st = stat()
+        if fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard st.st_mode & S_IFMT == S_IFREG else { return }
+            do { try folder.unlink(name) } catch {
+                throw SyncError.failure("cannot remove \(name)")
             }
+        } else if errno != ENOENT {
+            throw SyncError.failure("cannot inspect \(name)")
         }
         if unlinkat(root.fd, date, AT_REMOVEDIR) != 0, errno != ENOENT, errno != ENOTEMPTY {
             throw SyncError.failure("cannot remove the edits for \(date)")
@@ -1382,18 +1150,6 @@ public enum SyncStore {
         return try ensureEditsDirectory(cfg: cfg, date: date).url
     }
 
-    /// True when `<parent of inbox>/.photocull-edits/<date>/<name>` exists as a
-    /// regular, non-symlink file inside a real date folder.
-    public static func hasEditFile(cfg: PCConfig, date: String, name: String) -> Bool {
-        guard validDate(date), plainComponent(name),
-              let rootURL = try? editsRoot(cfg: cfg),
-              let root = try? openExistingDirectory(rootURL),
-              let folder = try? root.openExistingChildDirectory(date) else { return false }
-        var st = stat()
-        return fstatat(folder.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
-            && (st.st_mode & S_IFMT) == S_IFREG
-    }
-
     /// Removes every entry in `<parent of inbox>/.photocull-edits/<date>/` not
     /// in `keeping`, using pinned directory descriptors (`unlinkat`, never
     /// path-based recursive removal). Drops the date folder (and an empty root)
@@ -1428,55 +1184,6 @@ public enum SyncStore {
             }
             rmdir(rootURL.path)
         }
-    }
-
-    /// The uppercased stem of a manifest JPG, so an edit is only stored for a
-    /// photo this session declares. Anything else is a 404, like previews.
-    /// A stem too long for the render's own and its fingerprint's names is a 400:
-    /// neither would fit a file-name component, so only the originals can be
-    /// stored (L1).
-    private static func editStem(_ stem: String, cfg: PCConfig, date: String) throws -> String {
-        guard plainComponent(stem) else {
-            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
-        }
-        let wanted = stem.uppercased()
-        guard plainComponent(wanted),
-              let manifest = try manifest(cfg: cfg, date: date),
-              manifest.photos.contains(where: { $0.stem == wanted && $0.jpg != nil }) else {
-            throw SyncError.notFound("unknown photo \(stem) in the manifest for \(date)")
-        }
-        guard wanted.utf8.count <= maxEditStemBytes else {
-            throw SyncError.badRequest("the stem is too long for an edit: <STEM>\(fingerprintSuffix) "
-                + "may be at most 255 UTF-8 bytes, so stems may be at most \(maxEditStemBytes) bytes")
-        }
-        return wanted
-    }
-
-    /// Takes the session folder lock for an edit write or withdrawal and
-    /// re-checks the finalized marker under it, like `saveManifest`: the edits
-    /// folder lives outside the session folder, so without the lock a render
-    /// could land after a Finalize's in-lock readiness check and leave an
-    /// orphan folder (L1). Only the session folder is taken here, so the
-    /// global staging → session order holds by construction. Returns nil when
-    /// this host holds no session folder for `date` (a Finalize cannot be in
-    /// flight without one); the marker check is then all a write needs. The
-    /// caller releases the lock.
-    private static func lockSessionForEdit(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
-        guard let session = try existingSessionDirectory(cfg: cfg, date: date) else {
-            try refuseFinalized(cfg: cfg, date: date)
-            return nil
-        }
-        let locked = try lockSession(session, date: date)
-        do {
-            guard locked.identity.sameObject(session.identity) else {
-                throw SyncError.conflict("session \(date) changed; retry")
-            }
-            try refuseFinalized(cfg: cfg, date: date)
-        } catch {
-            locked.releaseLock()
-            throw error
-        }
-        return locked
     }
 
     private static func ensureEditsDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {

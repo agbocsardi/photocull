@@ -183,7 +183,7 @@ public enum ImmichQueue {
             /// A JPG or RAW in `archive/<date>/`, or the archived JPG a render
             /// stands in for after a fallback.
             case original
-            /// A render from `.photocull-edits/<date>/` (§7), sent in the place
+            /// A render from `.photocull-edits/<date>/` (§8), sent in the place
             /// of the photo's JPG.
             case edit
         }

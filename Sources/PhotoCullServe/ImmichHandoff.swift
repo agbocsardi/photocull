@@ -195,7 +195,7 @@ final class ImmichHandoff: @unchecked Sendable {
     }
 
     /// One date, one file at a time — originals, with an edited keeper's render
-    /// in the place of that photo's JPG (§7/§9). Stops at the first retryable
+    /// in the place of that photo's JPG (§8/§9). Stops at the first retryable
     /// failure and leaves the record pending; Immich's checksum dedupe makes
     /// re-sending the files that already arrived a cheap `duplicate`.
     ///

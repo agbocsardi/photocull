@@ -869,43 +869,6 @@ func suiteFinalizeFailureChecks() throws {
                "no staging left in the archive")
     }
 
-    // A host supplies stored renders (`archiveEdit`) with no dump, as the server
-    // does: a usable one is archived and its original trashed, an unreadable one
-    // keeps the original and is counted and logged. Crop and tilt never reach the
-    // host, so it asks about every RAW-backed keeper (REMOTE-CULL §8).
-    do {
-        let f = try setup()
-        try jpeg(f.input.appendingPathComponent("A.JPG"), red: 0.3)
-        try jpeg(f.input.appendingPathComponent("C.JPG"), red: 0.6)
-        try write(f.input, "A.RAF", Data([61])); try write(f.input, "C.RAF", Data([62]))
-        let aOriginal = try Data(contentsOf: f.input.appendingPathComponent("A.JPG"))
-        let cOriginal = try Data(contentsOf: f.input.appendingPathComponent("C.JPG"))
-        let s = Session.fresh()
-        for stem in ["A", "C"] { s.setCrop(stem, CropRect(x: 0.1, y: 0.1, w: 0.8, h: 0.8)) }
-        try s.save(folder: f.input)
-        let render = f.root.appendingPathComponent("stored-render.jpg")
-        try jpeg(render, red: 0.9)
-        let rendered = try Data(contentsOf: render)
-        let logged = Locked<[String]>([])
-        let hooks = FinalizeHooks(trash: syntheticTrash(f), archiveEdit: { stem in
-            switch stem {
-            case "A": return render
-            case "C": return f.root.appendingPathComponent("absent-render.jpg")
-            default: return nil
-            }
-        }, log: { message in logged.change { $0.append(message) } })
-        let result = try Finalize.run(cfg: f.cfg, date: "date", dump: false, cropMode: .original,
-                                     dumpOverride: nil, hooks: hooks)
-        expect(logged.change { $0 }.contains { $0.contains("C.JPG") && $0.contains("cannot be read") },
-               "the unusable render is logged, never silent")
-        expect(result.archivedEdits == 1, "a host render was archived")
-        expect(result.editFallbacks == 1, "an unreadable host render kept the original")
-        expect(result.dumped == 0 && result.cropped == 0, "no dump was written without one")
-        bytes(f.archive.appendingPathComponent("A.JPG"), rendered, "the host render is A's archive JPG")
-        bytes(f.trash.appendingPathComponent("A.JPG"), aOriginal, "A's original went to the trash")
-        bytes(f.archive.appendingPathComponent("C.JPG"), cOriginal, "C kept its original JPG")
-        expect(!fm.fileExists(atPath: f.input.path), "host renders leave no claims folder")
-    }
     print("FinalizeFailureChecks: \(checks) checks passed; artifacts: \(root.path)")
 }
 #endif

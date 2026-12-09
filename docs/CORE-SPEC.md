@@ -144,12 +144,12 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    ImageWidth/ImageLength/PixelXDimension/PixelYDimension set to the render's, thumbnail
    dropped), its source ICC profile, and its file modification time, while the access time
    is left alone. It counts in `archived` and `archivedEdits`; its original counts in `trashed`.
-   A render that cannot be produced, cannot preserve EXIF (`requireMetadata: true`:
+   A render that cannot be produced or cannot preserve EXIF (`requireMetadata: true`:
    if the source carried EXIF that image-core had to drop whole, fail rather than
-   replacing the original with a metadata-less re-encode), or has no usable stored
-   render when `FinalizeHooks.archiveEdit` is supplied keeps the original JPG, counts
-   in `editFallbacks`, and never fails the run — including the jobs after it: only a
-   failed **dump** export stops admitting new exports, an edit failure is one photo's fallback.
+   replacing the original with a metadata-less re-encode) keeps the original JPG,
+   counts in `editFallbacks`, and never fails the run — including the jobs after it:
+   only a failed **dump** export stops admitting new exports, an edit failure is one
+   photo's fallback.
    **A JPG-only edited keeper is archived unchanged**: nothing would back up a
    replacement.
    The recovery record's per-source plan says `plannedEditedJPEG` /
@@ -177,8 +177,8 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 run a **different policy** on the same machinery (undecided and still-arriving photos
 refused under the lock, destination collisions refused instead of `_2` in the trash as
 well as in the archive, rejected orphan RAWs trashed, a durable finalized marker
-written between the last move and the cleanup, and `archiveEdit` supplying a stored
-render instead of rendering one; `ServerFinalize.swift`, `docs/REMOTE-CULL.md` §8).
+written between the last move and the cleanup; `ServerFinalize.swift`,
+`docs/REMOTE-CULL.md` §8).
 Do not "simplify" that wrapper back to the Mac's behaviour: the defaults above are
 what the Mac needs and the hook-free path must keep them exactly.
 

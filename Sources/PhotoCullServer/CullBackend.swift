@@ -74,21 +74,12 @@ public protocol SyncReceiver: Sendable {
     var maxFileBytes: Int64 { get }
     /// Largest preview body accepted.
     var maxPreviewBytes: Int { get }
-    /// Largest rendered edit body accepted.
-    var maxEditBytes: Int { get }
     /// Largest manifest body accepted.
     var maxManifestBytes: Int { get }
 
     func saveManifest(date: String, body: Data) async throws -> SyncStatusResponse
     func status(date: String) async throws -> SyncStatusResponse
     func storePreview(date: String, stem: String, jpeg: Data) async throws
-    /// Stores a Mac-rendered edited keeper for `stem` (§7). `renderedRotation`
-    /// is the quarter-turn count the Mac rendered it with (nil when the client
-    /// sent none); it is stored beside the render so this host's Finalize can
-    /// refuse a render the session has moved past (§8).
-    func storeEdit(date: String, stem: String, jpeg: Data, renderedRotation: Int?) async throws
-    /// Withdraws `stem`'s stored edit: the photo needs none any more.
-    func withdrawEdit(date: String, stem: String) async throws
     /// Opens `name` for writing at `offset`, which must equal the bytes held.
     func beginUpload(date: String, name: String, offset: Int64) async throws -> any SyncUploadSink
 }
