@@ -38,6 +38,8 @@ let allRunners: [(String, () throws -> Void)] = {
     runners.append(("InboxReconcile", suiteInboxReconcile))
     // The one-time `.photocull.json` import into that store (Slice 1d).
     runners.append(("SidecarImport", suiteSidecarImport))
+    // The v2 upload core: declare, resume, verify, land, complete (Slice 2c).
+    runners.append(("UploadSessions", suiteUploadSessions))
     return runners
 }()
 
