@@ -54,6 +54,12 @@
       <p id="list-error-text">Can’t reach your Mac.</p>
       <button id="list-error-retry" class="mini-btn" type="button">Try again</button>
     </div>
+    <!-- Offline edits whose session could not be determined: kept on this device,
+         never sent, and dropped only by an explicit, confirmed Discard. -->
+    <div id="list-parked" class="notice" hidden>
+      <p id="list-parked-text">Offline edits couldn’t be matched to a session.</p>
+      <button id="list-parked-discard" class="mini-btn danger" type="button">Discard</button>
+    </div>
     <div id="session-list" class="session-list"></div>
     <p id="session-empty" class="notice subtle" hidden>No sessions in the inbox yet.</p>
   </div>

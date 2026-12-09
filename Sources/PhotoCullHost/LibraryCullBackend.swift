@@ -24,6 +24,71 @@ import PhotoCullServer
 // nonisolated: the server awaits it from its own tasks, never on the main actor.
 
 public struct LibraryCullBackend: CullBackend {
+    /// Sessions a crash left `finalizing` are hidden from every list and refuse
+    /// every write, so nothing would ever resolve them. Called once where the
+    /// host is created (docs/ARCHITECTURE.md §2.4 step 3): a finalize whose own
+    /// record says it may have moved files is held `recovering` (read-only until
+    /// the owner repairs it, and resumable from the finalize route once it is),
+    /// and one that moved nothing is `open` again, writable and finalizable.
+    ///
+    /// Idempotent: only `finalizing` rows are touched, and the same folder keeps
+    /// answering the same way until it is repaired. A store that cannot be
+    /// opened or a row that cannot be updated is logged and skipped — startup is
+    /// not the place to fail hard for one session.
+    @discardableResult
+    public static func recoverInterruptedFinalizes(
+        cfg: PCConfig,
+        log: @escaping @Sendable (String) -> Void = { _ in }
+    ) -> (recovering: [String], reopened: [String]) {
+        let root = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.inbox)).deletingLastPathComponent()
+        // No store means no sessions: opening one here would create
+        // `.photocull/state.db` for a library nothing has opened yet.
+        guard FileManager.default.fileExists(atPath: LibraryStore.databasePath(root: root).path) else {
+            return ([], [])
+        }
+        let store: LibraryStore
+        do {
+            store = try LibraryStore(root: root)
+        } catch {
+            log("could not open the library store to settle interrupted finalizes: "
+                + "\(error.localizedDescription)")
+            return ([], [])
+        }
+        defer { store.close() }
+
+        let pending: [SessionRecord]
+        do {
+            pending = try store.sessions().filter { $0.status == .finalizing }
+        } catch {
+            log("could not read sessions to settle interrupted finalizes: \(error.localizedDescription)")
+            return ([], [])
+        }
+
+        var recovering: [String] = []
+        var reopened: [String] = []
+        for record in pending {
+            let interrupted = ServerFinalize.interrupted(cfg: cfg, date: record.folderName)
+            do {
+                if interrupted {
+                    try store.markRecovering(sessionID: record.id)
+                    recovering.append(record.id)
+                    log("session \(record.id) (\(record.folderName)): a finalize was interrupted; "
+                        + "held recovering until its \(ServerFinalize.recoveryRecordName)/claims "
+                        + "folder is repaired")
+                } else {
+                    try store.abandonFinalize(sessionID: record.id)
+                    reopened.append(record.id)
+                    log("session \(record.id) (\(record.folderName)): an interrupted finalize moved "
+                        + "nothing; reopened")
+                }
+            } catch {
+                log("session \(record.id) (\(record.folderName)): could not settle an interrupted "
+                    + "finalize: \(error.localizedDescription)")
+            }
+        }
+        return (recovering, reopened)
+    }
+
     public let hostName: String
     public let cfg: PCConfig
     /// `<parent of inbox>`: the library root that holds `.photocull/state.db`.

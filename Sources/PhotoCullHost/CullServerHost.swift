@@ -100,6 +100,12 @@ public actor CullServerHost {
         // Recheck after awaiting stop(): stop() or a newer reconfigure() may have arrived.
         guard desired == expected else { return }
         let server = CullServer()
+        // Nothing may stay `finalizing` from an earlier run: every list hides it
+        // and every write refuses it (docs/ARCHITECTURE.md §2.4 step 3). Settle
+        // it before the listener answers for this library.
+        LibraryCullBackend.recoverInterruptedFinalizes(cfg: expected.cfg) { message in
+            FileHandle.standardError.write(Data("photocull: \(message)\n".utf8))
+        }
         do {
             try await server.start(host: CullServer.defaultHost,
                                    port: expected.port,

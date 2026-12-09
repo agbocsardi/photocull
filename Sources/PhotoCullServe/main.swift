@@ -84,6 +84,10 @@ func run(_ options: ServeOptions) async throws {
     }
 
     let server = CullServer()
+    // A crash during an earlier finalize may have left a session `finalizing`,
+    // which every list hides and every write refuses: settle it before the
+    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3).
+    LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg, log: log)
     // Edits rendered here are the hand-off's to upload, so only a host without
     // one deletes them as part of the finalize cleanup (§7/§9). A host with a
     // hand-off renders them itself, from the authoritative sidecar it finalizes (§8).

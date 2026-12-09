@@ -13,7 +13,7 @@
 // re-installs this worker when this file's bytes change, so a new shell (the
 // date-keyed outbox migration in store.js/sync.js, for one) reaches an
 // installed PWA only through a new cache name.
-const SHELL_CACHE = 'photocull-shell-v10';
+const SHELL_CACHE = 'photocull-shell-v11';
 const PREVIEW_CACHE = 'photocull-preview-v1';
 const PREVIEW_LIMIT = 400; // ~400 previews ≈ a few hundred MB at the top end
 

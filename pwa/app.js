@@ -49,6 +49,7 @@ const state = {
   filter: 'all',
 
   pending: new Map(), // JSON([stem, field]) -> { value, at }, for the open session
+  parked: [], // outbox records nothing can deliver (their session is unknown)
   lastAt: new Map(), // store key -> highest `at` used (keeps stamps monotonic)
   syncStatus: { pending: 0, offline: false, limited: false },
 
@@ -120,6 +121,7 @@ function cacheElements() {
     'pair-title', 'pair-body', 'pair-form', 'pair-input', 'pair-submit', 'pair-error',
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
+    'list-parked', 'list-parked-text', 'list-parked-discard',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
     'cull-notice',
     'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
@@ -172,6 +174,7 @@ function wireEvents() {
   }
 
   el.refresh.addEventListener('click', () => loadSessions());
+  el.listParkedDiscard.addEventListener('click', () => discardParked());
   el.listErrorRetry.addEventListener('click', () => loadSessions());
   el.unpair.addEventListener('click', unpair);
   el.pairForm.addEventListener('submit', (event) => {
@@ -276,6 +279,7 @@ async function startWithToken(token) {
       if (info.finalized && state.view === 'cull' && state.id === info.date) {
         markSessionClosed('This session was finalized.');
       }
+      refreshParked();
       toast(`Couldn’t sync ${info.count} change${info.count === 1 ? '' : 's'} (${info.message})`);
       if (state.view === 'cull' && state.id === info.date && !info.finalized) pollOnce();
     },
@@ -436,6 +440,7 @@ async function showSessions() {
 
 async function loadSessions({ silent = false } = {}) {
   if (!state.api) return;
+  refreshParked();
   const token = state.token;
   const authGen = state.authGen;
   if (!silent) el.listError.hidden = true;
@@ -464,6 +469,7 @@ async function loadSessions({ silent = false } = {}) {
 }
 
 function renderSessions() {
+  renderParked();
   el.sessionList.textContent = '';
   const rows = document.createDocumentFragment();
 
@@ -538,6 +544,60 @@ function num(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
+// ------------------------------------------------------------ parked edits
+
+/**
+ * Edits an older page filed under a display date that matches no single session
+ * (and every edit whose session the host no longer knows). Nothing will ever
+ * send them, so they are invisible unless the list says so: they stay on disk
+ * until the owner discards them here, explicitly.
+ */
+async function refreshParked() {
+  try {
+    state.parked = await store.parked();
+  } catch {
+    state.parked = [];
+  }
+  renderParked();
+}
+
+function renderParked() {
+  const count = state.parked.length;
+  el.listParked.hidden = count === 0;
+  if (!count) return;
+  el.listParkedText.textContent =
+    `${count} offline edit${count === 1 ? '' : 's'} couldn’t be matched to a session, ` +
+    'so the server will never receive them.';
+}
+
+/** Parked records that may belong to the open session: keyed by its id, or by
+ * its display date (a legacy record whose session id could not be determined). */
+function parkedForSession() {
+  const id = state.id;
+  const date = state.date;
+  return (state.parked || []).filter(
+    (rec) => rec.date === id || (date && rec.date === date),
+  );
+}
+
+async function discardParked() {
+  const count = state.parked.length;
+  if (!count) return;
+  const edit = count === 1 ? 'edit' : 'edits';
+  if (!confirm(`Discard ${count} offline ${edit}? They can’t be matched to a session, so they can never be sent.`)) {
+    return;
+  }
+  try {
+    await store.discardParked();
+  } catch (err) {
+    console.error('could not discard parked edits', err);
+    toast('Couldn’t discard those edits.');
+    return;
+  }
+  await refreshParked();
+  toast(`Discarded ${count} offline ${edit}.`);
+}
+
 // ------------------------------------------------------------- culling view
 
 async function openSession(id) {
@@ -605,6 +665,7 @@ async function openSession(id) {
 }
 
 async function loadPending(id) {
+  await refreshParked();
   const records = (await store.allPending()).filter((rec) => rec.date === id && !rec.parked);
   state.pending.clear();
   for (const rec of records) {
@@ -1802,6 +1863,14 @@ function showFinalizePlan(counts) {
       'empties after its retention period. The session leaves the inbox. ' +
       'This cannot be undone from the app.';
   }
+  // Parked edits for this date are never sent, so a finalize that looks fully
+  // decided is not: say so in the confirmation that lists what will move.
+  const parked = parkedForSession().length;
+  if (parked > 0) {
+    el.finBody.textContent +=
+      ` ${parked} offline edit${parked === 1 ? '' : 's'} for this date couldn’t be matched ` +
+      'to a session and will not be sent.';
+  }
   el.finConfirm.disabled = counts.undecided > 0;
 }
 
@@ -1875,10 +1944,15 @@ async function confirmFinalize() {
     const left = state.sync ? await state.sync.settle(id) : 0;
     if (stale()) return;
     if (left !== 0) {
+      const parked = parkedForSession().length;
+      const parkedNote =
+        parked > 0
+          ? ` ${parked} parked offline edit${parked === 1 ? '' : 's'} for this date will never be sent.`
+          : '';
       showFinalizeError(
-        left > 0
+        (left > 0
           ? `${left} change${left === 1 ? '' : 's'} on this device ${left === 1 ? 'has' : 'have'} not reached the server yet. Nothing was finalized; try again once synced.`
-          : 'Sync stopped. Nothing was finalized.',
+          : 'Sync stopped. Nothing was finalized.') + parkedNote,
       );
       return;
     }

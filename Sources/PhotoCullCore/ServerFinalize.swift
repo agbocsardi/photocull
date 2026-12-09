@@ -85,15 +85,20 @@ public enum ServerFinalize {
     ///
     /// The API's store is authoritative for decisions and edits
     /// (docs/ARCHITECTURE.md §2.4), while Finalize's own machinery still reads the
-    /// sidecar: a host calls this before `run` so the moves act on exactly the
-    /// store's state, with the store's own per-field stamps. The folder is
-    /// opened the way `run` opens it (a pinned, no-follow descriptor), so a
-    /// symlinked or replaced folder is refused with nothing written.
+    /// sidecar: a host merges the sidecar and the store per field and calls this
+    /// with the result before `run`, so the moves act on exactly that state. The
+    /// folder is opened the way `run` opens it (a pinned, no-follow descriptor),
+    /// so a symlinked or replaced folder is refused with nothing written.
     public static func writeSidecar(_ session: Session, cfg: PCConfig, date: String) throws {
         try FinalizeDirectory.basename(date)
         let directory = try FinalizeDirectory(try Finalize.inboxFolder(cfg: cfg, date: date))
         try session.save(folder: directory.url)
     }
+
+    /// The record Finalize leaves in the session folder when it stops between
+    /// two moves (`FinalizeRecovery.name`). `run` refuses a folder that still has
+    /// one instead of guessing the state of files it may have moved.
+    public static let recoveryRecordName = FinalizeRecovery.name
 
     /// True when a failed `run` may have moved a file: it left its recovery
     /// record or a claims folder in the session folder. A failure that left
@@ -106,7 +111,7 @@ public enum ServerFinalize {
             return true
         }
         return names.contains { name in
-            name == FinalizeRecovery.name || name.hasPrefix(".photocull-claims-")
+            name == Self.recoveryRecordName || name.hasPrefix(".photocull-claims-")
         }
     }
 

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import PhotoCullCore
 import PhotoCullHost
 import PhotoCullServer
@@ -239,6 +244,10 @@ func suiteCoreFinalizer() throws {
         try store.beginFinalize(sessionID: finalizingID)
         try store.markRecovering(sessionID: recoveringID)
         store.close()
+        // Its interrupted moves are not repaired yet: the recovery record is
+        // still there, so the route must not resume it.
+        try writeFile(sessionFile(root, "2026-01-07", ServerFinalize.recoveryRecordName),
+                      Data("{\"invocation\":\"x\"}".utf8))
 
         let finalizer = CoreFinalizer(cfg: cfg)
         do {
@@ -250,10 +259,13 @@ func suiteCoreFinalizer() throws {
         }
         do {
             _ = try await finalizer.finalize(sessionID: recoveringID)
-            check(false, "a recovering session cannot be finalized")
+            check(false, "an unrepaired recovering session cannot be finalized")
         } catch let error as CullBackendError {
-            if case .locked = error { check(true, "recovering is 409") }
-            else { check(false, "recovering is 409 (got \(error))") }
+            if case .conflict(let message) = error {
+                check(message.contains("recovering"), "recovering is a 409 that says it is recovering")
+            } else {
+                check(false, "recovering is a 409 conflict (got \(error))")
+            }
         }
         checkEqual(try status(root, finalizingID), .finalizing,
                    "a refused claim leaves the state it found")
@@ -302,5 +314,280 @@ func suiteCoreFinalizer() throws {
               "a claims folder means files may have moved")
         check(ServerFinalize.interrupted(cfg: cfg, date: "2026-01-09"),
               "a missing folder after a failure counts as interrupted")
+    }
+
+    // MARK: - the sidecar and the store are merged per field, both ways
+
+    asyncBlock("sidecar-newer") {
+        let (root, cfg) = try tempLibrary("sidecar-newer")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-01"
+        try writeFile(sessionFile(root, date, "DSCF0100.JPG"), Data(repeating: 0x51, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0100", value: .decision(.keep), at: at),
+        ])
+        // The Mac still writes the sidecar: its later reject must not be
+        // overwritten by the older store state.
+        let mac = Session(version: 1, decisions: [:], lastIndex: 0, crops: [:])
+        mac.set("DSCF0100", .reject, at: at + 1_000)
+        try mac.save(folder: sessionFolder(root, date))
+        // A taken trash name refuses the finalize before any move (the merged
+        // decision is `reject`, so the trash is its destination).
+        try writeFile(trashed(root, date, "DSCF0100.JPG"), Data(repeating: 0x00, count: 4))
+
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "a taken archive name is refused")
+        } catch let error as CullBackendError {
+            if case .conflict(let message) = error {
+                check(message.contains("already exists"), "the collision is refused before moving")
+            } else {
+                check(false, "a collision is a 409 conflict (got \(error))")
+            }
+        }
+        checkEqual(try status(root, id), .open, "a refused finalize reopens the session")
+
+        // Nothing is lost in either direction: the Mac's newer reject reached the
+        // store with its own stamp, and the sidecar still holds it.
+        let store = try LibraryStore(root: root)
+        let decision = try store.decisions(sessionID: id).first { $0.stem == "DSCF0100" }
+        store.close()
+        checkEqual(decision?.decision, .reject, "the sidecar's newer reject was merged into the store")
+        checkEqual(decision?.decisionAt, at + 1_000, "and kept the Mac's own stamp")
+        let sidecar = try Session.load(folder: sessionFolder(root, date))
+        checkEqual(sidecar.get("DSCF0100"), .reject, "the sidecar still carries the Mac's reject")
+        checkEqual(sidecar.stamp("DSCF0100", .decision), at + 1_000,
+                   "… with the stamp the Mac gave it")
+
+        // With the collision gone, the merged decision is what moves.
+        try FileManager.default.removeItem(at: trashed(root, date, "DSCF0100.JPG"))
+        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+        checkEqual(summary.reject, 1, "the Mac's merged reject is what Finalize moves")
+        checkEqual(summary.keep, 0, "… and the phone's older keep is not")
+        check(exists(trashed(root, date, "DSCF0100.JPG")), "the merged reject is trashed")
+        check(!exists(archived(root, date, "DSCF0100.JPG")), "it is not archived")
+    }
+
+    asyncBlock("sidecar-merge-both-ways") {
+        let (root, cfg) = try tempLibrary("sidecar-merge")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-02"
+        try writeFile(sessionFile(root, date, "DSCF0110.JPG"), Data(repeating: 0x52, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0110", value: .decision(.keep), at: at),
+            SessionChange(stem: "DSCF0110", value: .rotation(1), at: at),
+            SessionChange(stem: "DSCF0110", value: .tilt(1), at: at),
+        ])
+        // One mixed sidecar: a rotation the Mac made later (wins), a decision and
+        // a tilt it wrote earlier (lose), and the Go app's cursor.
+        let mac = Session(version: 1, decisions: [:], lastIndex: 7, crops: [:])
+        mac.set("DSCF0110", .reject, at: at - 500)
+        mac.setQuarter("DSCF0110", 2, at: at + 500)
+        mac.setTilt("DSCF0110", -1.5, at: at - 500)
+        try mac.save(folder: sessionFolder(root, date))
+        try writeFile(archived(root, date, "DSCF0110.JPG"), Data(repeating: 0x00, count: 4))
+
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "the taken archive name is refused")
+        } catch let error as CullBackendError {
+            if case .conflict = error { check(true, "the collision is a 409 conflict") }
+            else { check(false, "a collision is a 409 conflict (got \(error))") }
+        }
+        checkEqual(try status(root, id), .open, "the refusal reopens the session")
+
+        let store = try LibraryStore(root: root)
+        let decision = try store.decisions(sessionID: id).first { $0.stem == "DSCF0110" }
+        store.close()
+        checkEqual(decision?.decision, .keep, "the store's newer decision is not regressed")
+        checkEqual(decision?.decisionAt, at, "… and keeps its stamp")
+        checkEqual(decision?.rotation, 2, "the sidecar's newer rotation was pushed into the store")
+        checkEqual(decision?.rotationAt, at + 500, "… with the Mac's stamp")
+        checkClose(decision?.tilt ?? 0, 1.0, 0.001, "the sidecar's older tilt does not win in the store")
+
+        let sidecar = try Session.load(folder: sessionFolder(root, date))
+        checkEqual(sidecar.get("DSCF0110"), .keep, "the sidecar takes the store's newer decision")
+        checkEqual(sidecar.stamp("DSCF0110", .decision), at, "… with the store's stamp")
+        checkEqual(sidecar.quarterTurns(for: "DSCF0110"), 2, "… and keeps the Mac's newer rotation")
+        checkEqual(sidecar.stamp("DSCF0110", .rotation), at + 500, "… with its stamp")
+        checkClose(sidecar.tilt(for: "DSCF0110"), 1.0, 0.001, "the older sidecar tilt is replaced")
+        checkEqual(sidecar.stamp("DSCF0110", .tilt), at, "no stamp is lowered to make that happen")
+        checkEqual(sidecar.lastIndex, 7, "the sidecar's own cursor survives the merge")
+    }
+
+    // MARK: - a finalize left `finalizing` is settled at startup
+
+    asyncBlock("startup-recovery") {
+        let (root, cfg) = try tempLibrary("startup-recovery")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFile(sessionFile(root, "2026-02-03", "DSCF0150.JPG"), Data(repeating: 0x53, count: 8))
+        try writeFile(sessionFile(root, "2026-02-04", "DSCF0151.JPG"), Data(repeating: 0x54, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        var ids: [String: String] = [:]
+        for summary in try await backend.listSessions() { ids[summary.date] = summary.id }
+        guard let interruptedID = ids["2026-02-03"], let cleanID = ids["2026-02-04"] else {
+            check(false, "both sessions were opened")
+            return
+        }
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: interruptedID)
+        try store.beginFinalize(sessionID: cleanID)
+        store.close()
+        check(!(try await backend.listSessions()).contains { $0.id == interruptedID },
+              "a finalizing session is hidden from the list")
+        try writeFile(sessionFile(root, "2026-02-03", ServerFinalize.recoveryRecordName),
+                      Data("{\"invocation\":\"x\"}".utf8))
+
+        let outcome = LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg)
+        checkEqual(outcome.recovering, [interruptedID], "the finalize that may have moved files is held")
+        checkEqual(outcome.reopened, [cleanID], "the finalize that moved nothing is reopened")
+        checkEqual(try status(root, interruptedID), .recovering, "… as recovering")
+        checkEqual(try status(root, cleanID), .open, "… and as open")
+        check((try await backend.listSessions()).contains { $0.id == interruptedID },
+              "a recovering session is listed again instead of staying hidden")
+        check((try await backend.listSessions()).contains { $0.id == cleanID },
+              "a reopened session is listed again")
+
+        let again = LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg)
+        check(again.recovering.isEmpty && again.reopened.isEmpty,
+              "a second startup pass changes nothing")
+    }
+
+    // MARK: - a recovering session resumes once its repair is done
+
+    asyncBlock("recovering-resumes") {
+        let (root, cfg) = try tempLibrary("recovering-resumes")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-05"
+        try writeFile(sessionFile(root, date, "DSCF0160.JPG"), Data(repeating: 0x55, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0160", value: .decision(.keep), at: at),
+        ])
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: id)
+        try store.markRecovering(sessionID: id)
+        store.close()
+        check(!ServerFinalize.interrupted(cfg: cfg, date: date),
+              "the folder has no recovery record or claims left")
+
+        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+        checkEqual(summary.status, "finalized", "a repaired recovering session resumes and finalizes")
+        checkEqual(summary.keep, 1, "its keeper is what moved")
+        checkEqual(try status(root, id), .finalized, "and the store row is finalized")
+        check(exists(archived(root, date, "DSCF0160.JPG")), "the keeper is archived")
+    }
+
+    asyncBlock("recovering-unrepaired") {
+        let (root, cfg) = try tempLibrary("recovering-unrepaired")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-06"
+        try writeFile(sessionFile(root, date, "DSCF0170.JPG"), Data(repeating: 0x56, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0170", value: .decision(.keep), at: at),
+        ])
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: id)
+        try store.markRecovering(sessionID: id)
+        store.close()
+        try writeFile(sessionFile(root, date, ServerFinalize.recoveryRecordName),
+                      Data("{\"invocation\":\"x\"}".utf8))
+
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "Finalize does not resume an interrupted run by itself")
+        } catch let error as CullBackendError {
+            if case .conflict(let message) = error {
+                check(message.contains("recovering"), "the 409 says the session is recovering")
+                check(message.contains(ServerFinalize.recoveryRecordName),
+                      "the 409 names the recovery record to inspect")
+                check(message.contains("finalize again"), "the 409 says how to retry")
+            } else {
+                check(false, "an unrepaired recovering session is a 409 conflict (got \(error))")
+            }
+        }
+        checkEqual(try status(root, id), .recovering, "the session is left recovering, not guessed")
+        check(exists(sessionFile(root, date, "DSCF0170.JPG")), "nothing moved")
+        check(!exists(archived(root, date, "DSCF0170.JPG")), "nothing was archived")
+    }
+
+    // MARK: - only a failure after the moves may have started needs recovery
+
+    asyncBlock("nothing-moved-reopens") {
+        let (root, cfg) = try tempLibrary("nothing-moved")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-07"
+        try writeFile(sessionFile(root, date, "DSCF0180.JPG"), Data(repeating: 0x57, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0180", value: .decision(.keep), at: at),
+        ])
+        // The archive's day folder is a file: Finalize fails before it takes the
+        // lock, so nothing moved and the session must be writable again.
+        try writeFile(root.appendingPathComponent("archive").appendingPathComponent(date),
+                      Data(repeating: 0x00, count: 4))
+
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "an unusable archive folder fails the finalize")
+        } catch let error as CullBackendError {
+            if case .failure = error { check(true, "the failure is a 500") }
+            else { check(false, "the failure is a 500 (got \(error))") }
+        }
+        checkEqual(try status(root, id), .open, "a failure that moved nothing reopens the session")
+        check(exists(sessionFile(root, date, "DSCF0180.JPG")), "the photo is still in the inbox")
+    }
+
+    asyncBlock("moves-may-have-started-recovers") {
+        // Running as root an unwritable destination would still be written, so
+        // the failure below could not be provoked.
+        if geteuid() == 0 {
+            check(true, "skipped: an unwritable archive does not stop root")
+            return
+        }
+        let (root, cfg) = try tempLibrary("moved")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let date = "2026-02-08"
+        try writeFile(sessionFile(root, date, "DSCF0190.JPG"), Data(repeating: 0x58, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        let at = LibraryStore.nowMilliseconds()
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0190", value: .decision(.keep), at: at),
+        ])
+        // An existing, unwritable archive day folder: the move itself fails,
+        // after the lock and the last refusal check.
+        let day = root.appendingPathComponent("archive").appendingPathComponent(date)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        guard chmod(day.path, 0o555) == 0 else {
+            check(false, "could not make the archive day folder unwritable")
+            return
+        }
+
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "the unwritable archive fails the finalize")
+        } catch let error as CullBackendError {
+            if case .failure = error { check(true, "the move failure is a 500") }
+            else { check(false, "the move failure is a 500 (got \(error))") }
+        }
+        _ = chmod(day.path, 0o755)
+        check(ServerFinalize.interrupted(cfg: cfg, date: date),
+              "the failed move left its recovery record or claims")
+        checkEqual(try status(root, id), .recovering,
+                   "a failure after the moves may have started is held recovering")
     }
 }
