@@ -149,48 +149,83 @@ extension CullServer {
             return try jsonResponse(SessionsResponse(sessions: sessions))
         }
 
-        router.get("api/sessions/:date") { _, context in
-            let date = try requiredParameter("date", context)
-            let detail = try await backend.sessionDetail(date: date)
+        router.get("api/sessions/:id") { _, context in
+            let id = try requiredParameter("id", context)
+            let detail = try await backend.sessionDetail(id: id)
             return try jsonResponse(detail)
         }
 
-        router.get("api/sessions/:date/photos/:stem/preview") { request, context in
-            let date = try requiredParameter("date", context)
+        router.get("api/sessions/:id/photos/:stem/preview") { request, context in
+            let id = try requiredParameter("id", context)
             let stem = try requiredParameter("stem", context)
-            let asset = try await backend.preview(date: date, stem: stem)
-
-            var headers = HTTPFields()
-            headers[.eTag] = quotedETag(asset.etag)
-            headers[.cacheControl] = "private, max-age=31536000, immutable"
-            if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, asset.etag) {
-                return Response(status: .notModified, headers: headers)
-            }
-            headers[.contentType] = "image/jpeg"
-            return Response(status: .ok, headers: headers,
-                            body: .init(byteBuffer: ByteBuffer(bytes: try bodyBytes(of: asset))))
+            return try await imageResponse(request, asset: backend.preview(id: id, stem: stem))
         }
 
-        router.post("api/sessions/:date/changes") { request, context in
-            let date = try requiredParameter("date", context)
+        // §3.1: the verified full-res JPG, for a client's 1:1 zoom. Same ETag,
+        // `304` and `immutable` semantics as the preview: ingest is write-once.
+        router.get("api/sessions/:id/photos/:stem/original") { request, context in
+            let id = try requiredParameter("id", context)
+            let stem = try requiredParameter("stem", context)
+            return try await imageResponse(request, asset: backend.original(id: id, stem: stem))
+        }
+
+        router.post("api/sessions/:id/changes") { request, context in
+            let id = try requiredParameter("id", context)
             let payload: ChangesBody = try decodeJSON(try await collectBody(request, maxBytes: maxBodyBytes))
             guard payload.changes.count <= maxChanges else {
                 throw HTTPError(.badRequest, message: "too many changes (max \(maxChanges) per request)")
             }
             let changes = try payload.changes.map(validated)
-            let detail = try await backend.applyChanges(date: date, changes: changes)
+            let detail = try await backend.applyChanges(id: id, changes: changes)
             return try jsonResponse(detail)
         }
 
         // §8: only a host that owns the photos registers this, so the Mac's
-        // embedded API keeps answering 404 here.
+        // embedded API keeps answering 404 here. The host resolves the id to
+        // its session record.
         if let finalize {
-            router.post("api/sessions/:date/finalize") { request, context in
-                let date = try requiredParameter("date", context)
+            router.post("api/sessions/:id/finalize") { request, context in
+                let id = try requiredParameter("id", context)
                 try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
-                return try jsonResponse(try await finalize.finalize(date: date))
+                return try jsonResponse(try await finalize.finalize(sessionID: id))
             }
         }
+    }
+
+    /// One JPEG response with the shared cache contract: a quoted `ETag`,
+    /// `If-None-Match` → `304`, and either `immutable` (content-addressed bytes:
+    /// a preview, or an original whose hash the store recorded) or a
+    /// revalidating cache entry when the validator had to be read from the file.
+    private static func imageResponse(_ request: Request,
+                                      asset: PreviewAsset) async throws -> Response {
+        // An original with no recorded hash is validated by the descriptor its
+        // bytes come from: one open, one stamp, one read.
+        if let url = asset.fileURL, asset.etag == nil {
+            let file = try OpenOriginal(url)
+            defer { file.close() }
+            return try jpegResponse(request, etag: file.etag, immutable: false) {
+                try file.readAll()
+            }
+        }
+        let etag = asset.etag ?? ""
+        return try jpegResponse(request, etag: etag, immutable: true) {
+            try bodyBytes(of: asset)
+        }
+    }
+
+    private static func jpegResponse(_ request: Request, etag: String, immutable: Bool,
+                                     bytes: () throws -> Data) throws -> Response {
+        var headers = HTTPFields()
+        headers[.eTag] = quotedETag(etag)
+        headers[.cacheControl] = immutable
+            ? "private, max-age=31536000, immutable"
+            : "private, no-cache"
+        if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, etag) {
+            return Response(status: .notModified, headers: headers)
+        }
+        headers[.contentType] = "image/jpeg"
+        return Response(status: .ok, headers: headers,
+                        body: .init(byteBuffer: ByteBuffer(bytes: try bytes())))
     }
 }
 
@@ -340,7 +375,7 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
     }
 }
 
-/// `POST /api/sessions/{date}/finalize` carries no data: the body is absent, or
+/// `POST /api/sessions/{id}/finalize` carries no data: the body is absent, or
 /// it says exactly `{"confirm": true}` (§8). Strict on purpose: an unknown field
 /// would be a client that expects something this route does not do.
 private func confirmFinalize(_ data: Data) throws {
@@ -450,6 +485,74 @@ private func normalizedCrop(_ rect: CropRect) throws -> CropRect? {
 
 // MARK: - Preview bytes and ETags
 
+/// An original opened once, so the ETag it answers with is the stamp of the very
+/// descriptor its bytes are read from: a `304` can never describe other bytes,
+/// and a file replaced between a stat and a read is impossible.
+private struct OpenOriginal {
+    let fd: Int32
+    let etag: String
+
+    init(_ url: URL) throws {
+        let opened = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard opened >= 0 else {
+            throw CullBackendError.failure("original could not be read")
+        }
+        var st = stat()
+        guard fstat(opened, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            _ = Self.sysClose(opened)
+            throw CullBackendError.failure("original could not be read")
+        }
+        fd = opened
+        etag = "live-\(st.st_size)-\(Self.modificationTime(st))"
+    }
+
+    func readAll() throws -> Data {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Self.sysRead(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw CullBackendError.failure("original could not be read")
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        return data
+    }
+
+    func close() {
+        _ = Self.sysClose(fd)
+    }
+
+    // Spelled through the platform module so the methods above cannot shadow the
+    // POSIX calls.
+    private static func sysClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #else
+        return Glibc.close(fd)
+        #endif
+    }
+
+    private static func sysRead(_ fd: Int32, _ buffer: inout [UInt8], _ count: Int) -> Int {
+        #if canImport(Darwin)
+        return Darwin.read(fd, &buffer, count)
+        #else
+        return Glibc.read(fd, &buffer, count)
+        #endif
+    }
+
+    private static func modificationTime(_ st: stat) -> UInt64 {
+        #if canImport(Darwin)
+        let seconds = Int64(st.st_mtimespec.tv_sec), nanos = Int64(st.st_mtimespec.tv_nsec)
+        #else
+        let seconds = Int64(st.st_mtim.tv_sec), nanos = Int64(st.st_mtim.tv_nsec)
+        #endif
+        return UInt64(max(seconds, 0)) &* 1_000_000_000 &+ UInt64(max(nanos, 0))
+    }
+}
+
 private func bodyBytes(of asset: PreviewAsset) throws -> Data {
     if let data = asset.data { return data }
     guard let url = asset.fileURL else {
@@ -547,6 +650,7 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             case let .conflict(message): return Described(status: .conflict, message: message)
             case let .finalized(message):
                 return Described(status: .conflict, message: message, finalized: true)
+            case let .gone(message): return Described(status: .gone, message: message)
             case let .failure(message): return Described(status: .internalServerError, message: message)
             }
         case let error as SyncReceiverError:

@@ -66,18 +66,26 @@ public enum InboxReconcile {
 
     /// `<root>/inbox/<folderName>`, the folder a session's files live in.
     public static func inboxFolder(store: LibraryStore, folderName: String) -> URL {
-        store.rootURL.appendingPathComponent("inbox", isDirectory: true)
-            .appendingPathComponent(folderName, isDirectory: true)
+        inboxFolder(inbox: store.inboxURL(), folderName: folderName)
+    }
+
+    /// `inbox/<folderName>` for a host whose configured inbox is not
+    /// `<root>/inbox` (see `LibraryStore.inboxURL(_:)`).
+    public static func inboxFolder(inbox: URL, folderName: String) -> URL {
+        inbox.appendingPathComponent(folderName, isDirectory: true)
     }
 
     /// Reconciles the folder of an existing session, using the extension sets of
     /// the running configuration (read from memory; no config file is touched).
+    /// `inbox` is the host's configured inbox folder; the default is
+    /// `<root>/inbox`.
     @discardableResult
     public static func reconcile(store: LibraryStore, sessionID: String,
-                                 config: PCConfig) throws -> InboxReconcileSummary {
+                                 config: PCConfig, inbox: URL? = nil) throws -> InboxReconcileSummary {
         let session = try store.requireWritable(sessionID: sessionID)
         return try reconcile(store: store, sessionID: sessionID,
-                             folder: inboxFolder(store: store, folderName: session.folderName),
+                             folder: inboxFolder(inbox: store.inboxURL(inbox),
+                                                 folderName: session.folderName),
                              jpgExtensions: config.jpgExtSet, rawExtensions: config.rawExtSet)
     }
 

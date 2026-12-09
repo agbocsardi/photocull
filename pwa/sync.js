@@ -1,6 +1,12 @@
 // Outbox flusher. Every cull change is written to IndexedDB first, then POSTed
 // in per-session batches. The server merge rule makes replays idempotent, so a
 // batch that 409s or dies on the network is simply retried later.
+//
+// An outbox written by an older page is keyed by the session's display date
+// while every route is keyed by the session id. `migrateLegacy` re-keys what
+// maps unambiguously before anything is flushed, and parks what does not: an
+// unsent edit is never posted to an id it does not belong to, and never deleted
+// because that id answered 404.
 
 import { ApiError } from './api.js';
 import * as store from './store.js';
@@ -9,6 +15,11 @@ const FIRST_DELAY = 2000;
 const MAX_DELAY = 60000;
 const MAX_BATCH_CHANGES = 500;
 const MAX_BATCH_BYTES = 900_000;
+
+/** A legacy outbox key: `YYYY-MM-DD` or `undated`, never a session id (a UUID). */
+function legacyKey(value) {
+  return typeof value === 'string' && (/^\d{4}-\d{2}-\d{2}$/.test(value) || value === 'undated');
+}
 
 export class Sync {
   constructor({ api, seq, onStatus, onSession, onAuthError, onDropped, onPeerSync }) {
@@ -33,6 +44,8 @@ export class Sync {
     this.backoff = FIRST_DELAY;
     this.timer = 0;
     this.retryTimer = 0;
+    this.migrated = false; // the date-keyed outbox upgrade has run
+    this.migrating = null;
 
     this._onOnline = () => {
       if (this.disposed) return;
@@ -87,6 +100,74 @@ export class Sync {
     this.pending = pending;
     this.publish();
     return this.pending;
+  }
+
+  /**
+   * Upgrade step for an outbox keyed by date. For every record whose key is
+   * date-shaped, ask the host for its sessions and re-key the record when exactly
+   * one open session has that date. Zero candidates (the host has not opened
+   * that folder yet) keep the record and retry on the next flush; several (two
+   * shoots on the same day) park it, because a guess could file an edit under
+   * another shoot's photo.
+   *
+   * Runs before every flush while any date-keyed record is left, and only while
+   * it can reach the host: a failure leaves every record as it was.
+   */
+  async migrateLegacy() {
+    if (this.migrated) return true;
+    if (this.migrating) return this.migrating;
+    if (this.disposed || !this.api) return false;
+    const run = (async () => {
+      const legacy = (await store.allPending()).filter((rec) => !rec.parked && legacyKey(rec.date));
+      if (!legacy.length) {
+        this.migrated = true;
+        return true;
+      }
+      let sessions;
+      try {
+        sessions = await this.api.sessions();
+      } catch {
+        return false; // offline or unauthorized: try again on the next flush
+      }
+      if (this.disposed) return false;
+      const byDate = new Map();
+      for (const session of sessions) {
+        if (!session || typeof session.date !== 'string' || typeof session.id !== 'string') continue;
+        if (!byDate.has(session.date)) byDate.set(session.date, []);
+        byDate.get(session.date).push(session.id);
+      }
+      let rekeyed = 0;
+      let parked = 0;
+      let waiting = 0;
+      for (const rec of legacy) {
+        const candidates = byDate.get(rec.date) || [];
+        if (candidates.length === 1) {
+          // A record an older page rewrote while we looked is left for the next
+          // pass rather than counted as done.
+          if (await store.rekeyChange(rec, candidates[0])) rekeyed += 1;
+          else waiting += 1;
+        } else if (candidates.length > 1) {
+          if (await store.parkChange(rec)) parked += 1;
+        } else {
+          waiting += 1;
+        }
+      }
+      if (rekeyed || parked) {
+        console.info(`outbox: re-keyed ${rekeyed} date-keyed change(s), parked ${parked} ambiguous`);
+        await this.refresh();
+      }
+      // Nothing left to resolve: every date-keyed record found its session. A
+      // record whose date has no session yet keeps the migration running so the
+      // next flush retries it, but it is never sent until then.
+      this.migrated = waiting === 0;
+      return true;
+    })();
+    this.migrating = run;
+    try {
+      return await run;
+    } finally {
+      this.migrating = null;
+    }
   }
 
   /** Ask for a flush soon (coalesces bursts of edits). */
@@ -177,6 +258,17 @@ export class Sync {
       this.publish();
       return { status: 'retry' };
     }
+    if (err.status === 404) {
+      // A 404 can mean two things: this session does not exist on the host (an
+      // id from a library rebuilt under us, or a record the old page filed
+      // under a date) or the batch names a stem the session no longer has.
+      // Deleting an edit whose session is merely unknown would lose it, so ask
+      // before dropping anything.
+      const known = await this.sessionKnown(date);
+      if (this.disposed) return { status: 'stopped' };
+      if (known === null) return { status: 'retry' }; // could not ask: keep the edits
+      if (!known) return this.parkChunk(date, chunk, err.message);
+    }
     if ((err.status === 400 || err.status === 404) && chunk.length > 1) {
       // Isolate bad record(s) (or a stem the host no longer has) without
       // discarding valid edits in the same batch.
@@ -193,6 +285,41 @@ export class Sync {
     }
     // Single invalid 400 record or 404 (session/stem gone): drop only this chunk.
     return this.dropChunk(date, chunk, err.message, Boolean(err.finalized));
+  }
+
+  /**
+   * Whether the host knows session `id`: `true`/`false`, or `null` when the
+   * question could not be answered (offline, unauthorized). Only a 404 asks,
+   * so this is one extra list request in a rare case.
+   */
+  async sessionKnown(id) {
+    if (!this.api) return null;
+    let sessions;
+    try {
+      sessions = await this.api.sessions();
+    } catch {
+      return null;
+    }
+    return sessions.some((session) => session && session.id === id);
+  }
+
+  /**
+   * Keep a chunk whose session id the host does not know: parked records are
+   * never sent again and never deleted, so an unsent edit is not thrown away
+   * because a route answered 404. The UI stops showing them as pending, since
+   * nothing will deliver them.
+   */
+  async parkChunk(date, chunk, message) {
+    const parkedRecords = [];
+    for (const rec of chunk) {
+      if (await store.parkChange(rec)) parkedRecords.push(rec);
+    }
+    if (this.disposed) return { status: 'stopped' };
+    this.broadcastResolved(parkedRecords);
+    await this.refresh();
+    if (this.disposed) return { status: 'stopped' };
+    this.onDropped({ date, count: chunk.length, message, removed: parkedRecords, finalized: false });
+    return { status: 'dropped' };
   }
 
   async dropChunk(date, chunk, message, finalized) {
@@ -217,7 +344,10 @@ export class Sync {
     if (this.disposed) return -1;
     await this.flush();
     if (this.disposed) return -1;
-    return (await store.allPending()).filter((rec) => rec.date === date).length;
+    // Only what can still be delivered counts: a parked or date-keyed record
+    // will never reach `date`, so it must not block a finalize forever.
+    return store.flushable(await store.allPending())
+      .filter((rec) => rec.date === date && !legacyKey(rec.date)).length;
   }
 
   flush() {
@@ -234,7 +364,12 @@ export class Sync {
     this.busy = true;
     this.queued = false;
     try {
-      const records = await store.allPending();
+      // An outbox written by an older page is keyed by date: re-key it onto the
+      // session ids before anything is posted, and never send what is left.
+      await this.migrateLegacy();
+      if (this.disposed) return;
+      const records = store.flushable(await store.allPending())
+        .filter((rec) => !legacyKey(rec.date));
       if (this.disposed) return;
       this.pending = records.length;
       this.publish();

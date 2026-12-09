@@ -44,6 +44,11 @@ let allRunners: [(String, () throws -> Void)] = {
     // one uploader both hosts run (Slice 2). Driven by a stub client.
     runners.append(("ImmichQueue", suiteImmichQueue))
     runners.append(("ImmichUploader", suiteImmichUploader))
+    // The culling API's host side on that store: sessions by id (Slice 2a).
+    runners.append(("LibraryCullBackend", suiteLibraryCullBackend))
+    // The finalize route on that store: claim, store-authoritative sidecar,
+    // finalized commit, and the reopen/recovering responses to a refusal.
+    runners.append(("CoreFinalizer", suiteCoreFinalizer))
     return runners
 }()
 

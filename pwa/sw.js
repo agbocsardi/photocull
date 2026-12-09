@@ -9,7 +9,11 @@
 // so this worker adds it. The token lives in IndexedDB next to the outbox and is
 // also pushed in by the page on every load.
 
-const SHELL_CACHE = 'photocull-shell-v9';
+// Bump the shell cache name whenever a shell asset changes: the browser only
+// re-installs this worker when this file's bytes change, so a new shell (the
+// date-keyed outbox migration in store.js/sync.js, for one) reaches an
+// installed PWA only through a new cache name.
+const SHELL_CACHE = 'photocull-shell-v11';
 const PREVIEW_CACHE = 'photocull-preview-v1';
 const PREVIEW_LIMIT = 400; // ~400 previews ≈ a few hundred MB at the top end
 

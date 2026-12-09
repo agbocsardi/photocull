@@ -81,6 +81,58 @@ public enum ServerFinalize {
         return URL(fileURLWithPath: inbox).deletingLastPathComponent().appendingPathComponent("trash")
     }
 
+    /// Writes `session` into the session folder's `.photocull.json`.
+    ///
+    /// The API's store is authoritative for decisions and edits
+    /// (docs/ARCHITECTURE.md §2.4), while Finalize's own machinery still reads the
+    /// sidecar: a host merges the sidecar and the store per field and calls this
+    /// with the result before `run`, so the moves act on exactly that state. The
+    /// folder is opened the way `run` opens it (a pinned, no-follow descriptor),
+    /// so a symlinked or replaced folder is refused with nothing written.
+    public static func writeSidecar(_ session: Session, cfg: PCConfig, date: String) throws {
+        try FinalizeDirectory.basename(date)
+        // Through the session-folder lock the Mac's saves and Finalize take, as a
+        // per-field merge with what is on disk *now* (larger stamp wins): a Mac
+        // save that landed after `session` was built is kept, not overwritten.
+        let folder = try Finalize.inboxFolder(cfg: cfg, date: date)
+        try SessionStore.merge(session, folder: folder, retryFor: 2)
+    }
+
+    /// True when another writer (a running Finalize, or a sidecar save) holds the
+    /// session folder's lock right now. A missing folder is not locked.
+    public static func isLocked(cfg: PCConfig, date: String) -> Bool {
+        guard let folder = try? Finalize.inboxFolder(cfg: cfg, date: date) else { return false }
+        do {
+            let directory = try FinalizeDirectory(folder, lock: true)
+            directory.releaseLock()
+            return false
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// The record Finalize leaves in the session folder when it stops between
+    /// two moves (`FinalizeRecovery.name`). `run` refuses a folder that still has
+    /// one instead of guessing the state of files it may have moved.
+    public static let recoveryRecordName = FinalizeRecovery.name
+
+    /// True when a failed `run` may have moved a file: it left its recovery
+    /// record or a claims folder in the session folder. A failure that left
+    /// neither moved nothing, and the session may be reopened instead of being
+    /// held in `recovering` for a repair nobody needs. A folder that is gone or
+    /// unreadable after a failure cannot say, so it counts as interrupted.
+    public static func interrupted(cfg: PCConfig, date: String) -> Bool {
+        let folder = try? Finalize.inboxFolder(cfg: cfg, date: date)
+        guard let folder, let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+            return true
+        }
+        return names.contains { name in
+            name == Self.recoveryRecordName || name.hasPrefix(".photocull-claims-")
+        }
+    }
+
     /// Finalize one session where it lives. Throws `ServerFinalizeRefusal` for the
     /// refusals the API reports as 409; anything else is a failure.
     ///

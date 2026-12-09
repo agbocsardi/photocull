@@ -133,11 +133,11 @@ let package = Package(
                           dependencies: ["PhotoCullCore", "PhotoCullHost", "PhotoCullServer",
                                          "PhotoCullImmich"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
-        // Host and Immich are here for the unified Immich uploader suite: the
-        // uploader lives in PhotoCullHost and is driven through a stub sender.
+        // Host, Server and Immich are here for the host-side suites: the culling
+        // backend, the finalize route and the unified Immich uploader.
         .executableTarget(name: "PhotoCullTests",
                           dependencies: ["PhotoCullCore", "PhotoCullImage", "PhotoCullHost",
-                                         "PhotoCullImmich"],
+                                         "PhotoCullServer", "PhotoCullImmich"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
     ] + appTargets
 )

@@ -261,6 +261,8 @@ button {
 
 /* status colours */
 .st-in-progress { color: var(--amber); }
+/* A locked session (docs/ARCHITECTURE.md §2.3): its writes are refused until it settles. */
+.st-recovering { color: var(--amber); }
 .st-complete { color: var(--keep); }
 .st-empty, .st-unstarted { color: var(--text-3); }
 
@@ -275,6 +277,15 @@ button {
 }
 .notice.subtle { border: 0; background: none; color: var(--text-3); }
 .notice p { margin: 0 0 12px; }
+.cull-head { min-width: 0; }
+.cull-notice {
+  margin: 0;
+  padding: 10px 16px;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  color: var(--amber);
+  font-size: 13px;
+}
 
 .mini-btn {
   min-height: 36px;

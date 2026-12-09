@@ -10,11 +10,11 @@ import PhotoCullServer
 
 // photocull-serve — the home-server host for PhotoCull (docs/REMOTE-CULL.md §6).
 //
-// One library, one listener on loopback, the same CullServer + CoreCullBackend
-// the Mac app's embedded API uses. The mode gate runs first: DEV (default, the
-// throwaway dev library) or an explicit, owner-marked REAL data root. Nothing
-// here creates a library folder, and neither the token nor the Immich key is
-// ever logged.
+// One library, one listener on loopback: the same CullServer +
+// LibraryCullBackend the Mac app's embedded API uses. The mode gate runs first:
+// DEV (default, the throwaway dev library) or an explicit, owner-marked REAL
+// data root. Nothing here creates a library folder, and neither the token nor
+// the Immich key is ever logged.
 
 @Sendable
 func log(_ message: String) {
@@ -84,6 +84,10 @@ func run(_ options: ServeOptions) async throws {
     }
 
     let server = CullServer()
+    // A crash during an earlier finalize may have left a session `finalizing`,
+    // which every list hides and every write refuses: settle it before the
+    // listener can serve one (docs/ARCHITECTURE.md §2.4 step 3).
+    LibraryCullBackend.recoverInterruptedFinalizes(cfg: library.cfg, log: log)
     // Edits rendered here are the hand-off's to upload, so only a host without
     // one deletes them as part of the finalize cleanup (§7/§9). A host with a
     // hand-off renders them itself, from the authoritative sidecar it finalizes (§8).
@@ -96,9 +100,8 @@ func run(_ options: ServeOptions) async throws {
                                port: options.port,
                                token: token,
                                staticRoot: pwa,
-                               backend: CoreCullBackend(cfg: library.cfg,
-                                                        hostName: ProcessInfo.processInfo.hostName,
-                                                        readsUploads: true),
+                               backend: LibraryCullBackend(cfg: library.cfg,
+                                                           hostName: ProcessInfo.processInfo.hostName),
                                // This host receives a Mac's library (§7) and
                                // finalizes sessions where they live (§8); the
                                // app's API does neither.

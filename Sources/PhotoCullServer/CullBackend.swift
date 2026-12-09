@@ -8,8 +8,15 @@ public struct PreviewAsset: Sendable {
     public var data: Data?
     /// Opaque cache token: the same etag means the same bytes. Quoting and
     /// `If-None-Match` matching are handled by the server.
-    public var etag: String
+    ///
+    /// `nil` means "no validator is recorded for these bytes": the server then
+    /// stamps the descriptor it reads them from in the same request and answers
+    /// revalidating, so a `304` can never describe other bytes.
+    public var etag: String?
 
+    /// A file whose bytes are content-addressed by `etag` (an uploaded preview,
+    /// or an original whose `jpg_sha256` the store holds): safe to cache
+    /// `immutable`.
     public init(fileURL: URL, etag: String) {
         self.fileURL = fileURL
         self.data = nil
@@ -20,6 +27,15 @@ public struct PreviewAsset: Sendable {
         self.fileURL = nil
         self.data = data
         self.etag = etag
+    }
+
+    /// A file with no recorded validator. The server derives the ETag from the
+    /// `(size, mtime)` of the exact descriptor it reads and serves it
+    /// revalidating.
+    public init(liveFile: URL) {
+        self.fileURL = liveFile
+        self.data = nil
+        self.etag = nil
     }
 }
 
@@ -37,15 +53,19 @@ public enum CullBackendError: Error, Sendable, Equatable {
     /// 409 — a server-side Finalize already moved this date, so no upload for it
     /// is accepted any more (§7). The body adds `"finalized": true`.
     case finalized(String)
+    /// 410 — the session is finalized: it exists no more, and a plain 404 would
+    /// read like a typo to a client that is still showing it.
+    case gone(String)
     /// 500 — the backend failed.
     case failure(String)
 }
 
 /// Everything the HTTP layer needs from a culling host.
 ///
-/// Path parameters (`date`, `stem`) are passed through verbatim: the backend
-/// validates them and answers `CullBackendError.notFound`, so the server never
-/// builds a file path from request input.
+/// Sessions are addressed by an opaque `id` (docs/ARCHITECTURE.md §3.1): path
+/// parameters (`id`, `stem`) are passed through verbatim and the backend
+/// compares them against its own rows, answering `CullBackendError.notFound`, so
+/// the server never builds a file path from request input.
 public protocol CullBackend: Sendable {
     /// Display name returned by `GET /api/health`.
     var hostName: String { get }
@@ -56,13 +76,19 @@ public protocol CullBackend: Sendable {
     /// Newest first.
     func listSessions() async throws -> [SessionSummary]
 
-    func sessionDetail(date: String) async throws -> SessionDetail
+    func sessionDetail(id: String) async throws -> SessionDetail
 
-    func preview(date: String, stem: String) async throws -> PreviewAsset
+    func preview(id: String, stem: String) async throws -> PreviewAsset
 
-    /// Applies already validated and clock-clamped changes with the sidecar
-    /// merge rules, then returns the full session body.
-    func applyChanges(date: String, changes: [SessionChange]) async throws -> SessionDetail
+    /// The full-res JPG of a stem whose JPG is complete, for a client's 1:1 zoom.
+    /// When the store holds the JPG's `jpg_sha256` the ETag is that hash and the
+    /// response may be `immutable`; otherwise the server stamps the descriptor it
+    /// reads and the client revalidates.
+    func original(id: String, stem: String) async throws -> PreviewAsset
+
+    /// Applies already validated and clock-clamped changes with the store's
+    /// per-field LWW merge, then returns the full session body.
+    func applyChanges(id: String, changes: [SessionChange]) async throws -> SessionDetail
 }
 
 /// Receives a Mac's library (docs/REMOTE-CULL.md §7). Only hosts that accept
@@ -91,9 +117,9 @@ public protocol SyncReceiver: Sendable {
 /// own UI, and its embedded API answers 404 there.
 public protocol SessionFinalizer: Sendable {
     /// Moves the session's photos as §8 describes and returns the summary of
-    /// what moved (the folder itself is gone afterwards). Validates `date`
-    /// itself, like every other backend call.
-    func finalize(date: String) async throws -> SessionSummary
+    /// what moved (the folder itself is gone afterwards). The host resolves the
+    /// id to its session itself, like every other backend call.
+    func finalize(sessionID: String) async throws -> SessionSummary
 
     /// The Immich hand-off's queue depth, when this host has one (§9). A host
     /// without one returns nil, and `GET /api/health` omits the field (§3).
