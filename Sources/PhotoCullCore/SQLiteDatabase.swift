@@ -61,7 +61,7 @@ public final class SQLiteDatabase {
     /// is what proves the vendored copy is used and not a system library.
     public static var libraryVersion: String { String(cString: sqlite3_libversion()) }
 
-    private var handle: OpaquePointer?
+    fileprivate private(set) var handle: OpaquePointer?
 
     /// Opens `path`, creating the file if needed. `SQLITE_OPEN_NOMUTEX` pairs
     /// with "one connection per thread at a time" (see the note at the top).
@@ -106,16 +106,31 @@ public final class SQLiteDatabase {
         }
     }
 
-    /// Prepares one statement. The SQL text must contain a single statement.
+    /// Prepares one statement. Empty SQL, or SQL with a second statement after
+    /// the first, is rejected rather than silently truncated.
     public func prepare(_ sql: String) throws -> SQLiteStatement {
         let db = try openHandle()
-        var stmt: OpaquePointer?
-        let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-        guard rc == SQLITE_OK, let prepared = stmt else {
-            if let stmt { sqlite3_finalize(stmt) }
-            throw SQLiteError(rc: rc, db: db)
+        return try sql.withCString { text in
+            var stmt: OpaquePointer?
+            var tail: UnsafePointer<CChar>?
+            let rc = sqlite3_prepare_v2(db, text, -1, &stmt, &tail)
+            guard rc == SQLITE_OK else {
+                if let stmt { sqlite3_finalize(stmt) }
+                throw SQLiteError(rc: rc, db: db)
+            }
+            guard let prepared = stmt else {
+                throw SQLiteError(code: SQLITE_MISUSE, message: "no statement in SQL")
+            }
+            // Anything but whitespace and comments after the first statement.
+            var extra: OpaquePointer?
+            let tailRC = tail.map { sqlite3_prepare_v2(db, $0, -1, &extra, nil) } ?? SQLITE_OK
+            if extra != nil || tailRC != SQLITE_OK {
+                if let extra { sqlite3_finalize(extra) }
+                sqlite3_finalize(prepared)
+                throw SQLiteError(code: SQLITE_MISUSE, message: "prepare takes a single statement")
+            }
+            return SQLiteStatement(database: self, handle: prepared)
         }
-        return SQLiteStatement(database: self, handle: prepared)
     }
 
     /// Convenience for a statement that yields at most one row.
@@ -157,12 +172,18 @@ public final class SQLiteDatabase {
     public func configure(busyTimeoutMilliseconds: Int32 = 5000) throws {
         // WAL is a database property (it persists in the file), but the pragma
         // must run per connection to switch a plain-journal database over.
-        try execute("PRAGMA journal_mode=WAL")
+        // The timeout comes first so switching to WAL waits out another
+        // connection's lock instead of failing with SQLITE_BUSY.
+        try execute("PRAGMA busy_timeout=\(busyTimeoutMilliseconds)")
+        let mode = try queryOne("PRAGMA journal_mode=WAL") { $0.text(at: 0) ?? "" }
+        guard mode?.lowercased() == "wal" else {
+            throw SQLiteError(code: SQLITE_ERROR,
+                              message: "could not enable WAL (journal mode: \(mode ?? "unknown"))")
+        }
         // WAL + NORMAL: a commit survives a process crash, and only an OS crash
         // can lose the last transactions. The architecture's durability choice.
         try execute("PRAGMA synchronous=NORMAL")
         try execute("PRAGMA foreign_keys=ON")
-        try execute("PRAGMA busy_timeout=\(busyTimeoutMilliseconds)")
     }
 
     /// The database's journal mode, e.g. `"wal"`. Reads the pragma rather than
@@ -277,15 +298,16 @@ public final class SQLiteStatement {
             rc = sqlite3_bind_double(stmt, index, number)
         case .text(let string):
             rc = string.withCString {
-                sqlite3_bind_text(stmt, index, $0, Int32(string.utf8.count), sqliteTransient)
+                sqlite3_bind_text64(stmt, index, $0, sqlite3_uint64(string.utf8.count),
+                                    sqliteTransient, UInt8(SQLITE_UTF8))
             }
         case .blob(let data):
             // An empty Data has no base address; SQLite would read a null
             // pointer as NULL instead of a zero-length blob.
             rc = data.isEmpty ? sqlite3_bind_zeroblob(stmt, index, 0)
                               : data.withUnsafeBytes {
-                                    sqlite3_bind_blob(stmt, index, $0.baseAddress,
-                                                      Int32(data.count), sqliteTransient)
+                                    sqlite3_bind_blob64(stmt, index, $0.baseAddress,
+                                                        sqlite3_uint64(data.count), sqliteTransient)
                                 }
         case .null:
             rc = sqlite3_bind_null(stmt, index)
@@ -381,14 +403,21 @@ public final class SQLiteStatement {
     /// The column as bytes; nil for NULL (an empty blob is not NULL).
     public func blob(at index: Int32) -> Data? {
         guard let stmt = handle, sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
+        // blob before bytes, the order SQLite documents as safe.
+        let bytes = sqlite3_column_blob(stmt, index)
         let count = Int(sqlite3_column_bytes(stmt, index))
-        guard count > 0, let bytes = sqlite3_column_blob(stmt, index) else { return Data() }
+        guard count > 0, let bytes else { return Data() }
         return Data(bytes: bytes, count: count)
     }
 
     private func openHandle() throws -> OpaquePointer {
         guard let stmt = handle else {
             throw SQLiteError(code: SQLITE_MISUSE, message: "statement is finalized")
+        }
+        // A closed connection lingers as a zombie while statements live; using
+        // one then would run on it and mask real errors as SQLITE_MISUSE.
+        guard database.handle != nil else {
+            throw SQLiteError(code: SQLITE_MISUSE, message: "database is closed")
         }
         return stmt
     }

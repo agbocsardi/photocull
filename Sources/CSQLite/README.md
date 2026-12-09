@@ -48,8 +48,8 @@ platform and are visible in one place:
 | `SQLITE_DEFAULT_FOREIGN_KEYS=1` | Foreign keys are on even for a connection that forgets the pragma; `configure()` still sets it explicitly. |
 | `SQLITE_ENABLE_API_ARMOR` | Turns misuse (e.g. a null pointer from a bug) into `SQLITE_MISUSE` instead of a crash. |
 
-No `unsafeFlags` are needed: the amalgamation compiles warning-free with the
-Swift toolchain's clang on macOS and Linux.
+One `unsafeFlags` entry, `-Wno-ambiguous-macro`, silences the amalgamation's
+`MIN`/`MAX` notes against `sys/param.h`; otherwise it compiles warning-free.
 
 ## Linking
 
