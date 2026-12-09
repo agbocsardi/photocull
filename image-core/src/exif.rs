@@ -127,7 +127,7 @@ fn summarize(bytes: &[u8]) -> Result<ExifSummary> {
         return Err(Error::Unsupported);
     }
 
-    let mut summary = ExifSummary { is_raw: is_raf || is_tiff_raw, ..ExifSummary::default() };
+    let mut summary = ExifSummary { is_raw: is_raf || is_tiff_raw || is_cr3, ..ExifSummary::default() };
     if is_cr3 {
         // Documented in the module comment: the vendor boxes are not read.
         return Ok(summary);
@@ -135,13 +135,16 @@ fn summarize(bytes: &[u8]) -> Result<ExifSummary> {
 
     // The oriented size is the probe's answer (docs §4: metadata single-sourced
     // with the preview path). A RAW whose embedded JPEG is missing has none.
-    if let Ok(probe) = crate::probe(bytes) {
+    let probed = if let Ok(probe) = crate::probe(bytes) {
         summary.pixel_width = Some(probe.oriented_width);
         summary.pixel_height = Some(probe.oriented_height);
         if probe.orientation > 1 {
             summary.orientation = Some(probe.orientation);
         }
-    }
+        true
+    } else {
+        false
+    };
 
     let parsed = if is_jpeg {
         read_jpeg_exif(bytes)
@@ -151,7 +154,7 @@ fn summarize(bytes: &[u8]) -> Result<ExifSummary> {
         read_tiff_exif(bytes)
     };
     if let Some(exif) = parsed {
-        fill(&mut summary, &exif);
+        fill(&mut summary, &exif, probed);
     }
     Ok(summary)
 }
@@ -211,7 +214,7 @@ fn read_tiff_exif(bytes: &[u8]) -> Option<exif::Exif> {
     }
 }
 
-fn fill(summary: &mut ExifSummary, exif: &exif::Exif) {
+fn fill(summary: &mut ExifSummary, exif: &exif::Exif, probed: bool) {
     summary.make = text(exif, Tag::Make);
     summary.model = text(exif, Tag::Model);
     summary.lens_model = text(exif, Tag::LensModel);
@@ -231,9 +234,15 @@ fn fill(summary: &mut ExifSummary, exif: &exif::Exif) {
         }
     }
 
+    // Orientation is the probe's when it answered, so it always agrees with
+    // the oriented pixel size; the EXIF tag is only the fallback.
     if let Some(field) = exif.get_field(Tag::Orientation, In::PRIMARY) {
         if let Some(value) = uint(&field.value).filter(|value| (1..=8).contains(value)) {
-            summary.orientation = Some(value as u8);
+            summary.orientation = Some(if probed {
+                summary.orientation.unwrap_or(1)
+            } else {
+                value as u8
+            });
         }
     }
 
@@ -370,6 +379,8 @@ fn valid_offset(value: &str) -> bool {
         && bytes[3] == b':'
         && bytes[1..3].iter().all(u8::is_ascii_digit)
         && bytes[4..6].iter().all(u8::is_ascii_digit)
+        && value[1..3].parse::<u8>().is_ok_and(|hours| hours <= 14)
+        && value[4..6].parse::<u8>().is_ok_and(|minutes| minutes < 60)
 }
 
 // ---------------------------------------------------------------------------
