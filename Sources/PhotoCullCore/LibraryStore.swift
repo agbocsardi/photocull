@@ -226,6 +226,9 @@ public enum LibraryStoreError: Error, Equatable, Sendable {
     case schemaTooNew(found: Int32, supported: Int32)
     /// A value outside its documented range was passed in.
     case invalidValue(String)
+    /// A finalize claim named the revision its caller reviewed, and the session
+    /// has changed since: nothing was claimed.
+    case revisionChanged(id: String, expected: Int64, actual: Int64)
 }
 
 /// Lexicographic order over a crop's four fractions; an empty key (no crop)
@@ -499,8 +502,11 @@ public final class LibraryStore {
     /// `open` → `finalizing`. From here on edits and uploads are refused, which
     /// is what makes the physical file moves below safe.
     @discardableResult
-    public func beginFinalize(sessionID: String) throws -> SessionRecord {
-        try transition(sessionID: sessionID, from: [.open], to: .finalizing)
+    /// `expectedRev`: the revision the caller reviewed. Checked in the same
+    /// transaction as the claim, so no edit can land between the check and the
+    /// claim; a mismatch throws `revisionChanged` and changes nothing.
+    public func beginFinalize(sessionID: String, expectedRev: Int64? = nil) throws -> SessionRecord {
+        try transition(sessionID: sessionID, from: [.open], to: .finalizing, expectedRev: expectedRev)
     }
 
     /// `finalizing` → `open`, for a finalize that was refused before it moved
@@ -948,11 +954,16 @@ public final class LibraryStore {
     }
 
     private func transition(sessionID: String, from allowed: Set<LibrarySessionStatus>,
-                            to target: LibrarySessionStatus) throws -> SessionRecord {
+                            to target: LibrarySessionStatus,
+                            expectedRev: Int64? = nil) throws -> SessionRecord {
         try db.transaction {
             let current = try lockedSession(sessionID)
             guard allowed.contains(current.status) else {
                 throw transitionError(current, to: target)
+            }
+            if let expectedRev, current.rev != expectedRev {
+                throw LibraryStoreError.revisionChanged(id: current.id, expected: expectedRev,
+                                                        actual: current.rev)
             }
             return try setStatus(current, target)
         }

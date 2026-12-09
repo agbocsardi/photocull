@@ -508,6 +508,8 @@ public struct LibraryCullBackend: CullBackend {
             return .badRequest(message)
         case let .invalidTransition(id, _, to):
             return .conflict("session \(id) cannot become \(to.rawValue)")
+        case let .revisionChanged(id, _, _):
+            return .conflict("session \(id) changed since it was reviewed; review it again")
         case let .schemaTooNew(found, supported):
             return .scrubbedFailure("state.db schema \(found) is newer than this host supports "
                                     + "(\(supported)); update the host", cfg: cfg)

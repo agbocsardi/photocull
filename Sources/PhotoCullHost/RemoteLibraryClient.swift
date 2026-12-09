@@ -379,10 +379,14 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// capped backoff while the caller is iterating, and is cancelled when the
     /// consumer stops.
     public func changes() -> AsyncStream<LibraryChange> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(256)) { continuation in
-            let reader = Task { await self.readEvents(into: continuation) }
-            continuation.onTermination = { _ in reader.cancel() }
-        }
+        // The same bounded relay as the local client: a consumer that falls
+        // behind gets one `.resync`, never a silent gap.
+        let relay = ChangeRelay(limit: LocalLibraryClient.changeBufferLimit)
+        let reader = Task { await self.readEvents(into: relay) }
+        return AsyncStream(unfolding: { await relay.next() }, onCancel: {
+            reader.cancel()
+            relay.finish()
+        })
     }
 
     // MARK: - Detail mapping
@@ -555,7 +559,16 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                              request: LibraryFinalizeRequest) async throws
         -> (SessionRecord, SessionSummary) {
         // 1. Nothing may be archived while a Mac edit is still owed to the host.
-        if let rows = try? store.pendingChanges(sessionID: sessionID), !rows.isEmpty {
+        let rows: [RemoteOutboxChange]
+        do {
+            rows = try store.pendingChanges(sessionID: sessionID)
+        } catch {
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID,
+                reason: "Could not read this Mac's unsent edits (\(error.localizedDescription)); "
+                    + "nothing was finalized.")
+        }
+        if !rows.isEmpty {
             switch await flush(rows: rows, sessionID: sessionID) {
             case let .accepted(detail):
                 remember(detail)
@@ -567,7 +580,15 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                     reason: "The Home Server is unreachable and this session has "
                         + "\(rows.count) unsent edit(s); retry once it is back.")
             }
-            let remaining = (try? store.pendingChanges(sessionID: sessionID)) ?? []
+            let remaining: [RemoteOutboxChange]
+            do {
+                remaining = try store.pendingChanges(sessionID: sessionID)
+            } catch {
+                throw LibraryClientError.finalizeRefused(
+                    sessionID: sessionID,
+                    reason: "Could not read this Mac's unsent edits (\(error.localizedDescription)); "
+                        + "nothing was finalized.")
+            }
             guard remaining.isEmpty else {
                 throw LibraryClientError.finalizeRefused(
                     sessionID: sessionID,
@@ -594,7 +615,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // 3. The host finalizes where the files live.
         let reply = try await send("POST",
                                    path: "/api/sessions/\(try Self.component(sessionID))/finalize",
-                                   body: Data("{\"confirm\":true}".utf8))
+                                   body: Data("{\"confirm\":true,\"rev\":\(detail.rev)}".utf8))
         switch reply.status {
         case 200:
             break
@@ -1071,7 +1092,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// One subscription's reader: connect, parse frames, reconnect with backoff
     /// until the consumer stops iterating. A successful connect after the first
     /// yields `.resync` (the bus has no replay) and drains the outbox.
-    private func readEvents(into continuation: AsyncStream<LibraryChange>.Continuation) async {
+    private func readEvents(into continuation: ChangeRelay) async {
         var delay = Self.initialReconnectDelay
         while !Task.isCancelled {
             let connected: Bool
@@ -1097,7 +1118,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
 
     /// Reads one connection until it ends: `true` once the host answered with a
     /// stream (however it ended), throws when no stream was had at all.
-    private func streamEvents(into continuation: AsyncStream<LibraryChange>.Continuation) async throws -> Bool {
+    private func streamEvents(into continuation: ChangeRelay) async throws -> Bool {
         var request = URLRequest(url: try Self.url(path: "/api/events", origin: origin))
         request.httpMethod = "GET"
         let (bytes, response) = try await session.bytes(for: request)
@@ -1117,7 +1138,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         }
         if reconnected {
             // Whatever happened while the stream was down is not replayed.
-            continuation.yield(.resync)
+            continuation.push(.resync)
         }
         kickOutboxFlush()
         log("events: connected")
@@ -1153,7 +1174,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// One complete frame: its `event:` name and `data:` payload. A `:` line is
     /// the heartbeat, not an event.
     private func handleFrame(_ frame: String,
-                             into continuation: AsyncStream<LibraryChange>.Continuation) {
+                             into continuation: ChangeRelay) {
         var name = ""
         var data = ""
         for raw in frame.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -1173,29 +1194,29 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     }
 
     private func dispatch(event name: String, data: String,
-                          into continuation: AsyncStream<LibraryChange>.Continuation) {
+                          into continuation: ChangeRelay) {
         let payload = Data(data.utf8)
         switch name {
         case "session_updated":
             guard let body = try? JSONDecoder().decode(EventBody.self, from: payload),
                   let id = body.id else { return }
-            continuation.yield(.sessionChanged(id: id, rev: body.rev ?? 0))
+            continuation.push(.sessionChanged(id: id, rev: body.rev ?? 0))
         case "session_finalized":
             guard let body = try? JSONDecoder().decode(EventBody.self, from: payload),
                   let id = body.id else { return }
             // The host no longer serves its photos: drop what is cached for it.
             purgeSessionCaches(sessionID: id)
-            continuation.yield(.sessionFinalized(id: id))
+            continuation.push(.sessionFinalized(id: id))
         case "upload_progress":
             guard let body = try? JSONDecoder().decode(EventBody.self, from: payload),
                   let id = body.id else { return }
-            continuation.yield(.uploadProgress(id: id,
+            continuation.push(.uploadProgress(id: id,
                                                verified: body.verified ?? 0,
                                                required: body.required ?? 0))
         case "immich_updated":
             // The Immich frame is the only one with no session.
             guard let body = try? JSONDecoder().decode(EventBody.self, from: payload) else { return }
-            continuation.yield(.immichChanged(pending: body.pending ?? 0,
+            continuation.push(.immichChanged(pending: body.pending ?? 0,
                                               failed: body.failed ?? 0))
         default:
             break

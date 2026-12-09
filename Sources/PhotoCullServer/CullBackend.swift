@@ -151,7 +151,15 @@ public protocol SessionFinalizer: Sendable {
     /// Moves the session's photos as §8 describes and returns the summary of
     /// what moved (the folder itself is gone afterwards). The host resolves the
     /// id to its session itself, like every other backend call.
-    func finalize(sessionID: String) async throws -> SessionSummary
+    /// `expectedRev`, when given, is the session revision the caller reviewed:
+    /// the claim is refused (409) if the session has changed since.
+    func finalize(sessionID: String, expectedRev: Int64?) async throws -> SessionSummary
+}
+
+extension SessionFinalizer {
+    public func finalize(sessionID: String) async throws -> SessionSummary {
+        try await finalize(sessionID: sessionID, expectedRev: nil)
+    }
 }
 
 /// The Immich uploader's queue, as the API asks about it
