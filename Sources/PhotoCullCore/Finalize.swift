@@ -147,8 +147,8 @@ public enum Finalize {
         try sidecar.verify(input)
         // Keeper JPGs whose archive copy may be their edit, so a host can plan
         // the matching trash destinations before anything moves. Every keeper
-        // with a RAW is listed: crop and tilt never reach the host policy here,
-        // so the renders it makes itself decide which keepers were edited.
+        // with a RAW is listed, a superset of the ones this run replaces with
+        // an edit, so the host's check never depends on reading the edits.
         let editedStems = Set(pairs.compactMap { pair -> String? in
             guard pair.raw != nil, session.get(pair.stem) != .reject else { return nil }
             return pair.stem

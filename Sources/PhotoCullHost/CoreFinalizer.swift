@@ -116,9 +116,11 @@ public struct CoreFinalizer: SessionFinalizer {
                     log("immich edits: \(date): skipping \(job.stem): render name exceeds 255 bytes")
                     continue
                 }
-                keepingNames.insert(fileName)
                 do {
                     try ImmichEdits.render(job)
+                    // Only a fresh render is kept: a failed one must not leave
+                    // an older `-edit.jpg` for the Immich queue to upload.
+                    keepingNames.insert(fileName)
                     rekeyJobs.append(job)
                 } catch {
                     log("immich edits: \(date): could not render \(job.stem): "

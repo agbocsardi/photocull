@@ -423,8 +423,8 @@ package struct FinalizePreparation {
     package let rejectedNames: [String]
     /// Every keeper with a RAW — the JPGs the server's Finalize may replace in
     /// the archive with its own render — so a host can check those trash
-    /// destinations too. Crop and tilt never reach the host, so these are
-    /// candidates: only the sidecar it renders from says which were edited.
+    /// destinations too. These are candidates; the sidecar's edits decide
+    /// which are really replaced.
     package let editedKeepers: [FinalizeEditedKeeper]
 }
 
