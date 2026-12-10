@@ -382,7 +382,8 @@ public struct LibraryCullBackend: CullBackend {
                 // not declare, and the cached EXIF summary once derived.
                 jpgState: photo.jpgName == nil ? nil : photo.jpgState.rawValue,
                 rawState: photo.rawName == nil ? nil : photo.rawState.rawValue,
-                exif: PhotoExifSummary.decode(photo.exifJSON))
+                exif: PhotoExifSummary.decode(photo.exifJSON),
+                jpgName: photo.jpgName, rawName: photo.rawName)
         }
         // `last_index` was the legacy sidecar's cursor; `state.db` has no
         // equivalent, so a client opens on the first photo.

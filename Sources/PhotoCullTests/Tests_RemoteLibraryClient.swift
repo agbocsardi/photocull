@@ -918,10 +918,10 @@ func suiteRemoteLibraryClient() throws {
             }
             checkEqual(row.registered, true, "the session was declared on the host")
             checkEqual(row.files, 5, "five files were copied")
-            // A verified file is evicted in the same step, so `uploaded` is only a
-            // state a file passes through.
+            // `uploaded` counts every verified file, evicted or not: eviction
+            // never takes a file out of the progress the owner sees.
             checkEqual(row.evicted, 4, "four were verified and evicted")
-            checkEqual(row.uploaded, 0, "none is stranded in `uploaded`")
+            checkEqual(row.uploaded, 4, "the evicted files still count as uploaded")
             checkEqual(row.pausedError, nil, "the session is healthy")
             checkEqual(try store.pendingChanges(sessionID: id).count, 0,
                        "the offline reject was flushed to the host")
@@ -1050,7 +1050,7 @@ func suiteRemoteLibraryClient() throws {
             check(row.pausedError?.contains("re-ingest") == true,
                   "the reason asks for a re-ingest (got \(row.pausedError ?? "nil"))")
             checkEqual(row.registered, false, "a tampered shoot is never declared")
-            checkEqual(row.uploaded + row.evicted, 0, "nothing was sent")
+            checkEqual(row.uploaded, 0, "nothing was sent")
             let loop = Loopback(base: server.url, token: server.token)
             let listed = try JSONDecoder().decode(
                 SessionsResponse.self, from: try await loop.get("/api/sessions").data)

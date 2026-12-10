@@ -285,6 +285,11 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
     public var rawState: String?
     /// The host's cached EXIF summary; absent until it has been derived.
     public var exif: PhotoExifSummary?
+    /// The declared JPG and RAW file names (`photos.jpg_name`/`raw_name`);
+    /// absent for a slot the stem does not declare. Additive: the Mac client
+    /// shows the RAW's extension, and an older client ignores them.
+    public var jpgName: String?
+    public var rawName: String?
     /// Always present; `undecided` when the store has no decision row.
     public var decision: DecisionValue
     public var rotation: Int
@@ -301,8 +306,10 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
     public init(stem: String, hasRaw: Bool, decision: DecisionValue, rotation: Int,
                 tilt: Double, crop: CropRect?, preview: String, original: String? = nil,
                 stamps: SessionStamps? = nil, jpgState: String? = nil, rawState: String? = nil,
-                exif: PhotoExifSummary? = nil) {
+                exif: PhotoExifSummary? = nil, jpgName: String? = nil, rawName: String? = nil) {
         self.stem = stem
+        self.jpgName = jpgName
+        self.rawName = rawName
         self.hasRaw = hasRaw
         self.jpgState = jpgState
         self.rawState = rawState
@@ -318,7 +325,7 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case stem, hasRaw, decision, rotation, tilt, crop, preview, original, stamps
-        case jpgState, rawState, exif
+        case jpgState, rawState, exif, jpgName, rawName
     }
 
     public init(from decoder: any Decoder) throws {
@@ -328,6 +335,8 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         self.jpgState = try container.decodeIfPresent(String.self, forKey: .jpgState)
         self.rawState = try container.decodeIfPresent(String.self, forKey: .rawState)
         self.exif = try container.decodeIfPresent(PhotoExifSummary.self, forKey: .exif)
+        self.jpgName = try container.decodeIfPresent(String.self, forKey: .jpgName)
+        self.rawName = try container.decodeIfPresent(String.self, forKey: .rawName)
         self.decision = try container.decodeIfPresent(DecisionValue.self, forKey: .decision) ?? .undecided
         self.rotation = try container.decodeIfPresent(Int.self, forKey: .rotation) ?? 0
         self.tilt = try container.decodeIfPresent(Double.self, forKey: .tilt) ?? 0
@@ -344,6 +353,8 @@ public struct SessionPhoto: Codable, Sendable, Equatable {
         try container.encodeIfPresent(self.jpgState, forKey: .jpgState)
         try container.encodeIfPresent(self.rawState, forKey: .rawState)
         try container.encodeIfPresent(self.exif, forKey: .exif)
+        try container.encodeIfPresent(self.jpgName, forKey: .jpgName)
+        try container.encodeIfPresent(self.rawName, forKey: .rawName)
         try container.encode(self.decision, forKey: .decision)
         try container.encode(self.rotation, forKey: .rotation)
         try container.encode(self.tilt, forKey: .tilt)

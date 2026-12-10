@@ -96,7 +96,8 @@ public struct RemoteSpoolStatus: Sendable, Equatable {
     public var registered: Bool
     /// Files copied off the card.
     public var files: Int
-    /// Files the host verified (whether or not their spool copy is still here).
+    /// Files the host verified (whether or not their spool copy is still here,
+    /// so it includes `evicted`).
     public var uploaded: Int
     /// Files gone from the spool because their verified bytes are elsewhere: a
     /// RAW deleted, a JPG moved into `cache/originals/`.
@@ -494,7 +495,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             let files = try store.spoolFiles(sessionID: session.id)
             return RemoteSpoolStatus(id: session.id, date: session.date,
                                      registered: session.registered, files: files.count,
-                                     uploaded: files.filter { $0.state == .uploaded }.count,
+                                     uploaded: files.filter { $0.state != .pending }.count,
                                      evicted: files.filter { $0.state == .evicted }.count,
                                      pausedError: session.pausedError)
         }
@@ -1214,12 +1215,16 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         var required = 0
         for photo in detail.photos {
             let stem = photo.stem.uppercased()
-            // The host only reports slot states, never the file names it keeps
-            // them under: the Mac resolves bytes through its own cache, so the
-            // names stay nil here.
+            // The names are what the UI reads a RAW's extension from (the +RAW
+            // badge); the bytes still come from this client's own cache, never
+            // from a path built out of them. The EXIF summary is kept in the
+            // store's own `exif_json` shape.
             photos.append(PhotoRecord(sessionID: detail.id, stem: stem,
+                                      jpgName: photo.jpgName,
                                       jpgState: state(photo.jpgState),
-                                      rawState: state(photo.rawState)))
+                                      rawName: photo.rawName,
+                                      rawState: state(photo.rawState),
+                                      exifJSON: photo.exif.flatMap(exifJSON)))
             if photo.jpgState == "complete" { verified += 1 }
             if photo.rawState == "complete" { verified += 1 }
             if photo.jpgState != nil { required += 1 }
@@ -1252,6 +1257,11 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     private static func state(_ raw: String?) -> PhotoFileState {
         guard let raw else { return .complete }
         return PhotoFileState(rawValue: raw) ?? .complete
+    }
+
+    private static func exifJSON(_ summary: PhotoExifSummary) -> String? {
+        guard let data = try? JSONEncoder().encode(summary) else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private static func decision(_ value: DecisionValue) -> Decision {

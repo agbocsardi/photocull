@@ -769,9 +769,11 @@ final class AppState: ObservableObject {
             guard let asset = snapshot.assets[photo.stem] else { return nil }
             let folder = asset.url.deletingLastPathComponent()
             var raw: URL?
-            if let jpgName = photo.jpgName, photo.jpgState == .complete,
-               asset.url.lastPathComponent == jpgName,
-               let rawName = photo.rawName, photo.rawState == .complete {
+            // The display source is the JPG (or a Home Server preview of it)
+            // whenever it is not the RAW file itself.
+            if photo.jpgName != nil, photo.jpgState == .complete,
+               let rawName = photo.rawName, photo.rawState == .complete,
+               asset.url.lastPathComponent != rawName {
                 raw = folder.appendingPathComponent(rawName)
             }
             return FilePair(stem: photo.stem, jpg: asset.url, raw: raw)
