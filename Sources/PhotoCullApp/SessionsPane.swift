@@ -69,8 +69,10 @@ struct SessionsPane: View {
 private struct NoSessionsState: View {
     @EnvironmentObject var app: AppState
 
+    /// Where new sessions will appear: the Home Server, or this Mac's inbox.
     private var inboxPath: String {
-        PCConfig.abbreviateHome(app.cfg.paths.inbox)
+        app.isHomeServer ? "Home Server: \(HomeServerSettings.shared.hostName)"
+                         : PCConfig.abbreviateHome(app.cfg.paths.inbox)
     }
 
     var body: some View {

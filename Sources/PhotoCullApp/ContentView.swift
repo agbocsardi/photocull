@@ -260,18 +260,52 @@ struct StatusBar: View {
         .disabled(app.bulkOperation != nil)
     }
 
+    /// Where the photos come from and how much is left to cull.
     private var inbox: some View {
-        HStack(spacing: Metric.elementGap) {
+        let undecided = app.sessions.reduce(0) { $0 + max(0, $1.total - $1.keep - $1.reject) }
+        let sessions = app.sessions.count
+        return HStack(spacing: 6) {
             if loader.isLoading {
                 ProgressView().controlSize(.mini).scaleEffect(0.55)
             }
-            Text(PCConfig.abbreviateHome(app.cfg.paths.inbox))
-                .font(Typo.mono)
-                .foregroundStyle(Palette.secondary)
+            Image(systemName: app.isHomeServer ? "server.rack" : "internaldrive")
+                .font(Typo.iconTiny)
+            Text(librarySource)
+                .font(app.isHomeServer ? Typo.caption.weight(.medium) : Typo.mono)
                 .lineLimit(1)
                 .truncationMode(.head)
+                .layoutPriority(-1)
+            Text("·").foregroundStyle(Palette.tertiary)
+            Text("\(sessions) \(sessions == 1 ? "session" : "sessions")")
+                .font(Typo.number)
+                .fixedSize()
+            if undecided > 0 {
+                Text("·").foregroundStyle(Palette.tertiary)
+                Text("\(undecided.formatted()) to cull")
+                    .font(Typo.number)
+                    .foregroundStyle(Palette.label)
+                    .fixedSize()
+            }
         }
+        .font(Typo.caption)
+        .foregroundStyle(Palette.secondary)
+        .help(libraryTip(sessions: sessions, undecided: undecided))
     }
+
+    /// The Home Server's short host name, or this Mac's inbox folder.
+    private var librarySource: String {
+        app.isHomeServer ? HomeServerSettings.shared.hostName
+                         : PCConfig.abbreviateHome(app.cfg.paths.inbox)
+    }
+
+    private func libraryTip(sessions: Int, undecided: Int) -> String {
+        let source = app.isHomeServer
+            ? "Culling the Home Server at \(HomeServerSettings.shared.server).\n"
+                + "Photos stream from the server; previews are cached on this Mac."
+            : "Culling this Mac's library: \(PCConfig.abbreviateHome(app.cfg.paths.inbox))"
+        return source + "\n\(sessions) sessions, \(undecided) photos still undecided."
+    }
+
     private func hint(_ key: String, _ label: String, _ tip: String,
                       _ run: @escaping () -> Void) -> some View {
         StatusHintButton(key: key, label: label, tip: tip, run: run)

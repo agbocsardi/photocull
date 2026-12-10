@@ -116,6 +116,13 @@ final class HomeServerSettings: ObservableObject {
     /// What the entry point builds the library client from: non-nil only when
     /// the mode is on, an address and a token are saved, and this is not a
     /// fixture run.
+    /// The server's short host name for labels: `udvarhomelab` for
+    /// `https://udvarhomelab.example.ts.net:8446`.
+    var hostName: String {
+        let host = URL(string: server)?.host ?? "Home Server"
+        return host.split(separator: ".").first.map(String.init) ?? host
+    }
+
     var target: (server: String, token: String, cacheBytes: Int64)? {
         guard enabled, configured, LibraryMode.current != .fixture,
               !server.isEmpty, !token.isEmpty else { return nil }
