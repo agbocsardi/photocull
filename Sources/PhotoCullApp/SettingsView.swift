@@ -89,26 +89,82 @@ struct SettingsView: View {
         readOnly || app.bulkOperation != nil || !changed || !draft.config.validate().isEmpty
     }
 
+    @ObservedObject private var homeServer = HomeServerSettings.shared
+    /// Bumped after every switch request, so the picker redraws from the
+    /// adopted mode even when the request changed nothing it observes.
+    @State private var switchRequests = 0
+
+    enum LibraryChoice: Hashable { case local, homeServer }
+
+    /// The one mode control (docs/ARCHITECTURE.md §4.3). It shows the *adopted*
+    /// mode (`app.isHomeServer`, set only when a client swap completed); picking
+    /// the other one asks for the switch. A refused, failed or still pending
+    /// switch therefore leaves the selection on the library actually open.
+    private var mode: Binding<LibraryChoice> {
+        Binding(
+            get: { app.isHomeServer ? .homeServer : .local },
+            set: { wanted in
+                let on = wanted == .homeServer
+                if on, !homeServer.canSwitch {
+                    app.toastMessage("Save the Home Server address and token first")
+                } else {
+                    homeServer.setEnabled(on)
+                }
+                switchRequests &+= 1
+            })
+    }
+
+    /// This Mac's library settings may be edited: it is the adopted library and
+    /// no switch to the Home Server is requested.
+    private var localEditable: Bool { !app.isHomeServer && !homeServer.enabled }
+
     var body: some View {
         VStack(spacing: 0) {
+            // docs/ARCHITECTURE.md §4.3: one mutually exclusive Library choice.
+            // Each mode shows only its own settings, so a Home Server window
+            // cannot edit this Mac's folders, exports, Immich or phone server.
+            Picker("Library", selection: mode) {
+                Text("Local Library").tag(LibraryChoice.local)
+                Text("Home Server").tag(LibraryChoice.homeServer)
+            }
+            .id(switchRequests)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 280)
+            .padding(.top, Metric.elementGap)
+            .disabled(readOnly)
+            .help("Cull this Mac’s own library, or a library on your Home Server.")
             TabView {
-                FoldersTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Folders", systemImage: "folder") }
-                FilesTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Files", systemImage: "photo") }
-                FinalizeTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
-                RemoteCullPanel(remote: .shared)
-                    .tabItem { Label("Cull from phone", systemImage: "iphone") }
-                ServerSyncPanel(sync: .shared, fixture: readOnly)
-                    .tabItem { Label("Server sync", systemImage: "arrow.up.circle") }
-                GeneralTab(draft: draft, readOnly: readOnly)
+                if localEditable {
+                    FoldersTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Folders", systemImage: "folder") }
+                    FilesTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Files", systemImage: "photo") }
+                    FinalizeTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
+                    RemoteCullPanel(remote: .shared)
+                        .tabItem { Label("Share with phone", systemImage: "iphone") }
+                    // Setting up a server is not switching to it: address, token
+                    // and test only; the picker above does the switch.
+                    HomeServerPanel(active: false)
+                        .tabItem { Label("Home Server Setup", systemImage: "server.rack") }
+                } else if !app.isHomeServer {
+                    // A switch away from this Mac's library is still pending.
+                    Text("Switching libraries…")
+                        .font(Typo.body)
+                        .foregroundStyle(Palette.secondary)
+                        .tabItem { Label("Library", systemImage: "arrow.triangle.2.circlepath") }
+                } else {
+                    HomeServerPanel(active: true)
+                        .tabItem { Label("Home Server", systemImage: "server.rack") }
+                }
+                GeneralTab(draft: draft, readOnly: readOnly, localEditable: localEditable)
                     .tabItem { Label("General", systemImage: "gearshape") }
             }
             Divider().overlay(Palette.separator)
             footer
         }
-        .frame(width: 560, height: 470)
+        .frame(width: 560, height: 500)
         .background(Palette.window)
     }
 
@@ -128,18 +184,227 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer(minLength: 0)
-                Button("Revert") { draft.adopt(app.cfg) }
-                    .disabled(!changed)
-                    .help("Discard unapplied changes.")
-                Button("Apply") {
-                    if app.updateConfig(draft.config) { draft.adopt(app.cfg) }
+                // config.toml describes this Mac's library only: nothing to
+                // apply while a Home Server is (or is becoming) the library.
+                if localEditable {
+                    Button("Revert") { draft.adopt(app.cfg) }
+                        .disabled(!changed)
+                        .help("Discard unapplied changes.")
+                    Button("Apply") {
+                        if app.updateConfig(draft.config) { draft.adopt(app.cfg) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(applyDisabled)
+                    .help("Save settings and reload the library. Missing folders are created.")
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(applyDisabled)
-                .help("Save settings and reload the library. Missing folders are created.")
             }
         }
         .padding(Metric.sheetPadding)
+    }
+}
+
+// MARK: - Home Server
+
+/// Local Library vs. Home Server (docs/ARCHITECTURE.md §4.2, §4.3): the server
+/// address and token, the full-res JPG cache cap, the spool and the switch that
+/// decides which library this window culls. The server itself (health probe,
+/// spool reads) reaches this panel through closures `HomeServerSettings` holds
+/// and the entry point installs, because the panel cannot link PhotoCullHost.
+private struct HomeServerPanel: View {
+    @ObservedObject private var settings = HomeServerSettings.shared
+    /// The Home Server is the adopted library: cache, spool and Immich apply.
+    /// Otherwise this is setup only.
+    let active: Bool
+
+    private struct Draft {
+        var server = ""
+        var token = ""
+    }
+    @State private var draft = Draft()
+    @State private var busy = false
+    @State private var spoolNote: String?
+
+    private var readOnly: Bool { LibraryMode.current == .fixture }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Metric.sectionGap) {
+                header
+                if readOnly {
+                    Label(HomeServerSettings.fixtureNote, systemImage: "exclamationmark.triangle")
+                        .font(Typo.callout)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    addressFields
+                    if active {
+                        cacheCap
+                        spoolSection
+                        // The server's own Immich queue (`/api/immich/*`).
+                        ImmichQueueSection()
+                    } else {
+                        Text("Save & Test here, then choose Home Server above to cull its library.")
+                            .font(Typo.caption)
+                            .foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if settings.configured {
+                        Button("Disconnect") {
+                            settings.disconnect()
+                            draft = Draft()
+                            spoolNote = nil
+                        }
+                        .help("Forget the server address and token. This Mac goes back to its own library.")
+                    }
+                    if LibraryMode.current != .real {
+                        Text("DEV library only. A development build accepts an https address, "
+                             + "or http://127.0.0.1:<port> for a server on this Mac; other "
+                             + "addresses are refused.")
+                            .font(Typo.caption)
+                            .foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(Metric.sheetPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .textFieldStyle(.roundedBorder)
+        .onAppear {
+            draft.server = settings.server
+            Task { await settings.refreshSpool() }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
+            Text("Home Server").font(Typo.headline).foregroundStyle(Palette.label)
+            Text("Cull a library that lives on your Linux Home Server instead of this Mac. "
+                 + "The server owns the photos; this Mac copies SD cards into a local spool, "
+                 + "culls them while they upload, and keeps a bounded cache of full-res JPGs "
+                 + "for instant 1:1 zoom.")
+                .font(Typo.caption)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var addressFields: some View {
+        VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
+            Text("Server and Token").font(Typo.headline).foregroundStyle(Palette.label)
+            TextField("Home Server URL", text: $draft.server,
+                      prompt: Text("https://home.example.ts.net"))
+                .font(Typo.mono)
+            SecureField("Home Server token", text: $draft.token)
+                .font(Typo.body)
+                .help("The bearer token photocull-serve was started with.")
+            HStack(spacing: Metric.elementGap) {
+                Button(busy ? "Testing…" : "Save & Test") {
+                    busy = true
+                    Task {
+                        if settings.save(server: draft.server, token: draft.token) {
+                            draft.token = ""
+                            draft.server = settings.server
+                            await settings.test()
+                        }
+                        busy = false
+                    }
+                }
+                .disabled(busy || draft.server.isEmpty || draft.token.isEmpty)
+                .help("Save the address and token to the Keychain, then ask the server for /api/health.")
+                if settings.configured {
+                    Text("Saved server: \(settings.server)")
+                        .font(Typo.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            if let note = settings.note {
+                Text(note)
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(settings.verified ? "Verified in this run." : settings.status)
+                .font(Typo.callout)
+                .foregroundStyle(Palette.secondary)
+            Text("The token is stored in your Keychain, not in config.toml. "
+                 + "Save & Test proves the server answers and speaks API 2.")
+                .font(Typo.caption)
+                .foregroundStyle(Palette.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var cacheCap: some View {
+        VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
+            Text("Full-Res JPG Cache").font(Typo.headline).foregroundStyle(Palette.label)
+            Stepper(value: Binding(get: { settings.cacheGB }, set: { settings.setCacheGB($0) }),
+                    in: HomeServerSettings.cacheRange) {
+                Text("\(settings.cacheGB) GB").font(Typo.body)
+            }
+            .frame(width: 170, alignment: .leading)
+            Text("Verified full-res JPGs stay here for instant 1:1 zoom. Newer shoots are kept and "
+                 + "older ones age out; a JPG that is gone is fetched from the server on demand. "
+                 + "RAWs are deleted from the spool as soon as the server verifies them.")
+                .font(Typo.caption)
+                .foregroundStyle(Palette.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var spoolSection: some View {
+        VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
+            HStack(spacing: Metric.elementGap) {
+                Text("Spool").font(Typo.headline).foregroundStyle(Palette.label)
+                Spacer(minLength: 0)
+                Button("Refresh") { Task { await settings.refreshSpool() } }
+                    .disabled(!settings.enabled)
+                    .help("Read the spool again from the Home Server client.")
+            }
+            if settings.spool.isEmpty {
+                Text(settings.enabled ? "Nothing is waiting to upload."
+                                      : "No spool: this Mac is not culling a Home Server.")
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.tertiary)
+            } else {
+                ForEach(settings.spool) { row in
+                    spoolRow(row)
+                }
+            }
+            if let spoolNote {
+                Text(spoolNote)
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func spoolRow(_ row: HomeServerSpoolRow) -> some View {
+        VStack(alignment: .leading, spacing: Metric.elementGap / 4) {
+            HStack(spacing: Metric.elementGap) {
+                Text(row.date)
+                    .font(Typo.mono)
+                    .foregroundStyle(Palette.label)
+                Text("\(row.uploaded)/\(row.files) files uploaded")
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.secondary)
+                Spacer(minLength: 0)
+                if row.pausedReason != nil {
+                    Button("Resume") {
+                        Task { spoolNote = await settings.resumeSpoolSession(id: row.id) }
+                    }
+                    .help("Re-check the spool files and carry on uploading this session.")
+                }
+            }
+            if let reason = row.pausedReason {
+                Text("Paused: \(reason)")
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -299,6 +564,7 @@ private struct FinalizeTab: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ImmichSettingsSection(readOnly: readOnly)
+                ImmichQueueSection()
             }
             .padding(Metric.sheetPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -312,6 +578,7 @@ private struct GeneralTab: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var draft: SettingsDraft
     var readOnly: Bool
+    var localEditable: Bool
 
     var body: some View {
         ScrollView {
@@ -343,7 +610,7 @@ private struct GeneralTab: View {
                     .help("Select config.toml in Finder.")
                 }
                 Button("Restore Defaults") { draft.adopt(LibraryMode.current == .dev ? PCConfig.devDefaultConfig() : PCConfig.defaultConfig()) }
-                    .disabled(readOnly)
+                    .disabled(readOnly || !localEditable)
                     .help("Restore the default configuration. Click Apply to save.")
             }
             .padding(Metric.sheetPadding)

@@ -162,6 +162,20 @@ final class RemoteCull: ObservableObject {
         holdsSleepAssertion = false
     }
 
+    /// Stop serving without touching the saved "start at launch" preference:
+    /// Home Server mode serves the library itself, and switching back to this
+    /// Mac's library restores the listener through `resumeIfEnabled()`.
+    func suspend() async {
+        guard enabled || busy else { return }
+        busy = true
+        await hooks.stop()
+        Self.idleSleep.release()
+        holdsSleepAssertion = false
+        enabled = false
+        status = .off
+        busy = false
+    }
+
     /// Start on launch when the owner left this on. `RemoteCullWiring` calls
     /// this once, after installing the real hooks.
     func resumeIfEnabled() async {

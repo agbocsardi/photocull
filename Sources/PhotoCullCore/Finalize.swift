@@ -57,6 +57,29 @@ public struct FinalizeResult: Sendable, Equatable {
     }
 }
 
+/// The session folder's Finalize lock, taken by a host *before* it claims the
+/// session in the store and held until the row is settled (`finalized`,
+/// `recovering` or `open` again). `Finalize.run` reuses it instead of taking
+/// its own, so there is no window in which a session is `finalizing` while its
+/// folder is unlocked; crash recovery takes the same lock before it decides a
+/// `finalizing` row was abandoned (docs/ARCHITECTURE.md §2.4).
+///
+/// It is the same cooperative flock every Finalize takes, so it contends with
+/// another process and with another open of the folder in this process alike.
+public final class FinalizeSessionLock {
+    let directory: FinalizeDirectory
+
+    /// Throws `FinalizeSafetyError` with `lockContention` when another owner holds
+    /// it, and a POSIX error (ENOENT for a missing folder) when it cannot be taken.
+    public init(cfg: PCConfig, date: String) throws {
+        directory = try FinalizeDirectory(Finalize.inboxFolder(cfg: cfg, date: date), lock: true)
+    }
+
+    /// Releases the lock now; deinit would too, but only once the last reference
+    /// (including any a finished worker closure kept) is gone.
+    public func release() { directory.releaseLock() }
+}
+
 public enum Finalize {
     public static func summary(cfg: PCConfig, date: String) throws -> FinalizeStats {
         try summarySnapshot(cfg: cfg, date: date).stats
@@ -67,12 +90,28 @@ public enum Finalize {
         let sidecar = try FinalizeSidecar.capture(input)
         let session = try sidecar.session()
         try input.verifyVisible()
+        try sidecar.verify(input)
+        return try summary(input: input, date: date, cfg: cfg, session: session)
+    }
+
+    /// The same baseline for a host whose store is authoritative
+    /// (docs/ARCHITECTURE.md 2.4): the decisions, edits and the photo set come
+    /// from the store, the file identities from the session folder as it is now.
+    /// Nothing is written, and there is no sidecar to be stale.
+    package static func summarySnapshot(cfg: PCConfig, date: String,
+                                        session: Session) throws -> (stats: FinalizeStats, snapshot: FinalizeConsentSnapshot) {
+        let input = try FinalizeDirectory(inboxFolder(cfg: cfg, date: date))
+        try input.verifyVisible()
+        return try summary(input: input, date: date, cfg: cfg, session: session)
+    }
+
+    private static func summary(input: FinalizeDirectory, date: String, cfg: PCConfig,
+                                session: Session) throws -> (stats: FinalizeStats, snapshot: FinalizeConsentSnapshot) {
         let (pairs, orphans) = try FilePairs.scan(folder: input.url, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
         let sources = pairs.flatMap { [$0.jpg] + ($0.raw.map { [$0] } ?? []) } + orphans
         let identities = try sources.reduce(into: [String: FinalizeIdentity]()) {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
-        try sidecar.verify(input)
         var keep = 0, reject = 0, undecided = 0, keepRAW = 0, rejectRAW = 0
         var decisions: [String: Decision] = [:]
         for pair in pairs {
@@ -84,9 +123,18 @@ public enum Finalize {
             case .undecided: undecided += 1
             }
         }
+        // A RAW-only photo is a photo too: count it, so the sheet's reject count
+        // covers every file Finalize trashes.
         for raw in orphans {
             let s = stem(of: raw)
-            if decisions[s] == nil { decisions[s] = session.get(s) }
+            guard decisions[s] == nil else { continue }
+            let d = session.get(s)
+            decisions[s] = d
+            switch d {
+            case .keep: keep += 1; keepRAW += 1
+            case .reject: reject += 1; rejectRAW += 1
+            case .undecided: undecided += 1
+            }
         }
         let stats = FinalizeStats(date: date, keep: keep, reject: reject, undecided: undecided,
                                   keepRAW: keepRAW, rejectRAW: rejectRAW)
@@ -111,18 +159,34 @@ public enum Finalize {
                 hooks: FinalizeHooks(trash: syntheticTrash.map { handler in { url in try handler(url); return nil } }))
     }
 
+    /// `session`, when given, is the culling state to act on: a host whose
+    /// store is authoritative (docs/ARCHITECTURE.md §2.4) passes the state it
+    /// read from `state.db` after claiming the session, and the folder's legacy
+    /// `.photocull.json` is never read for it. Without one, the sidecar is the
+    /// state (the stand-alone Core path).
+    ///
+    /// `lock`, when given, is the session lock the host took before claiming
+    /// the session; the run uses it and leaves releasing it to the host, which
+    /// holds it until the row is settled. Without one the run takes and
+    /// releases its own.
     package static func run(cfg: PCConfig, date: String, dump: Bool,
                             cropMode: CropExportMode, dumpOverride: URL?,
-                            hooks: FinalizeHooks) throws -> FinalizeResult {
+                            hooks: FinalizeHooks, session provided: Session? = nil,
+                            lock held: FinalizeSessionLock? = nil) throws -> FinalizeResult {
         // Foreground work assertion; this option still allows idle system sleep.
         #if canImport(Darwin)
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                              reason: "PhotoCull finalize in progress")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         #endif
-        let input = try FinalizeDirectory(inboxFolder(cfg: cfg, date: date), lock: true)
+        let folder = try inboxFolder(cfg: cfg, date: date)
+        if let held, held.directory.url.path != folder.path {
+            throw FinalizeSafetyError("Session lock is for \(held.directory.url.path), not \(folder.path)")
+        }
+        let input = try held?.directory ?? FinalizeDirectory(folder, lock: true)
         // Finished OperationQueue closures may retain descriptors past return; ownership ends here, after drain.
-        defer { input.releaseLock() }
+        // A host's lock stays held until the host has settled the session row.
+        defer { if held == nil { input.releaseLock() } }
         // Only ENOENT means no record. Dangling links, unreadable records and directories block retries.
         var st = stat()
         if fstatat(input.fd, FinalizeRecovery.name, &st, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -136,20 +200,20 @@ public enum Finalize {
             throw FinalizeSafetyError("Manual recovery required; retained claims in \(input.currentPath): \(leftovers.joined(separator: ", "))")
         }
         try input.verifyVisible()
+        // Captured either way: its identity is still checked before every claim
+        // and decides the emptied-folder cleanup, even when it is not the state.
         let sidecar = try FinalizeSidecar.capture(input)
-        let session = try sidecar.session()
+        let session = try provided ?? sidecar.session()
         try input.verifyVisible()
         let (pairs, orphans) = try FilePairs.scan(folder: input.url, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
         let sources = pairs.flatMap { [$0.jpg] + ($0.raw.map { [$0] } ?? []) } + orphans
         let identities = try sources.reduce(into: [String: FinalizeIdentity]()) {
             $0[$1.lastPathComponent] = try input.readIdentity($1.lastPathComponent)
         }
-        try sidecar.verify(input)
-        // Keeper JPGs whose archive copy may be their edit, so a host can pick
-        // the stored renders it can trust and plan the matching trash
-        // destinations before anything moves. Every keeper with a RAW is listed:
-        // crop and tilt never reach a host (docs/REMOTE-CULL.md §7), so only the
-        // host's stored renders say which keepers were really edited.
+        // Keeper JPGs whose archive copy may be their edit, so a host can plan
+        // the matching trash destinations before anything moves. Every keeper
+        // with a RAW is listed, a superset of the ones this run replaces with
+        // an edit, so the host's check never depends on reading the edits.
         let editedStems = Set(pairs.compactMap { pair -> String? in
             guard pair.raw != nil, session.get(pair.stem) != .reject else { return nil }
             return pair.stem
@@ -157,15 +221,15 @@ public enum Finalize {
         // Opt-in host policy, under the session lock and before any destination
         // exists: a host that refuses undecided photos, half-arrived sessions or
         // taken destination names aborts here with nothing moved.
-        let rejectOrphans = hooks.rejectOrphanRAWs
         func rejectedOrphan(_ raw: URL) -> Bool {
-            rejectOrphans && session.get(stem(of: raw)) == .reject
+            session.get(stem(of: raw)) == .reject
         }
-        let preparation = FinalizePreparation(
+        var preparation = FinalizePreparation(
             date: date,
             session: session,
             identities: identities,
-            jpgPairs: pairs.map { ($0.stem, $0.jpg) },
+            jpgPairs: pairs.map { ($0.stem, $0.jpg, $0.raw) },
+            orphanRAWs: orphans.map { (stem(of: $0), $0) },
             stems: pairs.map(\.stem) + orphans.map(stem(of:)),
             rejectedNames: pairs.filter { session.get($0.stem) == .reject }
                 .flatMap { [$0.jpg.lastPathComponent] + ($0.raw.map { [$0.lastPathComponent] } ?? []) }
@@ -232,30 +296,20 @@ public enum Finalize {
                 } else { dumpDst = dst }
             }
             // An edited keeper is archived as the edit only where a RAW keeps
-            // the original pixels. A host that cannot render supplies the
-            // Mac-rendered copy through `archiveEdit` instead; it is asked here,
-            // before the recovery record, so the plan can say which JPGs are
-            // replaced. Only a host's stored renders say which keepers the Mac
-            // really edited — crop and tilt never reach it (§7 of REMOTE-CULL).
+            // the original pixels.
             var editJob: Int?
-            var hostRender: URL?
-            if !rejected, pair.raw != nil {
-                if let pairEdit, hooks.archiveEdit == nil {
-                    editJob = jobs.count
-                    jobs.append(ExportJob(src: pair.jpg, dst: jpgDst!, crop: pairEdit.crop, tilt: pairEdit.tilt,
-                                          turns: pairEdit.turns, target: .edit))
-                } else if let hook = hooks.archiveEdit {
-                    hostRender = hook(pair.stem)
-                }
+            if !rejected, pair.raw != nil, let pairEdit {
+                editJob = jobs.count
+                jobs.append(ExportJob(src: pair.jpg, dst: jpgDst!, crop: pairEdit.crop, tilt: pairEdit.tilt,
+                                      turns: pairEdit.turns, target: .edit))
             }
             plans.append(Plan(rejected: rejected, jpg: pair.jpg, raw: pair.raw, dumpDst: dumpDst,
                               dumpJob: dumpJob, jpgDst: jpgDst, rawDst: rawDst,
-                              editedKeeper: pairEdit != nil && pair.raw != nil, editJob: editJob,
-                              hostRender: hostRender))
+                              editedKeeper: pairEdit != nil && pair.raw != nil, editJob: editJob))
         }
-        // Raw-only stems are archived, except under the opt-in host policy that
-        // moves a RAW-only stem decided `reject` to the trash seam too (§8). A
-        // nil destination marks a reject; it has no archive name to reserve.
+        // Raw-only stems are archived unless decided `reject`, which goes to the
+        // trash like any other reject. A nil destination marks a reject; it has
+        // no archive name to reserve.
         var orphanPlans: [(raw: URL, dst: URL?)] = []
         for raw in orphans {
             var dst: URL?
@@ -265,6 +319,20 @@ public enum Finalize {
             }
             orphanPlans.append((raw, dst))
         }
+        // The archive name every source file will get, from the destinations
+        // planned above: a colliding name is suffixed, so an Immich row staged
+        // from the inbox name could point at a file the archive does not hold.
+        var plannedNames: [String: String] = [:]
+        for plan in plans {
+            if let dst = plan.jpgDst { plannedNames[plan.jpg.lastPathComponent] = dst.lastPathComponent }
+            if let raw = plan.raw, let dst = plan.rawDst {
+                plannedNames[raw.lastPathComponent] = dst.lastPathComponent
+            }
+        }
+        for (raw, dst) in orphanPlans {
+            if let dst { plannedNames[raw.lastPathComponent] = dst.lastPathComponent }
+        }
+        preparation.plannedArchiveNames = plannedNames
         try hooks.beforeMoves?(preparation)
         let invocation = UUID().uuidString
         let claims = try input.privateDirectory(".photocull-claims-\(invocation)-")
@@ -330,7 +398,7 @@ public enum Finalize {
         var recordRemoved = false
         do {
             // Phase 3 is serial. A failing pair can retain a completed dump/JPG prefix.
-            for (index, plan) in plans.enumerated() {
+            for plan in plans {
                 // A dump that never ran reports the failure that stopped it, not
                 // a placeholder; an edit that never ran is a fallback below.
                 if let i = plan.dumpJob, let error = outcomes[i].error { throw error }
@@ -367,36 +435,18 @@ public enum Finalize {
                 }
                 // The keeper JPG. An edited keeper with a RAW is archived as the
                 // edit itself and its original goes to the trash: the RAW is the
-                // only other copy of those pixels (docs/CORE-SPEC.md §7). A host
-                // is asked for every RAW-backed keeper, because only its stored
-                // renders say which keepers the Mac really edited (§7).
+                // only other copy of those pixels (docs/CORE-SPEC.md §7).
                 let jpgDst = plan.jpgDst!, jpgIdentity = identities[plan.jpg.lastPathComponent]!
                 var staged: (name: String, directory: FinalizeDirectory)?
                 if let i = plan.editJob {
                     // A failed or never-started render falls back to the original
-                    // JPG like an unusable host render: one photo's render must
-                    // not decide the fate of the others (review M1).
+                    // JPG: one photo's render must not decide the fate of the
+                    // others (review M1).
                     if outcomes[i].error == nil, !outcomes[i].notRun, let directory = editDirectory {
                         staged = ("edit-\(i)", directory)
                     } else if let error = outcomes[i].error {
                         hooks.log?("\(plan.jpg.lastPathComponent): keeping the original JPG: "
                             + "\(error.localizedDescription)")
-                    }
-                } else if let render = plan.hostRender {
-                    // A host's stored render: copied into Finalize's own
-                    // staging area first, so the archive only ever receives a
-                    // complete file, and derived data is never consumed.
-                    let name = "render-\(index)"
-                    do {
-                        if editDirectory == nil {
-                            editDirectory = try claims.privateDirectory(".photocull-edit-stage-")
-                        }
-                        try copyRegularFile(render, to: editDirectory!.url.appendingPathComponent(name))
-                        staged = (name, editDirectory!)
-                    } catch {
-                        staged = nil  // unreadable render: keep the original
-                        hooks.log?("\(plan.jpg.lastPathComponent): keeping the original JPG: "
-                            + "\(render.lastPathComponent) cannot be read (\(error.localizedDescription))")
                     }
                 }
                 if let staged {
@@ -408,15 +458,6 @@ public enum Finalize {
                     archived += 1; archivedEdits += 1
                     archivedNames[plan.jpg.lastPathComponent] = jpgDst.lastPathComponent
                     try record!.completed(plan.jpg, at: jpgDst, action: "archive edited")
-                    if !plan.editedKeeper {
-                        // Nothing in this session says the photo is edited, but a
-                        // host cannot see crop or tilt and trusts its renders: say
-                        // that the archive's JPG is a render, not the camera's
-                        // file, so a cleared edit whose withdraw has not arrived
-                        // is never silent (§8's residual window).
-                        hooks.log?("\(plan.jpg.lastPathComponent): archived its stored rendered edit "
-                            + "although this session shows no edit")
-                    }
                     try hooks.boundary?("editedOriginalTrash", claims.url.appendingPathComponent(plan.jpg.lastPathComponent))
                     try verifyOwned(plan.jpg, claims: claims, input: input, expected: jpgIdentity)
                     let owned = claims.url.appendingPathComponent(plan.jpg.lastPathComponent)
@@ -426,7 +467,7 @@ public enum Finalize {
                     trashed += 1
                     try record!.completed(plan.jpg, at: destination, action: "edited keeper original to Trash")
                 } else {
-                    if plan.editedKeeper || plan.hostRender != nil { editFallbacks += 1 }
+                    if plan.editedKeeper { editFallbacks += 1 }
                     try hooks.boundary?("archiveJPG", jpgDst)
                     try archiveClaimed(plan.jpg, to: archive, destination: jpgDst, claims: claims, input: input,
                                        expected: jpgIdentity, hooks: hooks)
@@ -537,9 +578,7 @@ public enum Finalize {
         }
     }
 
-    /// Copies a regular, non-symlink file Finalize does not own into its own
-    /// staging area. Used for a host's stored render (`FinalizeHooks.archiveEdit`),
-    /// which is derived data and must never be moved out of its folder.
+    /// Copies a regular, non-symlink file into its own staging area.
     private static func copyRegularFile(_ source: URL, to destination: URL) throws {
         var st = stat()
         guard lstat(source.path, &st) == 0 else { throw finalizePOSIX("inspect \(source.path)") }
@@ -759,8 +798,10 @@ public enum Finalize {
     /// Like `runMulti`, but a failure after some dates finished returns those
     /// dates' totals (with `completedDates`) next to the error, so a caller can
     /// still hand completed sessions to their post-Finalize work.
+    /// `sessions` maps a date to the state `run` acts on for it (see `run`);
+    /// a date without one reads its sidecar.
     package static func runMultiPartial(cfg: PCConfig, dates: [String], dump: Bool, cropMode: CropExportMode,
-                                        hooks: FinalizeHooks) throws
+                                        hooks: FinalizeHooks, sessions: [String: Session] = [:]) throws
         -> (result: FinalizeResult, error: Error?) {
         var total = FinalizeResult(sessions: 0, archived: 0, trashed: 0, dumped: 0, cropped: 0, dumpFolder: "")
         guard !dates.isEmpty else { return (total, nil) }
@@ -770,7 +811,8 @@ public enum Finalize {
         for date in dates {
             let result: FinalizeResult
             do {
-                result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil, hooks: hooks)
+                result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil,
+                                 hooks: hooks, session: sessions[date])
             } catch {
                 return (total, error)
             }
@@ -782,7 +824,10 @@ public enum Finalize {
         }
         return (total, nil)
     }
-    static func dumpFolderName(dates: [String]) -> String {
+    /// The export folder a multi-session run writes to: one date's name, or
+    /// "first to last". Shared with the Mac's finalize, which names the folder
+    /// before it runs each session (`LocalLibraryClient.finalize`).
+    package static func dumpFolderName(dates: [String]) -> String {
         let sorted = dates.sorted()
         guard let first = sorted.first else { return "" }
         return sorted.count > 1 ? first + " to " + sorted.last! : first
@@ -838,20 +883,14 @@ public enum Finalize {
         let editedKeeper: Bool
         /// This run renders the edit (`ImagePipeline.export`).
         let editJob: Int?
-        /// A host's stored, verified render to archive instead of the original.
-        let hostRender: URL?
         /// Whether this run means to archive a render instead of the original:
-        /// a render job that finished, or a host render it will try to stage. A
-        /// render job that failed or never ran keeps the original, and the
-        /// recovery record then plans no trash move for it (review M2). A host
-        /// render counts even when this session shows no edit: the edit it was
-        /// rendered for may have been cleared after the last sync pass, and the
-        /// host can only see the render it still holds (review F1).
+        /// a render job that finished. A render job that failed or never ran
+        /// keeps the original, and the recovery record then plans no trash move
+        /// for it (review M2).
         func archivesEdit(if outcomes: [ExportOutcome]) -> Bool {
-            // A render job exists only for an edited RAW-backed keeper, so this
-            // and the host-render case below are the only ways to archive one.
+            // A render job exists only for an edited RAW-backed keeper.
             if let editJob { return outcomes[editJob].error == nil && !outcomes[editJob].notRun }
-            return hostRender != nil
+            return false
         }
     }
     private struct ExportJob: Sendable {

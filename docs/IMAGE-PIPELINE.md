@@ -385,13 +385,14 @@ the C1/C2 /tmp harness flows from the TODO log.
 `DecisionSync` reconciles all four fields (pull, push, host-stamp adoption,
 clock-skew rule), and a `photocull-serve` Finalize renders edited keepers itself
 for the §9 hand-off into `.photocull-edits/` (ported image-core export) and
-re-keys them to the archive names. The Mac's `.photocull-edits` upload is kept
-for one release as compatibility with older servers (REMOTE-CULL §7).
+re-keys them to the archive names. The Mac renders and uploads no edits at all:
+the server's own render is the only edited keeper (REMOTE-CULL §7/§8).
 Scope: REMOTE-CULL §3 `POST …/changes` accepts `crop` (`{x,y,w,h}` or null) and `tilt`
 (degrees, bounded like the Mac slider ±45, 0.25 steps), with stamps; `GET` already
 carries `crop`, so add `tilt` and their stamps; `DecisionSync` reconciles all four fields;
 server Finalize renders edited keepers itself for the §9 hand-off. The Mac's
-`.photocull-edits` upload becomes redundant: keep it for one release, then retire it.
+`.photocull-edits` upload was retired with it: the server's render is the only
+edited keeper.
 Risks: merge semantics for rect values (one field, one stamp); the clock-skew clamp
 already exists.
 Validate: DEV e2e like the decision-sync harness (phone crop → Mac sees it → server

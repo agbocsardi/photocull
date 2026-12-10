@@ -56,8 +56,10 @@ public actor CullServer {
                       token: String,
                       staticRoot: URL? = nil,
                       backend: some CullBackend,
-                      sync: (any SyncReceiver)? = nil,
-                      finalize: (any SessionFinalizer)? = nil) async throws {
+                      upload: (any UploadReceiver)? = nil,
+                      finalize: (any SessionFinalizer)? = nil,
+                      events: CullEventBus? = nil,
+                      immich: (any ImmichQueueHost)? = nil) async throws {
         guard self.running == nil, !self.starting else { throw CullServerError.alreadyRunning }
         guard !token.isEmpty else { throw CullServerError.emptyToken }
         self.starting = true
@@ -68,7 +70,8 @@ public actor CullServer {
         let backend: any CullBackend = backend
         let application = Self.makeApplication(host: host, port: port, token: token,
                                                staticRoot: staticRoot, backend: backend,
-                                               sync: sync, finalize: finalize,
+                                               upload: upload, finalize: finalize,
+                                               events: events, immich: immich,
                                                signal: signal, logger: logger)
         let group = ServiceGroup(services: [application], logger: logger)
         let task = Task {
@@ -107,8 +110,10 @@ extension CullServer {
                                         token: String,
                                         staticRoot: URL?,
                                         backend: any CullBackend,
-                                        sync: (any SyncReceiver)?,
+                                        upload: (any UploadReceiver)?,
                                         finalize: (any SessionFinalizer)?,
+                                        events: CullEventBus?,
+                                        immich: (any ImmichQueueHost)?,
                                         signal: StartupSignal,
                                         logger: Logger) -> Application<RouterResponder<BasicRequestContext>> {
         let router = Router<BasicRequestContext>()
@@ -116,11 +121,17 @@ extension CullServer {
         if let staticRoot {
             router.add(middleware: StaticFilesMiddleware(root: staticRoot.path, logger: logger))
         }
-        router.add(middleware: BearerTokenMiddleware(token: token))
-        addRoutes(to: router, backend: backend, upload: sync != nil,
-                  finalize: finalize)
-        if let sync {
-            addSyncRoutes(to: router, sync: sync)
+        // The token guards the routes themselves, not a path prefix: the
+        // router matches `//api/sessions` to `api/sessions` (it drops empty
+        // path components), so a check on the raw path string could be
+        // walked around. Every route below is registered through this group.
+        let api = router.group().add(middleware: BearerTokenMiddleware(token: token))
+        // `upload` is true when this host accepts a client's library at all,
+        // i.e. when it registered the v2 `/api/uploads` routes.
+        addRoutes(to: api, backend: backend, upload: upload != nil,
+                  finalize: finalize, events: events, immich: immich)
+        if let upload {
+            addUploadRoutes(to: api, upload: upload)
         }
 
         return Application(
@@ -133,14 +144,19 @@ extension CullServer {
         )
     }
 
-    private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend,
-                                  upload: Bool, finalize: (any SessionFinalizer)?) {
+    private static func addRoutes(to router: RouterGroup<BasicRequestContext>, backend: any CullBackend,
+                                  upload: Bool, finalize: (any SessionFinalizer)?,
+                                  events: CullEventBus?, immich: (any ImmichQueueHost)?) {
         router.get("api/health") { _, _ in
-            // §9: only a host with the Immich hand-off answers with the field.
-            // §8: only a host with the finalize route says so (`finalize: true`).
-            let immich = await finalize?.immichHealth()
+            // §3.1: only a host with a configured Immich target answers with the
+            // queue's depth. §8: only a host with the finalize route says so
+            // (`finalize: true`).
+            var queue: ImmichHealth?
+            if let immich, let status = try? await immich.immichStatus() {
+                queue = ImmichHealth(pending: status.pending, failed: status.failed)
+            }
             return try jsonResponse(HealthResponse(name: backend.hostName, mode: backend.libraryMode,
-                                                   upload: upload, immich: immich,
+                                                   upload: upload, immich: queue,
                                                    finalize: finalize == nil ? nil : true))
         }
 
@@ -149,108 +165,198 @@ extension CullServer {
             return try jsonResponse(SessionsResponse(sessions: sessions))
         }
 
-        router.get("api/sessions/:date") { _, context in
-            let date = try requiredParameter("date", context)
-            let detail = try await backend.sessionDetail(date: date)
+        router.get("api/sessions/:id") { _, context in
+            let id = try requiredParameter("id", context)
+            let detail = try await backend.sessionDetail(id: id)
             return try jsonResponse(detail)
         }
 
-        router.get("api/sessions/:date/photos/:stem/preview") { request, context in
-            let date = try requiredParameter("date", context)
+        router.get("api/sessions/:id/photos/:stem/preview") { request, context in
+            let id = try requiredParameter("id", context)
             let stem = try requiredParameter("stem", context)
-            let asset = try await backend.preview(date: date, stem: stem)
-
-            var headers = HTTPFields()
-            headers[.eTag] = quotedETag(asset.etag)
-            headers[.cacheControl] = "private, max-age=31536000, immutable"
-            if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, asset.etag) {
-                return Response(status: .notModified, headers: headers)
-            }
-            headers[.contentType] = "image/jpeg"
-            return Response(status: .ok, headers: headers,
-                            body: .init(byteBuffer: ByteBuffer(bytes: try bodyBytes(of: asset))))
+            return try await imageResponse(request, asset: backend.preview(id: id, stem: stem))
         }
 
-        router.post("api/sessions/:date/changes") { request, context in
-            let date = try requiredParameter("date", context)
+        // §3.1: the verified full-res JPG, for a client's 1:1 zoom. Same ETag,
+        // `304` and `immutable` semantics as the preview: ingest is write-once.
+        router.get("api/sessions/:id/photos/:stem/original") { request, context in
+            let id = try requiredParameter("id", context)
+            let stem = try requiredParameter("stem", context)
+            return try await imageResponse(request, asset: backend.original(id: id, stem: stem))
+        }
+
+        router.post("api/sessions/:id/changes") { request, context in
+            let id = try requiredParameter("id", context)
             let payload: ChangesBody = try decodeJSON(try await collectBody(request, maxBytes: maxBodyBytes))
             guard payload.changes.count <= maxChanges else {
                 throw HTTPError(.badRequest, message: "too many changes (max \(maxChanges) per request)")
             }
             let changes = try payload.changes.map(validated)
-            let detail = try await backend.applyChanges(date: date, changes: changes)
+            let detail = try await backend.applyChanges(id: id, changes: changes)
             return try jsonResponse(detail)
         }
 
         // §8: only a host that owns the photos registers this, so the Mac's
-        // embedded API keeps answering 404 here.
+        // embedded API keeps answering 404 here. The host resolves the id to
+        // its session record.
         if let finalize {
-            router.post("api/sessions/:date/finalize") { request, context in
-                let date = try requiredParameter("date", context)
-                try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
-                return try jsonResponse(try await finalize.finalize(date: date))
+            router.post("api/sessions/:id/finalize") { request, context in
+                let id = try requiredParameter("id", context)
+                let expectedRev = try confirmFinalize(try await collectBody(request, maxBytes: maxBodyBytes))
+                return try jsonResponse(try await finalize.finalize(sessionID: id, expectedRev: expectedRev))
+            }
+        }
+
+        // §3.1: the live-sync stream. Registered on both hosts — the Mac's
+        // embedded one publishes from the same backends — and only when the host
+        // has a bus, so a bare server has no route here.
+        if let events {
+            router.get("api/events") { _, _ in
+                eventStream(events)
+            }
+        }
+
+        // §3.1/§5: the Immich queue's depth, its failed rows and a retry, for a
+        // host that uploads at all. Without one these paths 404.
+        if let immich {
+            router.get("api/immich/status") { _, _ in
+                try jsonResponse(try await immich.immichStatus())
+            }
+
+            router.post("api/immich/retry") { _, _ in
+                let requeued = try await immich.retryFailedImmich()
+                let status = try await immich.immichStatus()
+                return try jsonResponse(ImmichRetryResponse(requeued: requeued,
+                                                           pending: status.pending,
+                                                           failed: status.failed))
             }
         }
     }
+
+    /// `GET /api/events`: one SSE response whose body is this client's own event
+    /// stream plus a comment heartbeat. Leaving the loop (a disconnected client,
+    /// a shutdown) drops the subscription, so the bus never accumulates dead
+    /// connections. The body never ends on its own, so it ends when the server
+    /// starts a graceful shutdown: otherwise `stop()` would wait forever for
+    /// a connected client's response to finish.
+    private static func eventStream(_ bus: CullEventBus) -> Response {
+        /// Comment frames tell a client (and anything in between) that the
+        /// stream is alive while nothing happens.
+        let heartbeatSeconds: Int64 = 15
+        let (stream, continuation) = AsyncStream<ByteBuffer>.makeStream(
+            bufferingPolicy: .bufferingNewest(256))
+        let events = bus.subscribe()
+        let producer = Task.detached {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await event in events {
+                        continuation.yield(ByteBuffer(string: event.frame))
+                    }
+                }
+                group.addTask {
+                    while !Task.isCancelled {
+                        do {
+                            try await Task.sleep(nanoseconds: UInt64(heartbeatSeconds) * 1_000_000_000)
+                        } catch {
+                            return
+                        }
+                        continuation.yield(ByteBuffer(string: ": heartbeat\n\n"))
+                    }
+                }
+                await group.next()
+                group.cancelAll()
+            }
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in producer.cancel() }
+        var headers = HTTPFields()
+        headers[.contentType] = "text/event-stream"
+        headers[.cacheControl] = "no-store"
+        headers[.connection] = "keep-alive"
+        return Response(status: .ok, headers: headers,
+                        body: .init(asyncSequence: stream.cancelOnGracefulShutdown()))
+    }
+
+    /// One JPEG response with the shared cache contract: a quoted `ETag`,
+    /// `If-None-Match` → `304`, and either `immutable` (content-addressed bytes:
+    /// a preview, or an original whose hash the store recorded) or a
+    /// revalidating cache entry when the validator had to be read from the file.
+    private static func imageResponse(_ request: Request,
+                                      asset: PreviewAsset) async throws -> Response {
+        // An original with no recorded hash is validated by the descriptor its
+        // bytes come from: one open, one stamp, one read.
+        if let url = asset.fileURL, asset.etag == nil {
+            let file = try OpenOriginal(url)
+            defer { file.close() }
+            return try jpegResponse(request, etag: file.etag, immutable: false) {
+                try file.readAll()
+            }
+        }
+        let etag = asset.etag ?? ""
+        return try jpegResponse(request, etag: etag, immutable: true) {
+            try bodyBytes(of: asset)
+        }
+    }
+
+    private static func jpegResponse(_ request: Request, etag: String, immutable: Bool,
+                                     bytes: () throws -> Data) throws -> Response {
+        var headers = HTTPFields()
+        headers[.eTag] = quotedETag(etag)
+        headers[.cacheControl] = immutable
+            ? "private, max-age=31536000, immutable"
+            : "private, no-cache"
+        if let ifNoneMatch = request.headers[.ifNoneMatch], etagMatches(ifNoneMatch, etag) {
+            return Response(status: .notModified, headers: headers)
+        }
+        headers[.contentType] = "image/jpeg"
+        return Response(status: .ok, headers: headers,
+                        body: .init(byteBuffer: ByteBuffer(bytes: try bytes())))
+    }
 }
 
-// MARK: - Mac → server upload (docs/REMOTE-CULL.md §7)
+// MARK: - v2 upload sessions (docs/ARCHITECTURE.md §3.2)
 
 extension CullServer {
-    /// Registered only for hosts that accept uploads; elsewhere these paths 404.
-    private static func addSyncRoutes(to router: Router<BasicRequestContext>, sync: any SyncReceiver) {
-        router.get("api/sync/sessions/:date") { _, context in
-            let date = try requiredParameter("date", context)
-            return try jsonResponse(try await sync.status(date: date))
+    /// Registered only on hosts that accept a client's library
+    /// (`photocull-serve`). This is the only upload path: the legacy
+    /// date-addressed `/api/sync` routes were deleted with the Mac client that
+    /// called them.
+    private static func addUploadRoutes(to router: RouterGroup<BasicRequestContext>,
+                                        upload: any UploadReceiver) {
+        // Declare or resume a session. Idempotent, so a retried request is safe.
+        router.post("api/uploads/sessions") { request, context in
+            let body = try await collectBody(request, maxBytes: upload.maxManifestBytes,
+                                             overflow: .contentTooLarge)
+            let manifest: UploadManifestBody = try decodeJSON(body)
+            return try jsonResponse(try await upload.declare(manifest))
         }
 
-        router.put("api/sync/sessions/:date/manifest") { request, context in
-            let date = try requiredParameter("date", context)
-            let body = try await collectBody(request, maxBytes: sync.maxManifestBytes, overflow: .contentTooLarge)
-            return try jsonResponse(try await sync.saveManifest(date: date, body: body))
+        router.get("api/uploads/sessions/:id") { _, context in
+            let id = try requiredParameter("id", context)
+            return try jsonResponse(try await upload.uploadStatus(sessionID: id))
         }
 
-        router.put("api/sync/sessions/:date/previews/:stem") { request, context in
-            let date = try requiredParameter("date", context)
+        // A preview can arrive before its original, so the phone can start
+        // culling while a slow travel Wi-Fi is still sending RAW bytes.
+        router.put("api/uploads/sessions/:id/previews/:stem") { request, context in
+            let id = try requiredParameter("id", context)
             let stem = try requiredParameter("stem", context)
-            let body = try await collectBody(request, maxBytes: sync.maxPreviewBytes, overflow: .contentTooLarge)
-            try await sync.storePreview(date: date, stem: stem, jpeg: body)
-            return Response(status: .noContent)
-        }
-
-        // §7: the Mac renders an edited keeper from its own sidecar and the
-        // server stores it for its own Finalize → Immich hand-off (§9).
-        router.put("api/sync/sessions/:date/edits/:stem") { request, context in
-            let date = try requiredParameter("date", context)
-            let stem = try requiredParameter("stem", context)
-            let rotation = try editRenderedRotation(request)
-            let body = try await collectBody(request, maxBytes: sync.maxEditBytes, overflow: .contentTooLarge)
-            try await sync.storeEdit(date: date, stem: stem, jpeg: body, renderedRotation: rotation)
-            return Response(status: .noContent)
-        }
-
-        // An edit that returned to the identity, or a rejected photo, leaves the
-        // server: a stored render must never be uploaded for a reject.
-        router.delete("api/sync/sessions/:date/edits/:stem") { _, context in
-            let date = try requiredParameter("date", context)
-            let stem = try requiredParameter("stem", context)
-            try await sync.withdrawEdit(date: date, stem: stem)
+            let body = try await collectBody(request, maxBytes: upload.maxPreviewBytes,
+                                             overflow: .contentTooLarge)
+            try await upload.storePreview(sessionID: id, stem: stem, jpeg: body)
             return Response(status: .noContent)
         }
 
         // Streams straight to the staging file: a RAW never sits in memory.
-        router.put("api/sync/sessions/:date/files/:name") { request, context in
-            let date = try requiredParameter("date", context)
+        router.put("api/uploads/sessions/:id/files/:name") { request, context in
+            let id = try requiredParameter("id", context)
             let name = try requiredParameter("name", context)
-            let rawOffset = request.uri.queryParameters["offset"].map(String.init) ?? "0"
-            guard let offset = Int64(rawOffset), offset >= 0 else {
-                throw HTTPError(.badRequest, message: "offset must be a non-negative integer")
+            let offset = try uploadOffset(request)
+            if offset > upload.maxFileBytes ||
+                request.headers[.contentLength].flatMap({ Int64($0) }).map({ $0 > upload.maxFileBytes - offset }) == true {
+                throw UploadReceiverError.tooLarge("file body too large (max \(upload.maxFileBytes) bytes)")
             }
-            if offset > sync.maxFileBytes ||
-                request.headers[.contentLength].flatMap({ Int64($0) }).map({ $0 > sync.maxFileBytes - offset }) == true {
-                throw SyncReceiverError.tooLarge("file body too large (max \(sync.maxFileBytes) bytes)")
-            }
-            let sink = try await sync.beginUpload(date: date, name: name, offset: offset)
+            let sink = try await upload.beginUpload(sessionID: id, name: name, offset: offset)
             for try await part in request.body {
                 try part.withUnsafeReadableBytes { try sink.write($0) }
             }
@@ -258,6 +364,15 @@ extension CullServer {
             let status = try await Task.detached(priority: .utility) { try sink.finish() }.value
             return try jsonResponse(status)
         }
+    }
+
+    /// `?offset=N`, defaulting to 0: the number of bytes the client believes are staged.
+    private static func uploadOffset(_ request: Request) throws -> Int64 {
+        let raw = request.uri.queryParameters["offset"].map(String.init) ?? "0"
+        guard let offset = Int64(raw), offset >= 0 else {
+            throw HTTPError(.badRequest, message: "offset must be a non-negative integer")
+        }
+        return offset
     }
 }
 
@@ -272,21 +387,6 @@ private func requiredParameter(_ name: String, _ context: BasicRequestContext) t
     return value
 }
 
-/// `X-Photocull-Edit-Rotation`: the quarter turns the Mac rendered a stored
-/// edited keeper with (`docs/REMOTE-CULL.md` §7). Optional — a client that never
-/// sends it still stores its render — but a host's Finalize then keeps the
-/// original JPG, because it cannot tell a stale render from a current one (§8).
-private func editRenderedRotation(_ request: Request) throws -> Int? {
-    // Scanned rather than subscripted: the field name type lives in
-    // swift-http-types, which this target does not depend on directly.
-    guard let raw = request.headers.first(where: { $0.name.canonicalName == "x-photocull-edit-rotation" })?.value
-    else { return nil }
-    guard let turns = Int(raw), (0...3).contains(turns) else {
-        throw HTTPError(.badRequest, message: "X-Photocull-Edit-Rotation must be an integer 0…3")
-    }
-    return turns
-}
-
 private func jsonResponse<T: Encodable>(_ value: T,
                                         status: HTTPResponse.Status = .ok) throws -> Response {
     var headers = HTTPFields()
@@ -297,16 +397,13 @@ private func jsonResponse<T: Encodable>(_ value: T,
                     body: .init(byteBuffer: ByteBuffer(bytes: encoded)))
 }
 
-/// The §3 error body. `finalized` is additive and only present when a 409 is
-/// about a date a server-side Finalize already moved (§7/§8).
+/// The §3 error body.
 private struct ErrorBody: Encodable {
     let error: String
-    var finalized: Bool?
 }
 
-private func errorResponse(_ status: HTTPResponse.Status, _ message: String,
-                           finalized: Bool = false) throws -> Response {
-    try jsonResponse(ErrorBody(error: message, finalized: finalized ? true : nil), status: status)
+private func errorResponse(_ status: HTTPResponse.Status, _ message: String) throws -> Response {
+    try jsonResponse(ErrorBody(error: message), status: status)
 }
 
 // MARK: - Request body decoding and validation
@@ -375,15 +472,30 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
     }
 }
 
-/// `POST /api/sessions/{date}/finalize` carries no data: the body is absent, or
-/// it says exactly `{"confirm": true}` (§8). Strict on purpose: an unknown field
-/// would be a client that expects something this route does not do.
-private func confirmFinalize(_ data: Data) throws {
-    guard !data.isEmpty else { return }
-    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    guard object?.count == 1, object?["confirm"] as? Bool == true else {
-        throw HTTPError(.badRequest, message: "finalize body must be {\"confirm\": true} or no body at all")
+/// `POST /api/sessions/{id}/finalize`: the body is absent, `{"confirm": true}`
+/// (§8), or `{"confirm": true, "rev": N}` — the session revision the client
+/// reviewed, which the host checks in the same transaction that claims the
+/// session, so an edit made after the review refuses the finalize instead of
+/// being archived unseen. Strict on purpose: an unknown field would be a client
+/// that expects something this route does not do. Returns the expected rev.
+private func confirmFinalize(_ data: Data) throws -> Int64? {
+    guard !data.isEmpty else { return nil }
+    let refusal = HTTPError(.badRequest,
+                            message: "finalize body must be {\"confirm\": true[, \"rev\": N]} or no body at all")
+    guard let body = try? JSONDecoder().decode(FinalizeBody.self, from: data),
+          body.confirm, (body.rev ?? 0) >= 0,
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          object.count == (body.rev == nil ? 1 : 2) else {
+        throw refusal
     }
+    return body.rev
+}
+
+/// Decoded by `JSONDecoder` so `rev` must be a JSON integer (a fraction or a
+/// string fails to decode as `Int64`) on every platform.
+private struct FinalizeBody: Decodable {
+    var confirm: Bool
+    var rev: Int64?
 }
 
 private func decodingMessage(_ error: DecodingError) -> String {
@@ -485,6 +597,74 @@ private func normalizedCrop(_ rect: CropRect) throws -> CropRect? {
 
 // MARK: - Preview bytes and ETags
 
+/// An original opened once, so the ETag it answers with is the stamp of the very
+/// descriptor its bytes are read from: a `304` can never describe other bytes,
+/// and a file replaced between a stat and a read is impossible.
+private struct OpenOriginal {
+    let fd: Int32
+    let etag: String
+
+    init(_ url: URL) throws {
+        let opened = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard opened >= 0 else {
+            throw CullBackendError.failure("original could not be read")
+        }
+        var st = stat()
+        guard fstat(opened, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            _ = Self.sysClose(opened)
+            throw CullBackendError.failure("original could not be read")
+        }
+        fd = opened
+        etag = "live-\(st.st_size)-\(Self.modificationTime(st))"
+    }
+
+    func readAll() throws -> Data {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Self.sysRead(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw CullBackendError.failure("original could not be read")
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buffer.prefix(n))
+        }
+        return data
+    }
+
+    func close() {
+        _ = Self.sysClose(fd)
+    }
+
+    // Spelled through the platform module so the methods above cannot shadow the
+    // POSIX calls.
+    private static func sysClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #else
+        return Glibc.close(fd)
+        #endif
+    }
+
+    private static func sysRead(_ fd: Int32, _ buffer: inout [UInt8], _ count: Int) -> Int {
+        #if canImport(Darwin)
+        return Darwin.read(fd, &buffer, count)
+        #else
+        return Glibc.read(fd, &buffer, count)
+        #endif
+    }
+
+    private static func modificationTime(_ st: stat) -> UInt64 {
+        #if canImport(Darwin)
+        let seconds = Int64(st.st_mtimespec.tv_sec), nanos = Int64(st.st_mtimespec.tv_nsec)
+        #else
+        let seconds = Int64(st.st_mtim.tv_sec), nanos = Int64(st.st_mtim.tv_nsec)
+        #endif
+        return UInt64(max(seconds, 0)) &* 1_000_000_000 &+ UInt64(max(nanos, 0))
+    }
+}
+
 private func bodyBytes(of asset: PreviewAsset) throws -> Data {
     if let data = asset.data { return data }
     guard let url = asset.fileURL else {
@@ -562,14 +742,13 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             return try await next(request, context)
         } catch {
             let described = Self.describe(error, logger: context.logger)
-            return try errorResponse(described.status, described.message, finalized: described.finalized)
+            return try errorResponse(described.status, described.message)
         }
     }
 
     private struct Described {
         let status: HTTPResponse.Status
         let message: String
-        var finalized = false
     }
 
     private static func describe(_ error: any Error, logger: Logger) -> Described {
@@ -580,11 +759,10 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             case let .notFound(message): return Described(status: .notFound, message: message)
             case let .locked(message): return Described(status: .conflict, message: message)
             case let .conflict(message): return Described(status: .conflict, message: message)
-            case let .finalized(message):
-                return Described(status: .conflict, message: message, finalized: true)
+            case let .gone(message): return Described(status: .gone, message: message)
             case let .failure(message): return Described(status: .internalServerError, message: message)
             }
-        case let error as SyncReceiverError:
+        case let error as UploadReceiverError:
             switch error {
             case let .tooLarge(message): return Described(status: .contentTooLarge, message: message)
             case let .hashMismatch(message):
@@ -603,16 +781,15 @@ private struct JSONErrorMiddleware: RouterMiddleware {
     }
 }
 
-/// Static PWA files are public; every `/api` path needs the bearer token.
+/// Static PWA files are public; every API route needs the bearer token. Added
+/// to the group every route is registered through, so it runs for exactly the
+/// requests the router matched to a route, however the path was spelled.
 private struct BearerTokenMiddleware: RouterMiddleware {
     typealias Context = BasicRequestContext
     let token: String
 
     func handle(_ request: Request, context: BasicRequestContext,
                 next: (Request, BasicRequestContext) async throws -> Response) async throws -> Response {
-        guard isAPIPath(request.uri.path) else {
-            return try await next(request, context)
-        }
         guard let header = request.headers[.authorization],
               let supplied = Self.bearerToken(header),
               constantTimeEquals(supplied, self.token) else {
@@ -662,9 +839,11 @@ private struct StaticFilesMiddleware: RouterMiddleware {
     }
 }
 
-/// `/api` and everything below it; `/apiconfig.js` is a static file.
+/// `/api` and everything below it; `/apiconfig.js` is a static file. Empty
+/// components are skipped the way the router skips them, so `//api/sessions`
+/// is an API path here too and reaches its (authenticated) route.
 private func isAPIPath(_ path: String) -> Bool {
-    path == "/api" || path.hasPrefix("/api/")
+    path.split(separator: "/", omittingEmptySubsequences: true).first == "api"
 }
 
 // MARK: - Startup handshake

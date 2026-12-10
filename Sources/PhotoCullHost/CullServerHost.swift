@@ -37,9 +37,24 @@ public actor CullServerHost {
     private var desired: Desired?
     private var transition: Task<Void, Error>?
     private let hostName: String
+    /// One bus for this host's whole lifetime, so `GET /api/events` keeps
+    /// working across a reconfigure: the backends of every listener it starts
+    /// publish into it (docs/ARCHITECTURE.md §3.1).
+    ///
+    /// It is handed in, not created here, because the Mac's own
+    /// `LocalLibraryClient` publishes into and listens on the same bus: that is
+    /// how a phone edit reaches the Mac UI in-process instead of through the 1 s
+    /// sidecar poll (docs/ARCHITECTURE.md §4.1).
+    public let events: CullEventBus
+    /// `/api/immich/*` and the health queue depth for the phone: the Mac's one
+    /// uploader, which is built, replaced and stopped apart from this listener
+    /// (Settings, Home Server mode), so the routes follow whichever runs now.
+    public nonisolated let immich = ImmichQueueRelay()
 
-    public init(hostName: String = ProcessInfo.processInfo.hostName) {
+    public init(hostName: String = ProcessInfo.processInfo.hostName,
+                events: CullEventBus = CullEventBus()) {
         self.hostName = hostName
+        self.events = events
     }
 
     public var isServing: Bool { running != nil }
@@ -100,12 +115,21 @@ public actor CullServerHost {
         // Recheck after awaiting stop(): stop() or a newer reconfigure() may have arrived.
         guard desired == expected else { return }
         let server = CullServer()
+        // Nothing may stay `finalizing` from an earlier run: every list hides it
+        // and every write refuses it (docs/ARCHITECTURE.md §2.4 step 3). Settle
+        // it before the listener answers for this library.
+        LibraryCullBackend.recoverInterruptedFinalizes(cfg: expected.cfg) { message in
+            FileHandle.standardError.write(Data("photocull: \(message)\n".utf8))
+        }
         do {
             try await server.start(host: CullServer.defaultHost,
                                    port: expected.port,
                                    token: expected.token,
                                    staticRoot: expected.staticRoot ?? PWAStaticRoot.resolve(),
-                                   backend: CoreCullBackend(cfg: expected.cfg, hostName: hostName))
+                                   backend: LibraryCullBackend(cfg: expected.cfg, hostName: hostName,
+                                                               events: events),
+                                   events: events,
+                                   immich: immich)
         } catch {
             // Nothing is serving: a later `reconfigure` must not resurrect a
             // listener the owner was told failed to start.
@@ -120,6 +144,35 @@ public actor CullServerHost {
         }
         running = Running(server: server, cfg: expected.cfg, port: expected.port,
                           token: expected.token, staticRoot: expected.staticRoot)
+    }
+}
+
+/// The listener's view of the Mac's current Immich uploader (§5). With none
+/// running, health reports no queue and `/api/immich/*` answers 404, as on a
+/// host without an Immich target.
+public final class ImmichQueueRelay: ImmichQueueHost, @unchecked Sendable {
+    private let lock = NSLock()
+    private var host: (any ImmichQueueHost)?
+
+    public init() {}
+
+    /// The uploader the routes reach now; nil while none runs.
+    public var current: (any ImmichQueueHost)? {
+        get { lock.lock(); defer { lock.unlock() }; return host }
+        set { lock.lock(); host = newValue; lock.unlock() }
+    }
+
+    public func immichStatus() async throws -> ImmichStatusResponse {
+        try await running().immichStatus()
+    }
+
+    public func retryFailedImmich() async throws -> Int {
+        try await running().retryFailedImmich()
+    }
+
+    private func running() throws -> any ImmichQueueHost {
+        guard let current else { throw CullBackendError.notFound("Immich uploads are not configured") }
+        return current
     }
 }
 

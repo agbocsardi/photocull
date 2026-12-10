@@ -1,5 +1,6 @@
-// HTTP client for the PhotoCull API v1 (docs/REMOTE-CULL.md §3).
+// HTTP client for the PhotoCull API (docs/ARCHITECTURE.md §3.1).
 // Same-origin only: the PWA is served by the Mac host or by photocull-serve.
+// Sessions are addressed by their opaque id, never by their display date.
 
 export class ApiError extends Error {
   constructor(status, message, { finalized = false } = {}) {
@@ -52,24 +53,41 @@ export class Api {
     return Array.isArray(body.sessions) ? body.sessions : [];
   }
 
-  session(date) {
-    return this.request(`/api/sessions/${encodeURIComponent(date)}`);
+  session(id) {
+    return this.request(`/api/sessions/${encodeURIComponent(id)}`);
   }
 
-  /** Returns the full session body (see REMOTE-CULL.md §3). */
-  changes(date, changes) {
-    return this.request(`/api/sessions/${encodeURIComponent(date)}/changes`, {
+  /**
+   * Opens the SSE stream (`GET /api/events`). Raw `fetch` on purpose: the
+   * bearer header has to be sent, which native `EventSource` cannot do, so the
+   * caller reads the body itself and owns the status handling (401, a host
+   * without the route).
+   */
+  events(init = {}) {
+    const headers = new Headers(init.headers || {});
+    if (this.token) headers.set('Authorization', `Bearer ${this.token}`);
+    return fetch('/api/events', { ...init, headers, cache: 'no-store' });
+  }
+
+  /** Returns the full session body (see ARCHITECTURE.md §3.1). */
+  changes(id, changes) {
+    return this.request(`/api/sessions/${encodeURIComponent(id)}/changes`, {
       method: 'POST',
       body: JSON.stringify({ changes }),
     });
+  }
+
+  /** Requeue every failed Immich upload (`POST /api/immich/retry`). */
+  retryImmich() {
+    return this.request('/api/immich/retry', { method: 'POST' });
   }
 
   /**
    * Server-side Finalize (REMOTE-CULL.md §8). Only hosts whose health says
    * `finalize: true` have the route. Returns the finalized session's summary.
    */
-  finalize(date) {
-    return this.request(`/api/sessions/${encodeURIComponent(date)}/finalize`, {
+  finalize(id) {
+    return this.request(`/api/sessions/${encodeURIComponent(id)}/finalize`, {
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
     });

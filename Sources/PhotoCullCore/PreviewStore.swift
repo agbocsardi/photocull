@@ -12,9 +12,9 @@ import Glibc
 // rotation (the client applies `rotation`), sRGB. Rendering goes through
 // image-core (PhotoCullImage) on every platform, so an unsigned Mac and a Linux
 // server produce the same bytes for the same source. They live *outside* the inbox
-// at `<parent of inbox>/.photocull-previews/<date>/<STEM>.jpg`:
-//   * the inbox must stay photos + sidecar (Finalize's cleanup refuses anything
-//     else), and Library.loadSessions treats every inbox subfolder as a session.
+// at `<root>/.photocull/previews/<date>/<STEM>.jpg`, beside `state.db`, because
+// the inbox must stay photos + sidecar (Finalize's cleanup refuses anything
+// else), and Library.loadSessions treats every inbox subfolder as a session.
 // The path derives from the already mode-gated cfg, so dev builds cache inside
 // the dev library. This type never reads config itself.
 //
@@ -74,8 +74,11 @@ public enum PreviewStore {
     /// bumped by hand. Cheaper than trusting a checklist.
     public static var versionTag: String { "\(formatVersion).\(ImageCore.renderVersion)" }
 
-    /// `<parent of inbox>/.photocull-previews`.
-    static let cacheFolderName = ".photocull-previews"
+    /// `<root>/.photocull` — the library's derived state, beside the inbox.
+    /// `.photocull/` already holds `state.db`, `staging/` and `immich-tmp/`.
+    static let stateFolderName = ".photocull"
+    /// `.photocull/previews` — this cache, under the state folder.
+    static let cacheFolderName = "previews"
 
     // MARK: - Public API
 
@@ -88,7 +91,7 @@ public enum PreviewStore {
     /// absent its size and mtime stand in for the source stamp, so a preview
     /// uploaded ahead of its original is served. Nothing is generated then.
     public static func preview(cfg: PCConfig, date: String, pair: FilePair,
-                               declared: SyncFile? = nil) throws -> Preview {
+                               declared: UploadFile? = nil) throws -> Preview {
         try preview(cfg: cfg, date: date, stem: pair.stem, source: pair.jpg,
                     declared: declared, allowGenerate: true)
     }
@@ -97,7 +100,7 @@ public enum PreviewStore {
     /// When `allowGenerate` is false, only an already cached preview whose stamp
     /// matches is returned.
     public static func preview(cfg: PCConfig, date: String, stem: String, source: URL,
-                               declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> Preview {
+                               declared: UploadFile? = nil, allowGenerate: Bool = true) throws -> Preview {
         let result = try previewResult(cfg: cfg, date: date, stem: stem, source: source,
                                        declared: declared, allowGenerate: allowGenerate)
         return Preview(url: result.url, etag: result.etag)
@@ -106,14 +109,14 @@ public enum PreviewStore {
     /// Bytes and ETag of the preview for `stem`, read directly through a pinned
     /// no-follow directory descriptor (never reopening a path after checking it).
     public static func previewData(cfg: PCConfig, date: String, stem: String, source: URL,
-                                   declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> (data: Data, etag: String) {
+                                   declared: UploadFile? = nil, allowGenerate: Bool = true) throws -> (data: Data, etag: String) {
         let result = try previewResult(cfg: cfg, date: date, stem: stem, source: source,
                                        declared: declared, allowGenerate: allowGenerate)
         return (result.data, result.etag)
     }
 
     private static func previewResult(cfg: PCConfig, date: String, stem: String, source: URL,
-                                      declared: SyncFile?, allowGenerate: Bool) throws
+                                      declared: UploadFile?, allowGenerate: Bool) throws
         -> (url: URL, data: Data, etag: String) {
         try validate(date, name: "date")
         try validate(stem, name: "stem")
@@ -147,12 +150,12 @@ public enum PreviewStore {
     /// ETag the preview for `pair` carries right now, without generating it.
     /// Used to build the `?v=<etag>` preview URL in a session listing; matches
     /// what `preview(cfg:date:pair:declared:)` returns for the same source.
-    public static func etag(for pair: FilePair, declared: SyncFile? = nil) throws -> String {
+    public static func etag(for pair: FilePair, declared: UploadFile? = nil) throws -> String {
         try etag(forSource: pair.jpg, declared: declared)
     }
 
     /// ETag the preview for `source` (JPG or RAW) carries right now.
-    public static func etag(forSource source: URL, declared: SyncFile? = nil) throws -> String {
+    public static func etag(forSource source: URL, declared: UploadFile? = nil) throws -> String {
         try effectiveStamp(source: source, declared: declared).stamp.etag
     }
 
@@ -161,7 +164,7 @@ public enum PreviewStore {
     /// immutable browser caches). Throws `PreviewError.unsafePath` on symlinked
     /// cache paths.
     public static func previewStatus(cfg: PCConfig, date: String, stem: String, source: URL,
-                                     declared: SyncFile? = nil, allowGenerate: Bool = true) throws
+                                     declared: UploadFile? = nil, allowGenerate: Bool = true) throws
         -> (available: Bool, etag: String) {
         try validate(date, name: "date")
         try validate(stem, name: "stem")
@@ -199,14 +202,14 @@ public enum PreviewStore {
     /// current, or renderable from the source by image-core). Throws
     /// `PreviewError.unsafePath` if the preview cache path is a symlink.
     public static func isAvailable(cfg: PCConfig, date: String, stem: String, source: URL,
-                                   declared: SyncFile? = nil, allowGenerate: Bool = true) throws -> Bool {
+                                   declared: UploadFile? = nil, allowGenerate: Bool = true) throws -> Bool {
         try previewStatus(cfg: cfg, date: date, stem: stem, source: source,
                           declared: declared, allowGenerate: allowGenerate).available
     }
 
     /// The local source's stamp, or the declared one while the source is absent.
     private static func effectiveStamp(source: URL,
-                                       declared: SyncFile?) throws -> (stamp: SourceStamp, sourcePresent: Bool) {
+                                       declared: UploadFile?) throws -> (stamp: SourceStamp, sourcePresent: Bool) {
         if let declared {
             let name = source.lastPathComponent
             try validate(name, name: "source")
@@ -228,7 +231,7 @@ public enum PreviewStore {
     /// (`source` on disk, or `declared` while `source` is absent). Throws
     /// `PreviewError.unsafePath` if the preview cache path is a symlink.
     public static func isCurrent(cfg: PCConfig, date: String, stem: String,
-                                 source: URL, declared: SyncFile? = nil) throws -> Bool {
+                                 source: URL, declared: UploadFile? = nil) throws -> Bool {
         try validate(date, name: "date")
         try validate(stem, name: "stem")
         let base = cacheBaseName(forStem: stem)
@@ -248,7 +251,7 @@ public enum PreviewStore {
 
     /// Store a preview rendered elsewhere (the uploading Mac) for the source
     /// `file` describes, the same way a generated one is stored.
-    public static func store(cfg: PCConfig, date: String, stem: String, jpeg: Data, source file: SyncFile) throws {
+    public static func store(cfg: PCConfig, date: String, stem: String, jpeg: Data, source file: UploadFile) throws {
         try validate(date, name: "date")
         try validate(stem, name: "stem")
         let base = cacheBaseName(forStem: stem)
@@ -269,34 +272,6 @@ public enum PreviewStore {
         _ = unlinkat(dir.fd, noPreviewName(base), 0)
         try writeAtomic(jpeg, name: previewName, in: dir)
         try writeAtomic(Data(SourceStamp(file).text(contentTag: tag).utf8), name: stampName, in: dir)
-    }
-
-    /// After an original arrives, point a preview recorded against its
-    /// declared stamp at the file actually on disk, in case this filesystem
-    /// stored the modification time at a coarser resolution.
-    static func adoptSource(cfg: PCConfig, date: String, stem: String, declared file: SyncFile, source: URL) {
-        guard (try? validate(date, name: "date")) != nil,
-              (try? validate(stem, name: "stem")) != nil,
-              let actual = try? sourceStamp(source) else { return }
-        let base = cacheBaseName(forStem: stem)
-        let previewName = base + ".jpg"
-        let stampName = base + ".jpg.src"
-        guard let folder = try? directory(cfg: cfg, date: date) else { return }
-        let lock = lock(forPath: folder.appendingPathComponent(previewName).path)
-        lock.lock()
-        defer { lock.unlock() }
-        guard let dir = try? existingCacheDirectory(cfg: cfg, date: date) else { return }
-        let declaredStamp = SourceStamp(file)
-        guard actual != declaredStamp,
-              let stampData = try? readRegularFile(in: dir, name: stampName, maxBytes: 256),
-              let recorded = String(data: stampData, encoding: .utf8) else { return }
-        let parsed = parseStamp(recorded, expected: declaredStamp)
-        guard parsed.matched else { return }
-        var st = stat()
-        guard fstatat(dir.fd, previewName, &st, AT_SYMLINK_NOFOLLOW) == 0,
-              st.st_mode & S_IFMT == S_IFREG else { return }
-        let updated = parsed.contentTag.map { actual.text(contentTag: $0) } ?? actual.text
-        try? writeAtomic(Data(updated.utf8), name: stampName, in: dir)
     }
 
     /// Generate every missing/stale preview for `date` in the background: low
@@ -337,8 +312,7 @@ public enum PreviewStore {
     /// Cancel any `warm` task for `date` first, or it can recreate previews.
     public static func remove(cfg: PCConfig, date: String) throws {
         try validate(date, name: "date")
-        let folder = try directory(cfg: cfg, date: date)
-        guard let root = try openExistingDirectory(folder.deletingLastPathComponent()) else { return }
+        guard let root = try openExistingCacheRoot(cfg: cfg) else { return }
         let dir: FinalizeDirectory?
         do {
             dir = try root.openExistingChildDirectory(date)
@@ -358,17 +332,27 @@ public enum PreviewStore {
 
     // MARK: - Paths and validation
 
-    /// `<parent of inbox>/.photocull-previews/<date>` — never inside the inbox.
+    /// `<root>/.photocull/previews/<date>` — never inside the inbox.
     static func directory(cfg: PCConfig, date: String) throws -> URL {
         try validate(date, name: "date")
+        return try cacheRoot(cfg: cfg).appendingPathComponent(date)
+    }
+
+    /// `<root>/.photocull`: the library root (the inbox's parent) is where every
+    /// other derived folder lives, so an absolute inbox is all this needs.
+    static func stateRoot(cfg: PCConfig) throws -> URL {
         let inbox = PCConfig.expandHome(cfg.paths.inbox)
         guard inbox.utf8.first == UInt8(ascii: "/") else {
             throw PreviewError.invalidComponent("inbox path is not absolute: \(cfg.paths.inbox)")
         }
         return URL(fileURLWithPath: inbox)
             .deletingLastPathComponent()
-            .appendingPathComponent(cacheFolderName)
-            .appendingPathComponent(date)
+            .appendingPathComponent(stateFolderName)
+    }
+
+    /// `<root>/.photocull/previews`.
+    static func cacheRoot(cfg: PCConfig) throws -> URL {
+        try stateRoot(cfg: cfg).appendingPathComponent(cacheFolderName)
     }
 
     /// Cache filename base for `stem`: normalizes to NFC so canonically
@@ -427,11 +411,34 @@ public enum PreviewStore {
         }
     }
 
-    /// Pins `.photocull-previews/<date>` relative to the pinned root FD if it
-    /// exists, refusing any symlink at either level.
+    /// Pins `.photocull/previews` relative to the pinned root FD if it exists,
+    /// refusing a symlink at any level: `.photocull` is shared state
+    /// (`state.db`, `staging/`, `immich-tmp/`), so a symlinked one is refused
+    /// here exactly as `ImmichUploader` refuses it before wiping its work folder.
+    private static func openExistingCacheRoot(cfg: PCConfig) throws -> FinalizeDirectory? {
+        guard let state = try openExistingDirectory(try stateRoot(cfg: cfg)) else { return nil }
+        do {
+            return try state.openExistingChildDirectory(cacheFolderName)
+        } catch {
+            throw PreviewError.unsafePath("\(cacheFolderName) is not a real directory")
+        }
+    }
+
+    /// Creates (if needed) and pins `.photocull/previews`, refusing a symlink at
+    /// any level for the same reason.
+    private static func ensureCacheRoot(cfg: PCConfig) throws -> FinalizeDirectory {
+        let state = try ensureDirectory(try stateRoot(cfg: cfg))
+        do {
+            return try state.ensureChildDirectory(cacheFolderName)
+        } catch {
+            throw PreviewError.unsafePath("\(cacheFolderName) is not a real directory")
+        }
+    }
+
+    /// Pins `.photocull/previews/<date>` if it exists, refusing any symlink at
+    /// either level.
     private static func existingCacheDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory? {
-        let folder = try directory(cfg: cfg, date: date)
-        guard let root = try openExistingDirectory(folder.deletingLastPathComponent()) else { return nil }
+        guard let root = try openExistingCacheRoot(cfg: cfg) else { return nil }
         do {
             return try root.openExistingChildDirectory(date)
         } catch {
@@ -439,11 +446,10 @@ public enum PreviewStore {
         }
     }
 
-    /// Creates (if needed) and pins `.photocull-previews/<date>` relative to
-    /// the pinned root FD, refusing any symlink at either level.
+    /// Creates (if needed) and pins `.photocull/previews/<date>`, refusing any
+    /// symlink at either level.
     private static func ensureCacheDirectory(cfg: PCConfig, date: String) throws -> FinalizeDirectory {
-        let folder = try directory(cfg: cfg, date: date)
-        let root = try ensureDirectory(folder.deletingLastPathComponent())
+        let root = try ensureCacheRoot(cfg: cfg)
         do {
             return try root.ensureChildDirectory(date)
         } catch {
@@ -521,7 +527,7 @@ public enum PreviewStore {
               let recorded = String(data: stampData, encoding: .utf8) else { return nil }
         let parsed = parseStamp(recorded, expected: expected)
         guard parsed.matched else { return nil }
-        guard let jpeg = try readRegularFile(in: dir, name: previewName, maxBytes: SyncStore.maxPreviewBytes),
+        guard let jpeg = try readRegularFile(in: dir, name: previewName, maxBytes: WireValidation.maxPreviewBytes),
               jpeg.count >= 4, jpeg[0] == 0xFF, jpeg[1] == 0xD8 else {
             return nil
         }
@@ -602,8 +608,8 @@ public enum PreviewStore {
             self.size = size; self.mtimeNs = mtimeNs
         }
 
-        init(_ file: SyncFile) {
-            self.init(size: UInt64(max(file.size, 0)), mtimeNs: UInt64(max(file.mtimeNs, 0)))
+        init(_ file: UploadFile) {
+            self.init(size: UInt64(max(file.size, 0)), mtimeNs: UInt64(max(file.mtimeNS, 0)))
         }
     }
 
@@ -637,7 +643,7 @@ public enum PreviewStore {
     /// parent directory descriptor, returning both the exact stamp and bytes
     /// read from that descriptor (so the renderer never reopens a path). The
     /// whole file is held in memory while it is probed/rendered: bounded by
-    /// `SyncStore.maxFileBytes` (1 GiB), and in practice the size of one RAW
+    /// `WireValidation.maxFileBytes` (1 GiB), and in practice the size of one RAW
     /// (20–100 MB) for a RAW-only stem.
     private static func readSource(at url: URL) throws -> (stamp: SourceStamp, data: Data) {
         let name = url.lastPathComponent
@@ -653,7 +659,7 @@ public enum PreviewStore {
         var before = stat()
         guard fstat(fd, &before) == 0,
               before.st_mode & S_IFMT == S_IFREG,
-              Int64(before.st_size) <= SyncStore.maxFileBytes else {
+              Int64(before.st_size) <= WireValidation.maxFileBytes else {
             throw PreviewError.sourceUnreadable(name)
         }
         var data = Data()
@@ -668,7 +674,7 @@ public enum PreviewStore {
                 throw PreviewError.sourceUnreadable(name)
             }
             if n == 0 { break }
-            guard Int64(data.count + n) <= SyncStore.maxFileBytes else {
+            guard Int64(data.count + n) <= WireValidation.maxFileBytes else {
                 throw PreviewError.sourceUnreadable(name)
             }
             data.append(contentsOf: buffer.prefix(n))

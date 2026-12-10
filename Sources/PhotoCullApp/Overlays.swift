@@ -214,35 +214,56 @@ struct FinalizeSheet: View {
                 }
 
                 if t.undecided > 0 {
-                    Label("\(t.undecided) undecided photo\(t.undecided == 1 ? "" : "s") will be treated as keep.",
+                    // The Home Server refuses undecided photos (409); only a
+                    // Mac finalize archives them as keep.
+                    Label(app.isHomeServer
+                          ? "\(t.undecided) photo\(t.undecided == 1 ? " is" : "s are") still undecided. "
+                            + "The Home Server finalizes only fully decided sessions: decide every photo first."
+                          : "\(t.undecided) undecided photo\(t.undecided == 1 ? "" : "s") will be treated as keep.",
                           systemImage: "exclamationmark.triangle")
                         .font(Typo.callout)
                         .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                SheetGroup(title: app.cfg.finalize.exportJPGs
-                           ? "JPG Copies to \(PCConfig.abbreviateHome(app.cfg.paths.dump))"
-                           : "JPG Copies") {
-                    if app.cfg.finalize.exportJPGs {
-                        Picker("", selection: $app.cropExportMode) {
-                            Text("Apply Saved Crops")
-                                .help("Apply saved crops to JPG copies.")
-                                .tag(CropExportMode.applyCrop)
-                            Text("Full-Frame Copies")
-                                .help("Export JPG copies without applying crops.")
-                                .tag(CropExportMode.original)
-                        }
-                        .pickerStyle(.radioGroup)
-                        .labelsHidden()
-                        .font(Typo.callout)
-                        .help("Only exported copies are cropped.")
-                    } else {
-                        Label("JPG export is off in Settings. " +
-                              "Finalize archives keepers and moves rejects to the Trash.",
-                              systemImage: "tray")
+                if app.isHomeServer {
+                    // The server owns the files and renders its own edited
+                    // keepers, so the Mac's JPG copies and crop mode do not
+                    // apply (docs/ARCHITECTURE.md §4.2, “Finalize on Mac”).
+                    SheetGroup(title: "Home Server") {
+                        Label("This session finalizes on the Home Server, which archives keepers, "
+                              + "moves rejects to its Trash and renders the edited keepers itself. "
+                              + "JPG export and crop export mode do not apply in Home Server mode.",
+                              systemImage: "server.rack")
                             .font(Typo.callout)
                             .foregroundStyle(Palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    SheetGroup(title: app.cfg.finalize.exportJPGs
+                               ? "JPG Copies to \(PCConfig.abbreviateHome(app.cfg.paths.dump))"
+                               : "JPG Copies") {
+                        if app.cfg.finalize.exportJPGs {
+                            Picker("", selection: $app.cropExportMode) {
+                                Text("Apply Saved Crops")
+                                    .help("Apply saved crops to JPG copies.")
+                                    .tag(CropExportMode.applyCrop)
+                                Text("Full-Frame Copies")
+                                    .help("Export JPG copies without applying crops.")
+                                    .tag(CropExportMode.original)
+                            }
+                            .pickerStyle(.radioGroup)
+                            .labelsHidden()
+                            .font(Typo.callout)
+                            .help("Only exported copies are cropped.")
+                        } else {
+                            Label("JPG export is off in Settings. " +
+                                  "Finalize archives keepers and moves rejects to the Trash.",
+                                  systemImage: "tray")
+                                .font(Typo.callout)
+                                .foregroundStyle(Palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -251,7 +272,10 @@ struct FinalizeSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button("Finalize") { app.confirmFinalize() }
                 .keyboardShortcut(.defaultAction)
-                .help(app.cfg.finalize.exportJPGs
+                .disabled(app.finalizeBlockedByUndecided)
+                .help(app.isHomeServer
+                      ? "Finalize this session on the Home Server."
+                      : app.cfg.finalize.exportJPGs
                       ? "Move rejects to the Trash and keepers to the archive. Export JPG copies of keepers."
                       : "Move rejects to the Trash and keepers to the archive.")
         }
@@ -281,15 +305,15 @@ struct FinalizeSheet: View {
 
 // MARK: - Empty session cleanup
 
-/// Confirmation for removing finalized leftovers: session folders that hold
-/// only their `.photocull.json` sidecar. Anything else in the folder keeps
-/// it, so only genuinely empty sessions are ever listed here.
+/// Confirmation for removing legacy finalized leftovers: session folders that
+/// hold only a legacy `.photocull.json` sidecar. Anything else in the folder
+/// keeps it, so only genuinely empty legacy sessions are ever listed here.
 struct RemoveEmptySessionsSheet: View {
     @EnvironmentObject var app: AppState
 
     var body: some View {
         SheetShell(title: "Remove Empty Sessions",
-                   subtitle: "These session folders have no photos left, only their .photocull.json. Removing them deletes that file and the folder.",
+                   subtitle: "These session folders have no photos left, only a legacy .photocull.json sidecar. Removing them deletes that file and the folder.",
                    width: 560) {
             SheetGroup(title: "Empty sessions") {
                 VStack(alignment: .leading, spacing: 4) {
@@ -305,7 +329,7 @@ struct RemoveEmptySessionsSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button("Remove") { app.confirmRemoveEmptySessions() }
                 .keyboardShortcut(.defaultAction)
-                .help("Delete the listed sidecar-only session folders and their sidecars")
+                .help("Delete the listed empty session folders and their legacy sidecars")
         }
     }
 }

@@ -48,7 +48,7 @@ File: `<inbox>/{date}/.photocull.json`.
 - `CropRect.isFullFrame` tolerance 0.005 per edge. `clamped(minSize:)` clamps to 0...1
   and ensures `w >= minSize`, `h >= minSize` while keeping the rect inside the frame.
 
-### Sync stamps and merge (`SessionStore.swift`)
+### Sync stamps and merge (`Session.swift`)
 
 `stamps[STEM][field]` is the Unix-ms time of the last change to that field
 (`decision`, `crop`, `tilt`, `rotation`); a missing stamp reads as 0. Every
@@ -56,17 +56,13 @@ setter records "now" and accepts an explicit stamp for replaying a change.
 Clearing a value (undecided, no crop, zero tilt, zero rotation) removes it from
 its map but **keeps its stamp**, so a clear can win over an older set.
 
-Merge is per (stem, field): the larger stamp wins, an equal stamp keeps the
-value already on disk, and `last_index` is not merged (the writer's own cursor
-is written). `Session.merged(with:)` applies that rule, `Session.apply(_:)`
-applies one `SessionChange` with it (replays are idempotent), and
-`SessionStore.merge`/`SessionStore.apply` do read → merge → atomic write under
-the session folder's `flock` — the same lock Finalize holds for its whole run.
-A lock held elsewhere throws the distinct `SessionLockedError` immediately
-(HTTP 409) instead of blocking; a strictly unreadable sidecar throws instead of
-being replaced. The Mac app writes only through the store, adopts the merged
-result in place, and polls the sidecar (~1 s) to fold other writers' changes
-into the open session without ever writing on its own.
+Merge is per (stem, field): the larger stamp wins and an equal stamp keeps the
+receiver's value. `Session.merged(with:)` applies that rule and
+`Session.apply(_:)` applies one `SessionChange` with it (replays are
+idempotent). PhotoCull no longer writes `.photocull.json`: `state.db` owns the
+culling state (docs/ARCHITECTURE.md §2.4), a legacy sidecar is imported once
+(`SidecarImport`), and a store-backed Finalize is handed the store's `Session`
+directly.
 
 ## 3. File pairs (`FilePair.swift`)
 
@@ -144,20 +140,20 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    ImageWidth/ImageLength/PixelXDimension/PixelYDimension set to the render's, thumbnail
    dropped), its source ICC profile, and its file modification time, while the access time
    is left alone. It counts in `archived` and `archivedEdits`; its original counts in `trashed`.
-   A render that cannot be produced, cannot preserve EXIF (`requireMetadata: true`:
+   A render that cannot be produced or cannot preserve EXIF (`requireMetadata: true`:
    if the source carried EXIF that image-core had to drop whole, fail rather than
-   replacing the original with a metadata-less re-encode), or has no usable stored
-   render when `FinalizeHooks.archiveEdit` is supplied keeps the original JPG, counts
-   in `editFallbacks`, and never fails the run — including the jobs after it: only a
-   failed **dump** export stops admitting new exports, an edit failure is one photo's fallback.
+   replacing the original with a metadata-less re-encode) keeps the original JPG,
+   counts in `editFallbacks`, and never fails the run — including the jobs after it:
+   only a failed **dump** export stops admitting new exports, an edit failure is one
+   photo's fallback.
    **A JPG-only edited keeper is archived unchanged**: nothing would back up a
    replacement.
    The recovery record's per-source plan says `plannedEditedJPEG` /
    `plannedOriginalAfterArchive: "Trash"` when this run means to archive the
    render; it is a plan, so a fallback shows up in the journal (a plain `archive`
    action) rather than in the record.
-4. Orphan RAWs → archive, whatever their decision. (A host may opt in to sending a
-   RAW-only stem decided `reject` to its trash seam instead; the Mac never does.)
+4. Orphan RAWs → archive, unless decided `reject`: then they go to the trash
+   like any other reject.
 5. `FinalizeHooks.allMoved` runs once every move succeeded, before the cleanup below;
    a host writes its finalized marker there.
 6. After successful processing and recovery/claims cleanup, enumerate the inbox date
@@ -177,8 +173,8 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
 run a **different policy** on the same machinery (undecided and still-arriving photos
 refused under the lock, destination collisions refused instead of `_2` in the trash as
 well as in the archive, rejected orphan RAWs trashed, a durable finalized marker
-written between the last move and the cleanup, and `archiveEdit` supplying a stored
-render instead of rendering one; `ServerFinalize.swift`, `docs/REMOTE-CULL.md` §8).
+written between the last move and the cleanup; `ServerFinalize.swift`,
+`docs/REMOTE-CULL.md` §8).
 Do not "simplify" that wrapper back to the Mac's behaviour: the defaults above are
 what the Mac needs and the hook-free path must keep them exactly.
 

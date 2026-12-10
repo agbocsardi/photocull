@@ -48,7 +48,7 @@ private func descriptorPath(_ fd: Int32, fallback: String) -> String {
 public struct FinalizeSafetyError: LocalizedError {
     public let message: String
     /// True when the failure is the cooperative session lock being held
-    /// elsewhere; `SessionStore` maps that to `SessionLockedError` (HTTP 409).
+    /// elsewhere; hosts map it to a retryable refusal (HTTP 409).
     public var lockContention = false
     /// True when the opt-in strict-destination policy refused a name that is
     /// already taken. No destination was touched.
@@ -65,7 +65,7 @@ func finalizePOSIX(_ action: String, code: Int32 = errno) -> Error {
             userInfo: [NSLocalizedDescriptionKey: "\(action): \(String(cString: strerror(code)))"])
 }
 
-package struct FinalizeIdentity: Codable, Equatable, Sendable {
+public struct FinalizeIdentity: Codable, Equatable, Sendable {
     let device: Int32, inode: UInt64, type: UInt16, size: Int64, seconds: Int64, nanos: Int64
     init(_ st: stat) {
         #if canImport(Darwin)
@@ -338,13 +338,13 @@ final class FinalizeRecovery {
 /// One keeper JPG whose archive copy may be its edit instead of the original
 /// bytes. Only a photo with a RAW is listed: a JPG-only photo has no backup and
 /// is always archived unchanged (`docs/CORE-SPEC.md` §7).
-package struct FinalizeEditedKeeper: Sendable, Equatable {
+public struct FinalizeEditedKeeper: Sendable, Equatable {
     /// UPPERCASED filename stem.
-    package let stem: String
+    public let stem: String
     /// The inbox JPG's filename. Its archive copy may become the edit, and the
     /// original JPG would then join this run's trash moves.
-    package let jpg: String
-    package init(stem: String, jpg: String) {
+    public let jpg: String
+    public init(stem: String, jpg: String) {
         self.stem = stem; self.jpg = jpg
     }
 }
@@ -352,16 +352,16 @@ package struct FinalizeEditedKeeper: Sendable, Equatable {
 /// Snapshot of reviewed session decisions and file identities captured when a
 /// Finalize confirmation sheet is prepared, verified under the session lock
 /// before any file moves.
-package struct FinalizeConsentSnapshot: Sendable, Equatable {
-    package let date: String
-    package let decisions: [String: Decision]
-    package let fileIdentities: [String: FinalizeIdentity]
+public struct FinalizeConsentSnapshot: Sendable, Equatable {
+    public let date: String
+    public let decisions: [String: Decision]
+    public let fileIdentities: [String: FinalizeIdentity]
     /// Effective per-stem edit (nil = identity) the owner reviewed; a remote
     /// crop/tilt/rotation change while the sheet is open needs fresh consent.
-    package let edits: [String: FinalizeStemEdit]
+    public let edits: [String: FinalizeStemEdit]
 
-    package init(date: String, decisions: [String: Decision], fileIdentities: [String: FinalizeIdentity],
-                 edits: [String: FinalizeStemEdit]) {
+    public init(date: String, decisions: [String: Decision], fileIdentities: [String: FinalizeIdentity],
+                edits: [String: FinalizeStemEdit]) {
         self.date = date
         self.decisions = decisions
         self.fileIdentities = fileIdentities
@@ -383,10 +383,10 @@ package struct FinalizeConsentSnapshot: Sendable, Equatable {
 
 /// The edit Finalize would apply to one stem: crop, clamped tilt and
 /// normalized quarter turns, or nil when the stem is unedited.
-package struct FinalizeStemEdit: Sendable, Equatable {
-    package let crop: CropRect?
-    package let tilt: Double
-    package let turns: Int
+public struct FinalizeStemEdit: Sendable, Equatable {
+    public let crop: CropRect?
+    public let tilt: Double
+    public let turns: Int
 
     package static func effective(in session: Session, stem: String) -> FinalizeStemEdit? {
         let crop = session.crop(for: stem)
@@ -402,30 +402,45 @@ package struct FinalizeStemEdit: Sendable, Equatable {
 /// Everything the session holds, captured under the session lock and before any
 /// destination exists. Handed to `FinalizeHooks.prepare` so a host can refuse a
 /// session without moving a byte (`docs/REMOTE-CULL.md` §8).
-package struct FinalizePreparation {
+/// What Finalize is about to move, handed to the host's hooks under the session
+/// lock: the sidecar it acts on, the files on disk and the state it read. Public
+/// because `ServerFinalize.run` hands it to a host's `beforeMoves` and the Mac's
+/// `LibraryClient` stages its Immich rows from it (docs/ARCHITECTURE.md §5).
+public struct FinalizePreparation {
     /// Session date folder name.
-    package let date: String
+    public let date: String
     /// The sidecar as Finalize read it.
-    package let session: Session
+    public let session: Session
     /// Every scanned source file identity (JPGs, RAWs, orphans) keyed by filename.
-    package let identities: [String: FinalizeIdentity]
-    /// Every JPG pair on disk in this session folder (uppercased stem and source
-    /// JPG path). Uses plain value fields so `FinalizeSafety.swift` stays
-    /// standalone for focused check builds.
-    package let jpgPairs: [(stem: String, jpg: URL)]
+    public let identities: [String: FinalizeIdentity]
+    /// Every JPG pair on disk in this session folder (uppercased stem, source
+    /// JPG path, and the RAW that goes with it when there is one). Uses plain
+    /// value fields so `FinalizeSafety.swift` stays standalone for focused check
+    /// builds.
+    public let jpgPairs: [(stem: String, jpg: URL, raw: URL?)]
+    /// Every RAW that has no JPG beside it, keyed by uppercased stem: Finalize
+    /// archives those too (unless the host trashes a rejected one), so a host can
+    /// describe them the way it describes a JPG pair's files.
+    public let orphanRAWs: [(stem: String, raw: URL)]
     /// Every photo on disk, by uppercased stem: JPG pairs and orphan RAWs. A
     /// host adds the upload manifest's stems to get the same photo set the
     /// other API routes serve.
-    package let stems: [String]
+    public let stems: [String]
     /// Filenames this run will move to the host's trash: rejected JPGs, their
-    /// RAWs, and (with `rejectOrphanRAWs`) rejected orphan RAWs. Inert for the
+    /// RAWs, and rejected orphan RAWs. Inert for the
     /// Mac; a host checks them against its trash folder before anything moves.
-    package let rejectedNames: [String]
-    /// Every keeper with a RAW — the JPGs a sidecar or stored edit could replace
-    /// in the archive — so a host can supply the renders it holds and check those
-    /// trash destinations too. Crop and tilt never reach a host, so these are
-    /// candidates: only the host's stored renders say which were really edited.
-    package let editedKeepers: [FinalizeEditedKeeper]
+    public let rejectedNames: [String]
+    /// Every keeper with a RAW — the JPGs the server's Finalize may replace in
+    /// the archive with its own render — so a host can check those trash
+    /// destinations too. These are candidates; the sidecar's edits decide
+    /// which are really replaced.
+    public let editedKeepers: [FinalizeEditedKeeper]
+    /// Source filename -> the name this run will give it in `archive/<date>/`,
+    /// filled in once every destination is planned and before `beforeMoves`
+    /// runs (the same map `FinalizeResult.archivedNames` reports afterwards).
+    /// Finalize suffixes a colliding name, so the inbox name is not the archived
+    /// one; a host stages its Immich rows from this map (docs/ARCHITECTURE.md 5).
+    public var plannedArchiveNames: [String: String] = [:]
 }
 
 /// Only per-invocation seams. Production never reads a Trash override from config/environment.
@@ -438,7 +453,9 @@ package struct FinalizeHooks {
     /// Runs under the session lock after every preflight and destination check
     /// (including `strictDestinations`) has passed and before any claims folder
     /// or move starts. A server host renders its edited keepers here so a
-    /// refused finalize never renders and no edit can land in between.
+    /// refused finalize never renders and no edit can land in between; it stages
+    /// the session's Immich queue rows here too, from exactly the sidecar and
+    /// pairs about to move, before a byte does.
     package var beforeMoves: ((FinalizePreparation) throws -> Void)?
     /// Opt-in: refuse a destination name that is already taken instead of
     /// suffixing it with `_2`. Off by default — the Mac suffixes while the
@@ -447,26 +464,12 @@ package struct FinalizeHooks {
     /// Runs once every move succeeded and before the emptied session folder and
     /// its sidecar are removed. A host writes its durable finalized marker here
     /// (`docs/REMOTE-CULL.md` §7/§8), so the window between the last move and
-    /// the marker is as small as it can be.
+    /// the marker is as small as it can be, and a host records its own commit in
+    /// the same breath; a throw from either leaves the recovery record the run
+    /// still holds in place.
     package var allMoved: (() throws -> Void)?
-    /// Opt-in: a RAW-only stem decided `reject` goes through the `trash` seam
-    /// like any other reject. Off by default — the Mac archives orphan RAWs
-    /// whatever the decision (`docs/CORE-SPEC.md` §7).
-    package var rejectOrphanRAWs: Bool
-    /// Opt-in: where a host keeps the Mac-rendered edited keeper of a stem
-    /// (`<data root>/.photocull-edits/<date>/<STEM>-edit.jpg`, docs/REMOTE-CULL.md
-    /// §7). It is asked for every RAW-backed keeper, and Finalize archives the
-    /// render it returns under the original JPG's name and trashes the original
-    /// even when the session shows no edit — the Mac may have cleared one after
-    /// the last sync pass (§8). nil from this closure keeps the original
-    /// (missing, unreadable or stale renders never fail Finalize). Unset — the
-    /// default — means Finalize renders the edit itself with
-    /// `ImagePipeline.export`, which needs ImageIO; a headless host has none and
-    /// passes this instead.
-    package var archiveEdit: ((String) -> URL?)?
     /// Opt-in: where a decision that is not an error goes — a render that could
-    /// not be used so the original JPG was archived, or a keeper archived as its
-    /// render while the session shows no edit. Never a failure path.
+    /// not be used so the original JPG was archived. Never a failure path.
     package var log: ((String) -> Void)?
     package init(boundary: ((String, URL) throws -> Void)? = nil,
                  trash: ((URL) throws -> URL?)? = nil,
@@ -474,13 +477,11 @@ package struct FinalizeHooks {
                  beforeMoves: ((FinalizePreparation) throws -> Void)? = nil,
                  strictDestinations: Bool = false,
                  allMoved: (() throws -> Void)? = nil,
-                 rejectOrphanRAWs: Bool = false,
-                 archiveEdit: ((String) -> URL?)? = nil,
                  log: ((String) -> Void)? = nil) {
         self.boundary = boundary; self.trash = trash
         self.prepare = prepare; self.beforeMoves = beforeMoves
         self.strictDestinations = strictDestinations
-        self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
-        self.archiveEdit = archiveEdit; self.log = log
+        self.allMoved = allMoved
+        self.log = log
     }
 }

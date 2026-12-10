@@ -11,7 +11,16 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
 }
 
 @MainActor
-private func runNavigationChecks() throws -> Int {
+private func until(_ reason: String, _ predicate: () -> Bool) async {
+    let deadline = Date().addingTimeInterval(20)
+    while !predicate() {
+        if Date() > deadline { fatalError("Navigation timeout: \(reason)") }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+}
+
+@MainActor
+private func runNavigationChecks() async throws -> Int {
     guard let outputPath = ProcessInfo.processInfo.environment["PC_NAVIGATION_OUT"] else {
         throw NSError(domain: "NavigationChecks", code: 1,
                       userInfo: [NSLocalizedDescriptionKey: "PC_NAVIGATION_OUT is required"])
@@ -66,63 +75,80 @@ private func runNavigationChecks() throws -> Int {
     try addSession("20260101", count: 1)
     try addSession("20270101", count: 0)
 
-    let app = AppState(cfg: cfg, initializeAppearance: false, openInitialSession: false)
+    // The cursor is remembered per library root and folder, so this run's fresh
+    // temporary root starts with none: no earlier run can decide where it opens.
+    let app = AppState(cfg: cfg, makeClient: TestLibraryClient.factory(),
+                       initializeAppearance: false, openInitialSession: false)
     var checks = 0
     func expect(_ value: @autoclosure () -> Bool, _ message: String) {
         check(value(), message); checks += 1
     }
 
+    await until("library listed") { app.sessions.count == 4 }
     app.open(date: "20240101")
+    await until("A open") { app.pairs.count == 3 }
     app.setIndex(2)
     app.open(date: "20250101")
-    let savedA = try Session.load(folder: inbox.appendingPathComponent("20240101"))
-    expect(savedA.lastIndex == 2, "outgoing index is durable on immediate session switch")
-    expect(app.activeDate == "20250101" && app.index == 1, "target session opens at saved index")
+    await until("B open") { app.activeDate == "20250101" && app.pairs.count == 2 }
+    // The cursor is a UI preference, not culling state: the store has no column
+    // for it, so it is remembered per session and a legacy sidecar's `last_index`
+    // is not imported (the sidecar is not a source any more).
+    expect(app.index == 0, "a session with no remembered cursor opens at the first photo")
+    app.setIndex(1)
     expect(app.focusedPane == .sessions, "opening preserves sidebar focus")
 
     app.open(date: "20240101")
-    expect(app.index == 2, "immediate A→B→A restores outgoing index without waiting for debounce")
-    expect(app.currentCrop != nil, "saved crop survives session switching")
-    expect(app.currentQuarterTurns == 1, "saved rotation survives session switching")
-    expect(app.currentTilt == 2.5, "saved tilt survives session switching")
+    await until("A open again") { app.activeDate == "20240101" && app.pairs.count == 3 }
+    expect(app.index == 2, "A→B→A restores the cursor the owner left")
+    expect(app.currentCrop != nil, "the store's crop survives session switching")
+    expect(app.currentQuarterTurns == 1, "the store's rotation survives session switching")
+    expect(app.currentTilt == 2.5, "the store's tilt survives session switching")
+    expect(app.decision(for: "P00") == .undecided,
+           "a legacy decision of another session does not leak into this one")
     app.setIndex(1)
+    app.open(date: "20250101")
+    await until("B reopened") { app.activeDate == "20250101" && app.pairs.count == 2 }
     app.open(date: "20240101")
-    expect(app.index == 1, "same-session reopen flushes then reloads latest position")
+    await until("A reopened at the cursor") { app.activeDate == "20240101" && app.pairs.count == 3 }
+    expect(app.index == 1, "a same-session reopen shows the position the owner left")
 
     app.filter = .active
     app.cursorDate = "20260101"
     app.moveCursor(.next)
+    await until("stepped to A") { app.activeDate == "20240101" }
     expect(app.cursorDate == "20240101" && app.activeDate == "20240101",
            "filtered stepping skips completed sessions")
     app.moveCursor(.next)
     expect(app.activeDate == "20240101", "navigation boundary is a no-op")
     app.open(date: "20270101")
+    await until("empty session open") { app.activeDate == "20270101" }
     app.nav(.next)
     app.nav(.prev)
     expect(app.pairs.isEmpty && app.activeDate == "20270101", "empty session navigation remains safe")
 
-    app.open(date: "20240101")
-    app.setIndex(1)
+    // Switching sessions writes nothing: every decision already went to the
+    // store, so no sidecar exists to fail and no incoming session can be hurt.
     let aFolder = inbox.appendingPathComponent("20240101", isDirectory: true)
-    let aSidecar = aFolder.appendingPathComponent(Session.fileName)
     let bFolder = inbox.appendingPathComponent("20250101", isDirectory: true)
     let bSidecar = bFolder.appendingPathComponent(Session.fileName)
-    let bSession = try Session.load(folder: bFolder)
-    let bPairs = try Library.pairs(cfg: cfg, date: "20250101")
-    expect(bSession.lastIndex == 1 && bPairs.count == 2, "incoming B remains fully loadable")
     let bBytesBefore = try Data(contentsOf: bSidecar)
-    try FileManager.default.removeItem(at: aSidecar)
-    try FileManager.default.createDirectory(at: aSidecar, withIntermediateDirectories: false)
+    app.open(date: "20240101")
+    await until("A open") { app.activeDate == "20240101" && app.pairs.count == 3 }
+    app.setIndex(1)
     app.open(date: "20250101")
-    expect(app.activeDate == "20240101" && app.index == 1,
-           "failed outgoing save aborts replacement and preserves active session")
+    await until("B open") { app.activeDate == "20250101" && app.pairs.count == 2 }
+    expect(app.errorMessage == nil, "a session switch cannot fail on a save")
     let bBytesAfter = try Data(contentsOf: bSidecar)
-    expect(bBytesAfter == bBytesBefore, "failed A save never changes valid incoming B sidecar")
-    expect(app.errorMessage != nil, "save error is surfaced")
+    expect(bBytesAfter == bBytesBefore, "a session switch never writes another session's sidecar")
 
+    // A folder the owner removed disappears from the list, and with it the open
+    // session: the store has nothing left to show.
+    app.open(date: "20240101")
+    await until("A open") { app.activeDate == "20240101" && app.pairs.count == 3 }
     app.setIndex(2)
     try FileManager.default.removeItem(at: aFolder)
     app.reloadLibrary()
+    await until("removed session gone") { app.activeDate == nil }
     expect(app.activeDate == nil && app.pairs.isEmpty, "reload removal clears active session state")
     expect(app.imageLoader.current == nil && !app.imageLoader.isLoading,
            "reload removal clears old image and pending load")
@@ -146,8 +172,8 @@ private func runNavigationChecks() throws -> Int {
 
 @main
 struct NavigationChecks {
-    @MainActor static func main() throws {
-        let count = try runNavigationChecks()
+    @MainActor static func main() async throws {
+        let count = try await runNavigationChecks()
         print("Navigation checks: \(count) passed")
     }
 }

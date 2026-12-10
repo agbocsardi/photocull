@@ -41,6 +41,11 @@ const TYPE_LONG: u16 = 4;
 const TYPE_UNDEFINED: u16 = 7;
 const TYPE_IFD: u16 = 13;
 
+/// True when `bytes` start with the RAF container's fixed magic.
+pub(crate) fn is_raf(bytes: &[u8]) -> bool {
+    bytes.starts_with(RAF_MAGIC)
+}
+
 /// True when `bytes` start like a RAW container this module understands
 /// (RAF, or a TIFF-based RAW such as RW2/CR2/NEF/ARW/DNG/ORF/PEF), and not a JPEG.
 /// This is a container check only: a plain TIFF also passes, so callers decide

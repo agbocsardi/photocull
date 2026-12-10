@@ -19,16 +19,20 @@ import {
   sameValue,
 } from './crop.js';
 import * as store from './store.js';
+import { EventStream } from './events.js';
 import { Sync } from './sync.js';
 
 const POLL_MS = 5000;
+const LIVE_DEBOUNCE_MS = 150; // coalesces a burst of live events into one refetch
 const SWIPE_NAV = 64; // px of vertical travel to move to the next photo
 
 const state = {
   token: null,
   authGen: 0,
+  immichEpoch: 0, // bumped per immich_updated: older health/retry counts are stale
   api: null,
   sync: null,
+  events: null, // the live SSE stream (events.js); the rev poll is the fallback
   hostName: '',
   canFinalize: null, // health `finalize: true`; null until health answered
   finalizing: false, // a server Finalize request (or its pre-flush) is running
@@ -39,14 +43,17 @@ const state = {
   appliedSeq: 0, // highest fetchSeq whose body was applied
 
   sessions: [],
-  date: null,
+  id: null, // the open session's id: what every session route is keyed on
+  date: null, // and its display date (YYYY-MM-DD or undated), never an address
   serverSession: null, // authoritative server body before optimistic overlay
   session: null, // projected { date, rev, photos: [...] }
-  sessionClosed: false, // true after terminal 404 or 409 finalized
+  sessionClosed: false, // true after a terminal 404/410 or 409 finalized
+  sessionStatus: '', // the store's status of the open session (`open`, `recovering`)
   stem: null,
   filter: 'all',
 
   pending: new Map(), // JSON([stem, field]) -> { value, at }, for the open session
+  parked: [], // outbox records nothing can deliver (their session is unknown)
   lastAt: new Map(), // store key -> highest `at` used (keeps stamps monotonic)
   syncStatus: { pending: 0, offline: false, limited: false },
 
@@ -57,12 +64,22 @@ const state = {
 
   pollTimer: 0,
   polling: false,
+  liveTimer: 0,
   pushedCull: false,
   unreachable: false,
 };
 
 function pendingKey(stem, field) {
   return JSON.stringify([stem, field]);
+}
+
+/**
+ * The open session takes no edits: it is finalized/gone, or the host is
+ * recovering an interrupted finalize. Writing either would only queue changes
+ * the host refuses (409) forever.
+ */
+function readOnly() {
+  return state.sessionClosed || state.sessionStatus === 'recovering';
 }
 
 const el = {};
@@ -109,7 +126,10 @@ function cacheElements() {
     'pair-title', 'pair-body', 'pair-form', 'pair-input', 'pair-submit', 'pair-error',
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
+    'list-parked', 'list-parked-text', 'list-parked-discard',
+    'list-immich', 'list-immich-text', 'list-immich-retry',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
+    'cull-notice', 'cull-exif',
     'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
     'crop-layer', 'crop-svg', 'crop-mask', 'crop-thirds', 'crop-border', 'crop-handles',
     'cull-controls', 'crop-controls', 'crop-reset', 'crop-cancel', 'crop-apply',
@@ -159,7 +179,12 @@ function wireEvents() {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
   }
 
-  el.refresh.addEventListener('click', () => loadSessions());
+  el.refresh.addEventListener('click', () => {
+    loadSessions();
+    loadHealth(); // the Immich queue line too
+  });
+  el.listParkedDiscard.addEventListener('click', () => discardParked());
+  el.listImmichRetry.addEventListener('click', () => retryImmich());
   el.listErrorRetry.addEventListener('click', () => loadSessions());
   el.unpair.addEventListener('click', unpair);
   el.pairForm.addEventListener('submit', (event) => {
@@ -176,6 +201,8 @@ function wireEvents() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      state.events?.resume();
+      loadHealth(); // Immich events were missed while hidden
       if (state.view === 'cull') {
         pollOnce();
         startPoll();
@@ -185,6 +212,7 @@ function wireEvents() {
       state.sync?.kick();
     } else {
       stopPoll();
+      state.events?.pause();
     }
   });
 }
@@ -250,9 +278,9 @@ async function startWithToken(token) {
     api: state.api,
     seq: () => ++state.fetchSeq,
     onStatus: setSyncStatus,
-    onSession: (date, body, removed, seq) => {
+    onSession: (id, body, removed, seq) => {
       if (authGen !== state.authGen) return;
-      adoptFromSync(date, body, removed, seq);
+      adoptFromSync(id, body, removed, seq);
     },
     onAuthError: () => {
       if (authGen !== state.authGen) return;
@@ -261,11 +289,12 @@ async function startWithToken(token) {
     onDropped: (info) => {
       if (authGen !== state.authGen) return;
       dropPendingRecords(info.removed);
-      if (info.finalized && state.view === 'cull' && state.date === info.date) {
+      if (info.finalized && state.view === 'cull' && state.id === info.date) {
         markSessionClosed('This session was finalized.');
       }
+      refreshParked();
       toast(`Couldn’t sync ${info.count} change${info.count === 1 ? '' : 's'} (${info.message})`);
-      if (state.view === 'cull' && state.date === info.date && !info.finalized) pollOnce();
+      if (state.view === 'cull' && state.id === info.date && !info.finalized) pollOnce();
     },
     onPeerSync: (records) => {
       if (authGen !== state.authGen) return;
@@ -274,6 +303,26 @@ async function startWithToken(token) {
     },
   });
   postTokenToWorker(token);
+  // Live updates (§3.1): edits made on the Mac reach this screen in ~1 s. The
+  // rev poll below stays the fallback whenever the stream is disconnected.
+  state.events?.stop();
+  state.events = new EventStream({
+    api: state.api,
+    onEvent: (name, data) => {
+      if (authGen !== state.authGen) return;
+      onLiveEvent(name, data);
+    },
+    onConnect: () => {
+      if (authGen !== state.authGen) return;
+      scheduleLiveRefresh(); // the bus has no replay: catch up after a drop
+      loadHealth(); // including the Immich queue depth
+    },
+    onAuthError: () => {
+      if (authGen !== state.authGen) return;
+      unpair({ revoked: true, expectedToken: token });
+    },
+  });
+  state.events.start();
   const count = await state.sync.refresh();
   if (count > 0) state.sync.kick();
 
@@ -284,6 +333,7 @@ async function loadHealth() {
   if (!state.api) return;
   const token = state.token;
   const authGen = state.authGen;
+  const immichEpoch = state.immichEpoch;
   try {
     const health = await state.api.health();
     if (authGen !== state.authGen) return;
@@ -292,6 +342,7 @@ async function loadHealth() {
     el.hostName.title = state.hostName;
     // Only photocull-serve advertises the §8 route; the Mac's API omits it.
     state.canFinalize = Boolean(health && health.finalize === true);
+    if (immichEpoch === state.immichEpoch) renderImmich(health && health.immich);
     updateTopbar();
   } catch (err) {
     if (authGen !== state.authGen) return;
@@ -311,6 +362,10 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
   stopPoll();
   cancelStageDrag();
   closeCropEditor();
+  state.events?.stop();
+  state.events = null;
+  if (state.liveTimer) clearTimeout(state.liveTimer);
+  state.liveTimer = 0;
   state.sync?.dispose();
   state.sync = null;
   state.token = null;
@@ -321,7 +376,9 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
   state.sessionClosed = false;
   state.stem = null;
   state.sessions = [];
+  state.id = null;
   state.date = null;
+  state.sessionStatus = '';
   state.pending.clear();
   for (const entry of preloads.values()) {
     if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
@@ -369,13 +426,13 @@ function setView(name) {
 function currentRoute() {
   const match = location.hash.match(/^#\/s\/(.+)$/);
   if (match) {
-    let date = match[1];
+    let id = match[1];
     try {
-      date = decodeURIComponent(date);
+      id = decodeURIComponent(id);
     } catch {
       /* keep raw */
     }
-    return { view: 'cull', date };
+    return { view: 'cull', id };
   }
   return { view: 'sessions' };
 }
@@ -401,7 +458,7 @@ async function render() {
     return;
   }
   const route = currentRoute();
-  if (route.view === 'cull') await openSession(route.date);
+  if (route.view === 'cull') await openSession(route.id);
   else await showSessions();
 }
 
@@ -414,13 +471,46 @@ async function showSessions() {
   state.serverSession = null;
   state.session = null;
   state.sessionClosed = false;
+  state.sessionStatus = '';
   stopPoll();
   setView('sessions');
   await loadSessions();
 }
 
+/** Health's `immich` object (present only on a host that uploads): the queue
+ * depth while anything is pending or failed, with Retry for failed files. */
+function renderImmich(immich) {
+  const pending = immich ? num(immich.pending) : 0;
+  const failed = immich ? num(immich.failed) : 0;
+  el.listImmich.hidden = pending === 0 && failed === 0;
+  el.listImmichRetry.hidden = failed === 0;
+  el.listImmichText.textContent = `Immich: ${pending} pending · ${failed} failed`;
+}
+
+async function retryImmich() {
+  if (!state.api) return;
+  const token = state.token;
+  const authGen = state.authGen;
+  const immichEpoch = state.immichEpoch;
+  el.listImmichRetry.disabled = true;
+  try {
+    const body = await state.api.retryImmich();
+    if (authGen !== state.authGen) return; // unpaired or re-paired meanwhile
+    if (immichEpoch === state.immichEpoch) renderImmich(body); // else a newer event already says
+  } catch (err) {
+    if (authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) {
+      return unpair({ revoked: true, expectedToken: token });
+    }
+    el.listImmichText.textContent = `Couldn’t retry: ${err.message}`;
+  } finally {
+    el.listImmichRetry.disabled = false; // harmless for a new pairing too
+  }
+}
+
 async function loadSessions({ silent = false } = {}) {
   if (!state.api) return;
+  refreshParked();
   const token = state.token;
   const authGen = state.authGen;
   if (!silent) el.listError.hidden = true;
@@ -449,6 +539,7 @@ async function loadSessions({ silent = false } = {}) {
 }
 
 function renderSessions() {
+  renderParked();
   el.sessionList.textContent = '';
   const rows = document.createDocumentFragment();
 
@@ -471,7 +562,26 @@ function renderSessions() {
     const badge = document.createElement('span');
     badge.className = `s-status st-${status.replace(/\s+/g, '-')}`;
     badge.textContent = status || '—';
-    top.append(date, badge);
+    if (status === 'recovering') {
+      // Listed so the owner can see it, but the host refuses writes until it
+      // finishes the interrupted finalize.
+      row.title = 'Finalize was interrupted; this session is read-only until the host recovers it.';
+    }
+    // §3.1 upload progress: the session is cullable before every file has
+    // arrived, so say how much of it is here instead of hiding that state.
+    const verified = session.verified == null ? null : num(session.verified);
+    const required = session.required == null ? null : num(session.required);
+    const meta = document.createElement('span');
+    meta.className = 's-meta';
+    if (verified !== null && required !== null && required > 0 && verified < required) {
+      const upload = document.createElement('span');
+      upload.className = 's-upload mono';
+      upload.textContent = `↑ ${verified}/${required}`;
+      upload.title = `${verified} of ${required} files have arrived on the host; the rest are still uploading.`;
+      meta.append(upload);
+    }
+    meta.append(badge);
+    top.append(date, meta);
 
     const bar = document.createElement('div');
     bar.className = 'bar';
@@ -496,7 +606,7 @@ function renderSessions() {
     counts.append(totalEl);
 
     row.append(top, bar, counts);
-    row.addEventListener('click', () => go(`#/s/${encodeURIComponent(session.date)}`, 'cull'));
+    row.addEventListener('click', () => go(`#/s/${encodeURIComponent(session.id)}`, 'cull'));
     rows.append(row);
   }
 
@@ -518,11 +628,65 @@ function num(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
+// ------------------------------------------------------------ parked edits
+
+/**
+ * Edits an older page filed under a display date that matches no single session
+ * (and every edit whose session the host no longer knows). Nothing will ever
+ * send them, so they are invisible unless the list says so: they stay on disk
+ * until the owner discards them here, explicitly.
+ */
+async function refreshParked() {
+  try {
+    state.parked = await store.parked();
+  } catch {
+    state.parked = [];
+  }
+  renderParked();
+}
+
+function renderParked() {
+  const count = state.parked.length;
+  el.listParked.hidden = count === 0;
+  if (!count) return;
+  el.listParkedText.textContent =
+    `${count} offline edit${count === 1 ? '' : 's'} couldn’t be matched to a session, ` +
+    'so the server will never receive them.';
+}
+
+/** Parked records that may belong to the open session: keyed by its id, or by
+ * its display date (a legacy record whose session id could not be determined). */
+function parkedForSession() {
+  const id = state.id;
+  const date = state.date;
+  return (state.parked || []).filter(
+    (rec) => rec.date === id || (date && rec.date === date),
+  );
+}
+
+async function discardParked() {
+  const count = state.parked.length;
+  if (!count) return;
+  const edit = count === 1 ? 'edit' : 'edits';
+  if (!confirm(`Discard ${count} offline ${edit}? They can’t be matched to a session, so they can never be sent.`)) {
+    return;
+  }
+  try {
+    await store.discardParked();
+  } catch (err) {
+    console.error('could not discard parked edits', err);
+    toast('Couldn’t discard those edits.');
+    return;
+  }
+  await refreshParked();
+  toast(`Discarded ${count} offline ${edit}.`);
+}
+
 // ------------------------------------------------------------- culling view
 
-async function openSession(date) {
+async function openSession(id) {
   if (!state.api) return;
-  if (state.view === 'cull' && state.date === date && state.session) {
+  if (state.view === 'cull' && state.id === id && state.session) {
     setView('cull');
     startPoll();
     return;
@@ -534,10 +698,12 @@ async function openSession(date) {
   const authGen = state.authGen;
   cancelStageDrag();
   state.view = 'cull';
-  state.date = date;
+  state.id = id;
+  state.date = null;
   state.serverSession = null;
   state.session = null;
   state.sessionClosed = false;
+  state.sessionStatus = '';
   state.previewFailedUrl = null;
   state.stem = null;
   state.filter = 'all';
@@ -553,11 +719,11 @@ async function openSession(date) {
   state.layout = null;
   resetFrame();
 
-  await loadPending(date);
+  await loadPending(id);
   if (serial !== state.serial) return;
 
   try {
-    const body = await state.api.session(date);
+    const body = await state.api.session(id);
     if (serial !== state.serial || authGen !== state.authGen) return;
     applySession(body, { initial: true, seq });
     startPoll();
@@ -565,9 +731,11 @@ async function openSession(date) {
   } catch (err) {
     if (serial !== state.serial || authGen !== state.authGen) return;
     if (err instanceof ApiError && err.status === 401) return unpair({ revoked: true, expectedToken: token });
-    if (err instanceof ApiError && (err.status === 404 || err.finalized)) {
-      // Terminal: the session was finalized or removed. Polling cannot bring it back.
-      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+    if (err instanceof ApiError && (err.status === 404 || err.status === 410 || err.finalized)) {
+      // Terminal: the session was finalized (410) or removed. Polling cannot bring it back.
+      markSessionClosed(
+        err.finalized || err.status === 410 ? 'This session was finalized.' : 'This session is no longer available.',
+      );
       return;
     }
     setStageMessage(
@@ -580,8 +748,9 @@ async function openSession(date) {
   }
 }
 
-async function loadPending(date) {
-  const records = (await store.allPending()).filter((rec) => rec.date === date);
+async function loadPending(id) {
+  await refreshParked();
+  const records = (await store.allPending()).filter((rec) => rec.date === id && !rec.parked);
   state.pending.clear();
   for (const rec of records) {
     state.pending.set(pendingKey(rec.stem, rec.field), { value: rec.value, at: rec.at });
@@ -609,6 +778,7 @@ function projectSession(body) {
           : ((Number(photo.rotation) % 4) + 4) % 4 || 0,
       crop: normalizeCrop(pCrop !== undefined ? pCrop.value : photo.crop),
       tilt: normalizeTilt(pTilt !== undefined ? pTilt.value : photo.tilt),
+      exif: photo.exif && typeof photo.exif === 'object' ? photo.exif : null,
     };
   });
   return { date: body.date || state.date, rev: body.rev, photos };
@@ -641,13 +811,16 @@ function applySession(body, { initial = false, seq = 0 } = {}) {
 
   // Record observed server stamps so newly authored local edits always out-stamp
   // what the user is looking at, even if this device's clock lags behind.
-  const date = body.date || state.date;
+  state.id = body.id || state.id;
+  state.date = body.date || state.date;
+  state.sessionStatus = bodyStatus(body);
+  const id = state.id;
   for (const photo of Array.isArray(body.photos) ? body.photos : []) {
     const stamps = photo.stamps || {};
     for (const field of ['decision', 'rotation', 'crop', 'tilt']) {
       const serverAt = Number(stamps[field]) || 0;
       if (serverAt > 0) {
-        const key = store.changeKey(date, photo.stem, field);
+        const key = store.changeKey(id, photo.stem, field);
         if (serverAt > (state.lastAt.get(key) || 0)) state.lastAt.set(key, serverAt);
       }
     }
@@ -734,6 +907,7 @@ function updateTopbar() {
   el.cullPos.textContent = `${photo ? index + 1 : 0}/${list.length}`;
   el.cullStem.textContent = photo ? photo.stem : state.session ? '—' : '';
   el.cullRaw.hidden = !(photo && photo.hasRaw);
+  renderExif(photo, state.cropMode);
 
   const decision = photo ? photo.decision : 'undecided';
   el.cullBadge.textContent = decision.toUpperCase();
@@ -742,7 +916,7 @@ function updateTopbar() {
   el.btnKeep.classList.toggle('active', decision === 'keep');
   el.btnReject.classList.toggle('active', decision === 'reject');
   const locked = state.cropMode; // the crop editor owns the photo until Apply/Cancel
-  const closed = state.sessionClosed; // finalized or gone: nothing can be edited
+  const closed = readOnly(); // finalized/gone, or recovering: nothing can be edited
   el.btnPrev.disabled = !photo || index <= 0 || locked;
   el.btnNext.disabled = !photo || index >= list.length - 1 || locked;
   el.btnRotate.disabled = !photo || locked || closed;
@@ -755,6 +929,52 @@ function updateTopbar() {
     : 'Crop and tilt';
   el.btnFinalize.hidden = !state.canFinalize || !state.session || closed;
   el.btnFinalize.disabled = locked || state.finalizing;
+
+  // A recovering session is listed and readable, but the host refuses every
+  // write until it finishes the interrupted finalize: say so, and leave the
+  // controls disabled (above) so nothing is queued to 409 forever.
+  el.cullNotice.hidden = state.sessionStatus !== 'recovering';
+}
+
+/**
+ * The current photo's EXIF summary (§3.1) as one dim line at the foot of the
+ * stage: it never takes layout space from the photo, and the crop editor hides
+ * it so the handles stay unobstructed.
+ */
+function renderExif(photo, cropping) {
+  const text = photo && !cropping ? exifLine(photo.exif) : '';
+  el.cullExif.textContent = text;
+  el.cullExif.hidden = !text;
+}
+
+/**
+ * `FUJIFILM X-T5 · 23mm · f/1.4 · 1/250s · ISO 640`, with every field the host
+ * has not derived left out; empty when it has no EXIF for the photo yet.
+ */
+function exifLine(exif) {
+  if (!exif || typeof exif !== 'object') return '';
+  const parts = [];
+  const make = typeof exif.make === 'string' ? exif.make.trim() : '';
+  const model = typeof exif.model === 'string' ? exif.model.trim() : '';
+  if (model) {
+    // "FUJIFILM X-T5", never "FUJIFILM FUJIFILM X-T5".
+    parts.push(make && !model.toUpperCase().startsWith(make.toUpperCase()) ? `${make} ${model}` : model);
+  } else if (make) {
+    parts.push(make);
+  }
+  const focal = Number(exif.focal_length_mm);
+  if (Number.isFinite(focal) && focal > 0) {
+    parts.push(`${Number.isInteger(focal) ? focal : Number(focal.toFixed(1))}mm`);
+  }
+  const aperture = Number(exif.f_number);
+  if (Number.isFinite(aperture) && aperture > 0) {
+    parts.push(`f/${Number.isInteger(aperture) ? aperture : Number(aperture.toFixed(1))}`);
+  }
+  const exposure = typeof exif.exposure_time === 'string' ? exif.exposure_time.trim() : '';
+  if (exposure) parts.push(`${exposure}s`);
+  const iso = Number(exif.iso);
+  if (Number.isFinite(iso) && iso > 0) parts.push(`ISO ${iso}`);
+  return parts.join(' · ');
 }
 
 function renderFilters() {
@@ -967,7 +1187,7 @@ function toggleCropMode() {
 
 function enterCropMode() {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || state.sessionClosed || !previewReady()) return;
+  if (!photo || state.cropMode || readOnly() || !previewReady()) return;
   cancelStageDrag();
   state.cropMode = true;
   state.draft = {
@@ -1002,7 +1222,7 @@ function exitCropMode({ apply = false } = {}) {
   const photo = currentPhoto();
   closeCropEditor();
 
-  if (apply && draft && photo && draft.stem === photo.stem && !state.sessionClosed) {
+  if (apply && draft && photo && draft.stem === photo.stem && !readOnly()) {
     const crop = normalizeCrop(draft.crop);
     const tilt = normalizeTilt(draft.tilt);
     const cropChanged = !sameCrop(crop, draft.baseCrop);
@@ -1253,7 +1473,7 @@ function preloadAround(list) {
 
 function decide(value) {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || state.sessionClosed) return;
+  if (!photo || state.cropMode || readOnly()) return;
 
   const listBefore = visiblePhotos();
   const indexBefore = listBefore.findIndex((entry) => entry.stem === photo.stem);
@@ -1289,7 +1509,7 @@ function step(delta) {
 
 function rotate() {
   const photo = currentPhoto();
-  if (!photo || state.cropMode || state.sessionClosed) return;
+  if (!photo || state.cropMode || readOnly()) return;
   const rotation = ((Number(photo.rotation) || 0) + 1) % 4;
   photo.rotation = rotation;
   fitStage();
@@ -1298,14 +1518,14 @@ function rotate() {
 }
 
 async function commit(stem, field, value) {
-  const date = state.date;
-  if (!date || state.sessionClosed) return;
-  const key = store.changeKey(date, stem, field);
+  const id = state.id;
+  if (!id || readOnly()) return;
+  const key = store.changeKey(id, stem, field);
   const pKey = pendingKey(stem, field);
   const at = nextStamp(key);
   state.pending.set(pKey, { value, at });
   try {
-    await store.putChange({ date, stem, field, value, at });
+    await store.putChange({ date: id, stem, field, value, at });
     state.sync?.kick();
   } catch (err) {
     console.error('outbox write failed', err);
@@ -1359,7 +1579,7 @@ function renderSync() {
 function dropPendingRecords(removed) {
   let droppedAny = false;
   for (const rec of removed || []) {
-    if (!rec || rec.date !== state.date) continue;
+    if (!rec || rec.date !== state.id) continue;
     const pKey = pendingKey(rec.stem, rec.field);
     const current = state.pending.get(pKey);
     if (current && current.at === rec.at && sameValue(current.value, rec.value)) {
@@ -1376,16 +1596,16 @@ function dropPendingRecords(removed) {
  * the store no longer holds (and nothing the store holds is lost).
  */
 async function reconcilePendingWithStore() {
-  const date = state.date;
+  const id = state.id;
   const authGen = state.authGen;
-  if (!date) return;
+  if (!id) return;
   let records;
   try {
-    records = (await store.allPending()).filter((rec) => rec.date === date);
+    records = (await store.allPending()).filter((rec) => rec.date === id && !rec.parked);
   } catch {
     return;
   }
-  if (authGen !== state.authGen || date !== state.date) return;
+  if (authGen !== state.authGen || id !== state.id) return;
   const next = new Map();
   for (const rec of records) next.set(pendingKey(rec.stem, rec.field), { value: rec.value, at: rec.at });
   let changed = next.size !== state.pending.size;
@@ -1398,9 +1618,9 @@ async function reconcilePendingWithStore() {
   recomputeSession();
 }
 
-function adoptFromSync(date, body, removedRecords, seq) {
+function adoptFromSync(id, body, removedRecords, seq) {
   dropPendingRecords(removedRecords);
-  if (state.view === 'cull' && state.date === date && state.session) {
+  if (state.view === 'cull' && state.id === id && state.session) {
     applySession(body, { seq });
   }
 }
@@ -1419,7 +1639,7 @@ function stopPoll() {
 
 async function pollOnce({ force = false } = {}) {
   if (!force && !el.finalizeSheet.hidden) return; // the open sheet shows a snapshot
-  if (state.polling || !state.api || state.view !== 'cull' || !state.date || state.sessionClosed) return;
+  if (state.polling || !state.api || state.view !== 'cull' || !state.id || state.sessionClosed) return;
   if (document.visibilityState !== 'visible') return;
   state.polling = true;
   const serial = state.serial;
@@ -1427,12 +1647,12 @@ async function pollOnce({ force = false } = {}) {
   const token = state.token;
   const seq = ++state.fetchSeq;
   try {
-    const body = await state.api.session(state.date);
+    const body = await state.api.session(state.id);
     if (serial !== state.serial || authGen !== state.authGen) return;
-    if (state.view !== 'cull' || state.date !== body.date) return;
+    if (state.view !== 'cull' || state.id !== body.id) return;
     state.unreachable = false;
     renderSync();
-    if (!state.session || body.rev !== state.session.rev) {
+    if (!state.session || body.rev !== state.session.rev || bodyStatus(body) !== state.sessionStatus) {
       applySession(body, { initial: !state.session, seq });
     } else if (state.previewFailedUrl) {
       renderPhoto();
@@ -1441,8 +1661,13 @@ async function pollOnce({ force = false } = {}) {
     if (serial !== state.serial || authGen !== state.authGen) return;
     if (err instanceof ApiError && err.status === 401) {
       unpair({ revoked: true, expectedToken: token });
-    } else if (err instanceof ApiError && (err.status === 404 || (err.status === 409 && err.finalized))) {
-      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+    } else if (
+      err instanceof ApiError &&
+      (err.status === 404 || err.status === 410 || (err.status === 409 && err.finalized))
+    ) {
+      markSessionClosed(
+        err.finalized || err.status === 410 ? 'This session was finalized.' : 'This session is no longer available.',
+      );
     } else if (err instanceof ApiError && err.status === 0) {
       state.unreachable = true;
       renderSync();
@@ -1453,14 +1678,56 @@ async function pollOnce({ force = false } = {}) {
   }
 }
 
+// ------------------------------------------------------------ live updates
+
+/** The open session's status, normalized for a host that predates it. */
+function bodyStatus(body) {
+  return body && typeof body.status === 'string' ? body.status : '';
+}
+
+/**
+ * `GET /api/events` names what changed and nothing more (§3.1), so every event
+ * becomes one debounced refetch of the view that shows it. `immich_updated`
+ * carries the queue depth itself, so it only updates the failed-upload notice.
+ */
+function onLiveEvent(name, data) {
+  if (name === 'immich_updated') {
+    state.immichEpoch += 1;
+    return renderImmich(data);
+  }
+  if (name !== 'session_updated' && name !== 'upload_progress' && name !== 'session_finalized') return;
+  const id = typeof data.id === 'string' ? data.id : '';
+  if (state.view === 'cull' && state.id && id && id !== state.id) return; // nothing on screen changed
+  if (name === 'session_finalized' && state.view === 'cull' && state.id === id) {
+    markSessionClosed('This session was finalized.');
+    return;
+  }
+  scheduleLiveRefresh();
+}
+
+function scheduleLiveRefresh() {
+  if (state.liveTimer) return; // already about to refetch
+  state.liveTimer = setTimeout(runLiveRefresh, LIVE_DEBOUNCE_MS);
+}
+
+function runLiveRefresh() {
+  state.liveTimer = 0;
+  if (!state.api) return;
+  if (state.view === 'cull' && state.id && !state.sessionClosed) {
+    pollOnce({ force: true }); // the sheet, a hidden tab and a closed session still say no
+  } else if (state.view === 'sessions') {
+    loadSessions({ silent: true });
+  }
+}
+
 // ----------------------------------------------------------------- gestures
 
-const drag = { active: false, id: 0, x0: 0, y0: 0, dx: 0, dy: 0, axis: null, t0: 0, date: null, stem: null };
+const drag = { active: false, id: 0, x0: 0, y0: 0, dx: 0, dy: 0, axis: null, t0: 0, session: null, stem: null };
 
 function cancelStageDrag() {
   if (!drag.active) return;
   drag.active = false;
-  drag.date = null;
+  drag.session = null;
   drag.stem = null;
   endDrag();
 }
@@ -1476,7 +1743,7 @@ function wireStageGestures() {
       cancelStageDrag();
       return;
     }
-    if (state.cropMode || state.sessionClosed) return; // the crop handles own the stage
+    if (state.cropMode || readOnly()) return; // the crop handles own the stage
     if (drag.active) return;
     const photo = currentPhoto();
     if (!photo) return;
@@ -1489,7 +1756,7 @@ function wireStageGestures() {
     drag.dy = 0;
     drag.axis = null;
     drag.t0 = performance.now();
-    drag.date = state.date;
+    drag.session = state.id;
     drag.stem = photo.stem;
     el.frame.classList.remove('animate');
     try {
@@ -1501,7 +1768,7 @@ function wireStageGestures() {
 
   el.stage.addEventListener('pointermove', (event) => {
     if (!drag.active || event.pointerId !== drag.id) return;
-    if (state.view !== 'cull' || state.date !== drag.date || currentPhoto()?.stem !== drag.stem) {
+    if (state.view !== 'cull' || state.id !== drag.session || currentPhoto()?.stem !== drag.stem) {
       cancelStageDrag();
       return;
     }
@@ -1523,13 +1790,13 @@ function wireStageGestures() {
 
   const end = (event) => {
     if (!drag.active || event.pointerId !== drag.id) return;
-    const { dx, dy, axis, date, stem } = drag;
+    const { dx, dy, axis, session, stem } = drag;
     drag.active = false;
-    drag.date = null;
+    drag.session = null;
     drag.stem = null;
     endDrag();
-    if (state.view !== 'cull' || state.cropMode || state.sessionClosed) return;
-    if (date !== state.date || stem !== currentPhoto()?.stem) return;
+    if (state.view !== 'cull' || state.cropMode || readOnly()) return;
+    if (session !== state.id || stem !== currentPhoto()?.stem) return;
     if (axis === 'x' && Math.abs(dx) >= swipeThreshold()) {
       decide(dx > 0 ? 'keep' : 'reject');
     } else if (axis === 'y' && Math.abs(dy) >= SWIPE_NAV) {
@@ -1765,11 +2032,19 @@ function showFinalizePlan(counts) {
       'empties after its retention period. The session leaves the inbox. ' +
       'This cannot be undone from the app.';
   }
+  // Parked edits for this date are never sent, so a finalize that looks fully
+  // decided is not: say so in the confirmation that lists what will move.
+  const parked = parkedForSession().length;
+  if (parked > 0) {
+    el.finBody.textContent +=
+      ` ${parked} offline edit${parked === 1 ? '' : 's'} for this date couldn’t be matched ` +
+      'to a session and will not be sent.';
+  }
   el.finConfirm.disabled = counts.undecided > 0;
 }
 
 function openFinalizeSheet() {
-  if (!state.canFinalize || !state.session || state.sessionClosed || state.cropMode) return;
+  if (!state.canFinalize || !state.session || readOnly() || state.cropMode) return;
   cancelStageDrag();
   stopPoll(); // the sheet shows a snapshot; polling resumes when it closes
   el.finDate.textContent = state.date;
@@ -1802,11 +2077,11 @@ function showFinalizeError(message) {
  * Reads the session straight from the server (pollOnce may be busy and skip),
  * adopts it, and returns the server's own counts — what Finalize would move.
  */
-async function fetchServerCounts(date, stale) {
+async function fetchServerCounts(id, stale) {
   const seq = ++state.fetchSeq;
-  const body = await state.api.session(date);
+  const body = await state.api.session(id);
   if (stale()) return null;
-  if (state.view === 'cull' && state.date === body.date) {
+  if (state.view === 'cull' && state.id === body.id) {
     state.unreachable = false;
     applySession(body, { seq });
   }
@@ -1816,8 +2091,9 @@ async function fetchServerCounts(date, stale) {
 }
 
 async function confirmFinalize() {
-  if (state.finalizing || !state.api || !state.date || state.sessionClosed || !state.finCounts) return;
-  const date = state.date;
+  if (state.finalizing || !state.api || !state.id || readOnly() || !state.finCounts) return;
+  const id = state.id;
+  const label = state.date || id;
   const serial = state.serial;
   const authGen = state.authGen;
   const token = state.token;
@@ -1834,13 +2110,18 @@ async function confirmFinalize() {
   updateTopbar();
   try {
     // The server finalizes what it has: every local decision must be there first.
-    const left = state.sync ? await state.sync.settle(date) : 0;
+    const left = state.sync ? await state.sync.settle(id) : 0;
     if (stale()) return;
     if (left !== 0) {
+      const parked = parkedForSession().length;
+      const parkedNote =
+        parked > 0
+          ? ` ${parked} parked offline edit${parked === 1 ? '' : 's'} for this date will never be sent.`
+          : '';
       showFinalizeError(
-        left > 0
+        (left > 0
           ? `${left} change${left === 1 ? '' : 's'} on this device ${left === 1 ? 'has' : 'have'} not reached the server yet. Nothing was finalized; try again once synced.`
-          : 'Sync stopped. Nothing was finalized.',
+          : 'Sync stopped. Nothing was finalized.') + parkedNote,
       );
       return;
     }
@@ -1848,7 +2129,7 @@ async function confirmFinalize() {
     // change a decision while the sheet is open: compare with the server now.
     phase = 'verify';
     el.finConfirm.textContent = 'Checking…';
-    const now = await fetchServerCounts(date, stale);
+    const now = await fetchServerCounts(id, stale);
     if (!now) return;
     if (!sameCounts(now, shown)) {
       showFinalizePlan(now);
@@ -1860,7 +2141,7 @@ async function confirmFinalize() {
     }
     phase = 'finalize';
     el.finConfirm.textContent = 'Finalizing…';
-    const summary = await state.api.finalize(date);
+    const summary = await state.api.finalize(id);
     const total = num(summary && summary.total);
     const keep = num(summary && summary.keep);
     const reject = num(summary && summary.reject);
@@ -1868,9 +2149,9 @@ async function confirmFinalize() {
       `Finalized ${total} photo${total === 1 ? '' : 's'}: ` +
       `${keep} moved to the archive, ${reject} to the server’s trash.`;
     if (authGen !== state.authGen) return;
-    state.sessions = state.sessions.filter((entry) => entry.date !== date);
+    state.sessions = state.sessions.filter((entry) => entry.id !== id);
     if (stale()) {
-      toast(`${date}: ${text}`);
+      toast(`${label}: ${text}`);
       if (state.view === 'sessions') loadSessions({ silent: true });
       return;
     }
@@ -1909,20 +2190,30 @@ async function confirmFinalize() {
       reason = `Not finalized: ${err.message}`;
     }
     if (stale()) {
-      toast(`${date}: ${reason}`);
+      toast(`${label}: ${reason}`);
       return;
     }
     showFinalizeError(reason);
-    if (status === 404 || (status === 409 && err.finalized)) {
-      markSessionClosed(err.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+    if (status === 404 || status === 410 || (status === 409 && err.finalized)) {
+      markSessionClosed(
+        err.finalized || status === 410 ? 'This session was finalized.' : 'This session is no longer available.',
+      );
     } else if (status === 409) {
       // Show what the server sees now (e.g. a photo reset to undecided elsewhere).
       try {
-        const now = await fetchServerCounts(date, stale);
+        const now = await fetchServerCounts(id, stale);
         if (now && !stale()) showFinalizePlan(now);
       } catch (refreshErr) {
-        if (!stale() && refreshErr instanceof ApiError && (refreshErr.status === 404 || refreshErr.finalized)) {
-          markSessionClosed(refreshErr.finalized ? 'This session was finalized.' : 'This session is no longer available.');
+        if (
+          !stale() &&
+          refreshErr instanceof ApiError &&
+          (refreshErr.status === 404 || refreshErr.status === 410 || refreshErr.finalized)
+        ) {
+          markSessionClosed(
+            refreshErr.finalized || refreshErr.status === 410
+              ? 'This session was finalized.'
+              : 'This session is no longer available.',
+          );
         }
         /* otherwise keep the refusal text; the counts stay as they were */
       }
@@ -1935,7 +2226,7 @@ async function confirmFinalize() {
       hideFinalizeSheet();
     } else {
       el.finConfirm.disabled =
-        lockConfirm || state.sessionClosed || !state.finCounts || state.finCounts.undecided > 0;
+        lockConfirm || readOnly() || !state.finCounts || state.finCounts.undecided > 0;
       updateTopbar();
     }
   }

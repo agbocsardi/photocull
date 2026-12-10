@@ -134,8 +134,89 @@ export async function allPending() {
   }
 }
 
+/** Records the flusher may send: everything an earlier page left parked is kept
+ * on disk but never sent and never deleted (its session id is unknown). */
+export function flushable(records) {
+  return records.filter((rec) => !rec.parked);
+}
+
 export async function pendingCount() {
-  return (await allPending()).length;
+  return flushable(await allPending()).length;
+}
+
+/** Records nothing will ever deliver: kept until the owner discards them. */
+export async function parked() {
+  return (await allPending()).filter((rec) => rec.parked);
+}
+
+/** Deletes every parked record and returns how many were dropped. They cannot
+ * be sent, so discarding them is the only way to stop the notice from showing
+ * forever; it is an explicit, confirmed action in the UI. */
+export async function discardParked() {
+  const db = await openDB();
+  const tx = db.transaction(OUTBOX, 'readwrite');
+  const outbox = tx.objectStore(OUTBOX);
+  const rows = await one(outbox.getAll());
+  let removed = 0;
+  for (const row of rows) {
+    if (!row.parked) continue;
+    outbox.delete(row.key);
+    removed += 1;
+  }
+  await done(tx);
+  return removed;
+}
+
+/**
+ * Re-key one queued change onto `sessionId`, atomically and only while the
+ * record still holds what was read (`at` and value), so an edit made while the
+ * migration runs is never lost or re-keyed from stale data. Returns true when
+ * the record moved.
+ *
+ * The destination is not simply overwritten: an id-keyed change for the same
+ * stem+field may be newer than the legacy record (filed after it), so whichever
+ * carries the newer `at` is kept — a re-key never makes an older edit win. The
+ * legacy record is deleted either way; the caller retries anything it could not
+ * compare.
+ */
+export async function rekeyChange(record, sessionId) {
+  const key = changeKey(sessionId, record.stem, record.field);
+  if (key === record.key) return false;
+  const db = await openDB();
+  const tx = db.transaction(OUTBOX, 'readwrite');
+  const outbox = tx.objectStore(OUTBOX);
+  const now = await one(outbox.get(record.key));
+  const destination = await one(outbox.get(key));
+  let moved = false;
+  if (now && now.at === record.at && sameValue(now.value, record.value)) {
+    outbox.delete(record.key);
+    if (!destination || record.at > destination.at) {
+      outbox.put({ key, date: sessionId, stem: record.stem, field: record.field,
+                   value: record.value, at: record.at });
+    }
+    moved = true;
+  }
+  await done(tx);
+  return moved;
+}
+
+/**
+ * Keep a change on disk but stop trying to send it: its session id is unknown to
+ * the host, so it can neither be delivered nor deleted (that would throw away
+ * an unsent edit). Same compare-and-set as `rekeyChange`.
+ */
+export async function parkChange(record) {
+  const db = await openDB();
+  const tx = db.transaction(OUTBOX, 'readwrite');
+  const outbox = tx.objectStore(OUTBOX);
+  const now = await one(outbox.get(record.key));
+  let parked = false;
+  if (now && now.at === record.at && sameValue(now.value, record.value)) {
+    outbox.put({ ...now, parked: true });
+    parked = true;
+  }
+  await done(tx);
+  return parked;
 }
 
 /**

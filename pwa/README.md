@@ -14,7 +14,8 @@ Finalize (below). On the Mac's embedded host it never finalizes anything.
 | `index.html` | app shell: pairing, session list, culling views, crop/tilt editor |
 | `app.js` | router, local session state, gestures, keyboard, polling, crop/tilt editor |
 | `crop.js` | pure crop/tilt geometry: cover scale, normalization, crop handles, frame layout |
-| `api.js` | `/api` client (Bearer token, `ApiError` with the HTTP status) |
+| `api.js` | `/api` client (Bearer token, `ApiError` with the HTTP status, the raw `/api/events` stream request) |
+| `events.js` | live updates: reads `GET /api/events` with `fetch` (SSE frames), backs off, pauses while hidden |
 | `store.js` | IndexedDB: the token (`meta`) and the change outbox (`outbox`) |
 | `sync.js` | outbox flusher: batches, 409/network backoff, returned body |
 | `sw.js` | app shell (cache-first), `/api` JSON (network-only), previews (cache-first, 400 entries) |
@@ -47,7 +48,33 @@ shows them from an object URL, retrying once on error.
 - All / Undecided filter; the filtered list keeps its own `n/total`. If the
   photo on screen is decided on the Mac while the undecided filter is on, the
   cursor moves to the next undecided photo at the same position.
+- A session whose status is `recovering` (an interrupted Finalize the host must
+  repair) is listed and readable but read-only: a notice says why and Keep /
+  Reject / Rotate / Crop / Finalize stay disabled, so nothing is queued into a
+  `409` the host would refuse forever. A live `status` change is adopted by the
+  poll, not just a new `rev`.
 - Next 3 and previous 1 previews are preloaded via `Image`/`decode()`.
+- The foot of the stage carries the current photo's EXIF summary
+  (`FUJIFILM X-T5 · 23mm · f/1.4 · 1/250s · ISO 640`), built from the optional
+  `exif` the host derives per photo and leaving out whatever it lacks. It is a
+  single dim line outside the layout, hidden while cropping, so it never takes
+  screen from the photo.
+- A session row whose files are still arriving shows `↑ verified/required` next
+  to its status, because a session is cullable before its uploads finish.
+
+## Live updates
+
+The culling view polls `GET /api/sessions/{id}` every 5 s. On top of that the
+page subscribes to `GET /api/events` so a decision made on the Mac shows up in
+about a second: native `EventSource` cannot send the bearer header, so
+`events.js` opens the stream with `fetch()` and reads the SSE frames itself.
+Each `session_updated` / `upload_progress` / `session_finalized` refetches what
+is on screen, coalesced into one refresh per 150 ms; a finalize of the open
+session closes it at once. The bus has no replay, so the stream may drop
+without loss: the poll keeps running as the fallback, the stream backs off from
+2 s to 30 s while it is disconnected, catches up with one refresh when it
+returns, and closes while the tab is hidden (`visibilitychange` refreshes and
+reconnects).
 
 ## Crop and tilt
 
@@ -99,7 +126,7 @@ the server and compares its keep / reject / undecided counts with the ones the
 sheet showed: if another device changed a decision, or the server refused one of
 this device's changes while it flushed, the sheet shows the new counts, says they
 changed, and needs a fresh tap. Only then does it POST `{"confirm": true}` to
-`/api/sessions/{date}/finalize` (REMOTE-CULL §8). So the server finalizes what
+`/api/sessions/{id}/finalize` (REMOTE-CULL §8). So the server finalizes what
 the sheet showed *as the server holds it*; decisions the Mac has made but not yet
 uploaded are invisible to the phone and the server alike. The buttons are
 disabled while it runs (no double submit) and the culling view behind the sheet
@@ -117,18 +144,19 @@ reopen the session to check (if it went through, it is gone).
 
 Every change is applied locally first, then written to the outbox as
 `{date, stem, field, value, at}` (coalesced per stem+field, `at` strictly
-increasing so a clear can beat an older set). The flusher POSTs per-session
-batches to `/api/sessions/{date}/changes`, adopts the returned session body and
-drops the sent entries; 409 and network failures back off and retry, and the
-queue survives a reload. The pill reads `synced`, `N pending`, `locked`,
+increasing so a clear can beat an older set; `date` holds the session **id**,
+which the flusher migrates a legacy date-keyed record onto). The flusher POSTs
+per-session batches to `/api/sessions/{id}/changes`, adopts the returned session
+body and drops the sent entries; 409 and network failures back off and retry,
+and the queue survives a reload. The pill reads `synced`, `N pending`, `locked`,
 `offline`.
 
-`GET /api/sessions/{date}` is polled every 5 s while the tab is visible; a new
-`rev` merges the server state, except for any stem+field that still has a
-pending outbox entry. A poll never closes or overwrites an open crop draft: the
-draft lives beside the stored values until Apply or Cancel. Outbox values are
-compared structurally (`crop` is an object), so a sent crop really leaves the
-queue.
+`GET /api/sessions/{id}` is polled every 5 s while the tab is visible; a new
+`rev` (or a changed `status`) merges the server state, except for any
+stem+field that still has a pending outbox entry. A poll never closes or
+overwrites an open crop draft: the draft lives beside the stored values until
+Apply or Cancel. Outbox values are compared structurally (`crop` is an object),
+so a sent crop really leaves the queue.
 
 ## Dev
 

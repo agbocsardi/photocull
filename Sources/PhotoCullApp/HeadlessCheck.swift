@@ -65,8 +65,39 @@ enum HeadlessCheck {
         let cards = Ingest.detectSDCards()
         print("cards:   \(cards.isEmpty ? "(none mounted)" : cards.map(\.path).joined(separator: ", "))")
 
-        let rows = Library.loadSessions(cfg: cfg)
-        print("\nsessions: \(rows.count)")
+        let store: LibraryStore? = {
+            guard let roots = try? LibraryMode.requireLibraryRoots(inbox: cfg.paths.inbox,
+                                                                   mode: LibraryMode.current) else {
+                return nil
+            }
+            let rootURL = URL(fileURLWithPath: roots.root, isDirectory: true)
+            guard FileManager.default.fileExists(atPath: LibraryStore.databasePath(root: rootURL).path) else {
+                return nil
+            }
+            return try? LibraryStore(root: rootURL)
+        }()
+        defer { store?.close() }
+
+        let rows: [SessionRow]
+        var storeSessionByFolder: [String: SessionRecord] = [:]
+        if let store, let records = try? store.sessions(), let counts = try? store.cullCounts() {
+            let active = records.filter { $0.status == .open || $0.status == .recovering }
+            for record in active { storeSessionByFolder[record.folderName] = record }
+            rows = active.map { record in
+                let c = counts[record.id] ?? SessionCullCounts(total: 0, keep: 0, reject: 0)
+                let status: FolderStatus
+                if c.total == 0 { status = .empty }
+                else if c.keep + c.reject == 0 { status = .unstarted }
+                else if c.undecided == 0 { status = .complete }
+                else { status = .inProgress }
+                return SessionRow(date: record.folderName, total: c.total, keep: c.keep,
+                                  reject: c.reject, undecided: c.undecided,
+                                  status: status, cropped: c.cropped)
+            }.sorted { $0.date > $1.date }
+        } else {
+            rows = Library.loadSessions(cfg: cfg)
+        }
+        print("\nsessions: \(rows.count)\(store != nil ? " (from state.db)" : " (from disk)")")
         for r in rows {
             print(String(format: "  %@  %-12@ %3d/%-3d  keep %-3d reject %-3d crop %d",
                          r.date, r.status.rawValue, r.total - r.keep - r.reject,
@@ -81,8 +112,14 @@ enum HeadlessCheck {
         do {
             let folder = Library.inboxFolder(cfg: cfg, date: newest.date)
             let pairs = try Library.pairs(cfg: cfg, date: newest.date)
-            let session = try Session.load(folder: folder)
-            print("\ninspecting \(newest.date): \(pairs.count) pairs, last_index \(session.lastIndex)")
+            let session: Session
+            if let store, let record = storeSessionByFolder[newest.date] {
+                session = try FinalizeStorePolicy.session(store: store, sessionID: record.id)
+                print("\ninspecting \(newest.date): \(pairs.count) pairs (state.db rev \(record.rev))")
+            } else {
+                session = try Session.load(folder: folder)
+                print("\ninspecting \(newest.date): \(pairs.count) pairs, legacy sidecar last_index \(session.lastIndex)")
+            }
             guard let first = pairs.first else { return 0 }
 
             print("  first: \(first.jpg.lastPathComponent) raw=\(first.rawExt ?? "—") decision=\(session.get(first.stem).rawValue)")
@@ -126,7 +163,13 @@ enum HeadlessCheck {
             }
             print("  cache kept:    \(cache.image(for: "k3") != nil ? "newest" : "MISSING") / oldest evicted: \(cache.image(for: "k0") == nil)")
 
-            let stats = try Finalize.summary(cfg: cfg, date: newest.date)
+            let stats: FinalizeStats
+            if let store, let record = storeSessionByFolder[newest.date] {
+                stats = try FinalizeStorePolicy.summary(cfg: cfg, date: newest.date,
+                                                        store: store, sessionID: record.id).stats
+            } else {
+                stats = try Finalize.summary(cfg: cfg, date: newest.date)
+            }
             print("  finalize would: archive \(stats.keep + stats.undecided) pairs, trash \(stats.reject)")
         } catch {
             print("\nERROR: \(error)")
