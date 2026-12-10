@@ -228,14 +228,16 @@ public final class RemoteClientStore: @unchecked Sendable {
     /// `client.db` with `SQLITE_OPEN_NOFOLLOW`. `mode` names whose root this
     /// is: a root resolving into another mode's client root is refused.
     public init(root: URL, mode: LibraryMode = LibraryMode.current) throws {
-        guard !LibraryMode.realDataContains(root.path) else {
+        // Judged before anything is created (dangling links followed), as
+        // `LibraryMode.requireSafeDevRoot` does for the dev root.
+        guard !LibraryMode.mayOverlapRealData(root.path) else {
             throw RemoteClientStoreError.invalidValue("client root resolves into real data: \(root.path)")
         }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         guard let canonicalRoot = LibraryMode.canonical(root.path) else {
             throw finalizePOSIX("realpath \(root.path)")
         }
-        guard !LibraryMode.realDataContains(canonicalRoot) else {
+        guard !LibraryMode.mayOverlapRealData(canonicalRoot) else {
             throw RemoteClientStoreError.invalidValue("client root resolves into real data: \(root.path)")
         }
         // Each mode has its own client root: one that resolves into another

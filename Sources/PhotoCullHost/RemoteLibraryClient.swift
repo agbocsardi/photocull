@@ -617,6 +617,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         for file in files.sorted(by: { $0.kind.rawValue < $1.kind.rawValue }) {
             guard assets[file.stem] == nil, file.state == .pending,
                   let url = spoolFileURL(relPath: file.relPath),
+                  (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
                   FileManager.default.fileExists(atPath: url.path) else { continue }
             assets[file.stem] = LibraryImageAsset(url: url)
         }
@@ -1079,6 +1080,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
 
     private func spoolFileIntact(_ file: RemoteSpoolFile) -> Bool {
         guard let url = spoolFileURL(relPath: file.relPath),
+              (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
               let stamp = try? SyncHash.stamp(fileAt: url.path) else { return false }
         return stamp.size == file.size && stamp.mtimeNs == file.mtimeNS
     }
@@ -1485,6 +1487,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                             touch: Bool = true) -> LibraryImageAsset? {
         guard let entry = try? store.cacheEntry(kind: kind, sessionID: sessionID, stem: stem),
               let url = cacheFileURL(relPath: entry.relPath),
+              (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
               let stamp = try? SyncHash.stamp(fileAt: url.path),
               stamp.size == entry.size, stamp.mtimeNs == entry.mtimeNS else { return nil }
         if touch {

@@ -247,17 +247,7 @@ public enum LibraryMode: Equatable, Sendable {
         // aliases (/var vs /private/var, a relocated ~/Library/Caches) resolve
         // the same way and pass. Re-checked once the folders exist.
         func requireNoOverlap() {
-            let root = resolvedSpelling(devRoot)
-            precondition(root != nil, "PhotoCull dev root cannot be resolved: \(devRoot)")
-            for real in realDataRoots() {
-                // An indeterminate protected root fails closed: it might be
-                // exactly where the dev root would land.
-                let spelled = resolvedSpelling(real)
-                precondition(spelled != nil, "PhotoCull real-data root cannot be resolved: \(real)")
-                let r = spelled!
-                precondition(root! != r && !root!.hasPrefix(r + "/") && !r.hasPrefix(root! + "/"),
-                             "PhotoCull dev root overlaps real data: \(root!)")
-            }
+            precondition(!mayOverlapRealData(devRoot), "PhotoCull dev root overlaps real data: \(devRoot)")
         }
         requireNoOverlap()
         let fm = FileManager.default
@@ -285,6 +275,19 @@ public enum LibraryMode: Equatable, Sendable {
         requireNoOverlap()
     }
 
+    /// Whether `path`, once created, could land in (or contain) the real
+    /// library or config. Judged before anything is created, from each side's
+    /// `resolvedSpelling`; fails closed (true) when either side cannot be
+    /// resolved, and compares case-insensitively (APFS default), which can
+    /// only refuse more.
+    public static func mayOverlapRealData(_ path: String) -> Bool {
+        guard let mine = resolvedSpelling(path)?.lowercased() else { return true }
+        return realDataRoots().contains { real in
+            guard let r = resolvedSpelling(real)?.lowercased() else { return true }
+            return mine == r || mine.hasPrefix(r + "/") || r.hasPrefix(mine + "/")
+        }
+    }
+
     /// Where `path` lands once created: realpath of its deepest existing
     /// ancestor plus the missing suffix. A dangling symlink on the way is
     /// followed by hand (creating through it lands at its target). Nil when
@@ -308,6 +311,9 @@ public enum LibraryMode: Equatable, Sendable {
                 let next = target.hasPrefix("/") ? target : parent + "/" + target
                 return resolvedSpelling(appendingSuffix(next), hops: hops + 1)
             }
+            // Only a missing entry is a suffix to append; any other failure
+            // (EACCES, ELOOP, ...) cannot be judged.
+            guard errno == ENOENT || errno == ENOTDIR else { return nil }
             let name = (candidate as NSString).lastPathComponent
             let parent = (candidate as NSString).deletingLastPathComponent
             guard name != "..", name != ".", parent != candidate else { return nil }
