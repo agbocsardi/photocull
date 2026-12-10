@@ -144,7 +144,6 @@ public enum ServerFinalize {
             allMoved: {
                 try commit?()
             },
-            rejectOrphanRAWs: true,
             log: { message in log("\(date): \(message)") })
         let result: FinalizeResult
         do {

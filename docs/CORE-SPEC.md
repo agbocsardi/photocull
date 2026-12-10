@@ -152,8 +152,8 @@ Use `CGImageSourceCreateWithURL` + `CGImageSourceCopyPropertiesAtIndex`.
    `plannedOriginalAfterArchive: "Trash"` when this run means to archive the
    render; it is a plan, so a fallback shows up in the journal (a plain `archive`
    action) rather than in the record.
-4. Orphan RAWs → archive, whatever their decision. (A host may opt in to sending a
-   RAW-only stem decided `reject` to its trash seam instead; the Mac never does.)
+4. Orphan RAWs → archive, unless decided `reject`: then they go to the trash
+   like any other reject.
 5. `FinalizeHooks.allMoved` runs once every move succeeded, before the cleanup below;
    a host writes its finalized marker there.
 6. After successful processing and recovery/claims cleanup, enumerate the inbox date

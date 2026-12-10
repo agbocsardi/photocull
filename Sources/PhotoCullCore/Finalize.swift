@@ -212,9 +212,8 @@ public enum Finalize {
         // Opt-in host policy, under the session lock and before any destination
         // exists: a host that refuses undecided photos, half-arrived sessions or
         // taken destination names aborts here with nothing moved.
-        let rejectOrphans = hooks.rejectOrphanRAWs
         func rejectedOrphan(_ raw: URL) -> Bool {
-            rejectOrphans && session.get(stem(of: raw)) == .reject
+            session.get(stem(of: raw)) == .reject
         }
         var preparation = FinalizePreparation(
             date: date,
@@ -299,9 +298,9 @@ public enum Finalize {
                               dumpJob: dumpJob, jpgDst: jpgDst, rawDst: rawDst,
                               editedKeeper: pairEdit != nil && pair.raw != nil, editJob: editJob))
         }
-        // Raw-only stems are archived, except under the opt-in host policy that
-        // moves a RAW-only stem decided `reject` to the trash seam too (§8). A
-        // nil destination marks a reject; it has no archive name to reserve.
+        // Raw-only stems are archived unless decided `reject`, which goes to the
+        // trash like any other reject. A nil destination marks a reject; it has
+        // no archive name to reserve.
         var orphanPlans: [(raw: URL, dst: URL?)] = []
         for raw in orphans {
             var dst: URL?

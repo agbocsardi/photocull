@@ -75,9 +75,8 @@ enum FinalizeQueue {
     /// What is queued is what Finalize planned into `archive/<date>/`
     /// (`archiveNames`), not a decision re-read here: the Mac archives an
     /// undecided photo as a keeper, so it must reach Immich like one. A source
-    /// with no planned archive name is trashed and gets no row. A `reject` is
-    /// never queued even where a host archives it (the Mac keeps a rejected
-    /// orphan RAW in the archive): the owner said it is not a keeper.
+    /// with no planned archive name is trashed and gets no row; a `reject`
+    /// is never queued.
     static func entries(session: Session,
                         pairs: [(stem: String, jpg: URL, raw: URL?)],
                         orphanRAWs: [(stem: String, raw: URL)],

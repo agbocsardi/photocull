@@ -427,7 +427,7 @@ public struct FinalizePreparation {
     /// other API routes serve.
     public let stems: [String]
     /// Filenames this run will move to the host's trash: rejected JPGs, their
-    /// RAWs, and (with `rejectOrphanRAWs`) rejected orphan RAWs. Inert for the
+    /// RAWs, and rejected orphan RAWs. Inert for the
     /// Mac; a host checks them against its trash folder before anything moves.
     public let rejectedNames: [String]
     /// Every keeper with a RAW — the JPGs the server's Finalize may replace in
@@ -468,10 +468,6 @@ package struct FinalizeHooks {
     /// the same breath; a throw from either leaves the recovery record the run
     /// still holds in place.
     package var allMoved: (() throws -> Void)?
-    /// Opt-in: a RAW-only stem decided `reject` goes through the `trash` seam
-    /// like any other reject. Off by default — the Mac archives orphan RAWs
-    /// whatever the decision (`docs/CORE-SPEC.md` §7).
-    package var rejectOrphanRAWs: Bool
     /// Opt-in: where a decision that is not an error goes — a render that could
     /// not be used so the original JPG was archived. Never a failure path.
     package var log: ((String) -> Void)?
@@ -481,12 +477,11 @@ package struct FinalizeHooks {
                  beforeMoves: ((FinalizePreparation) throws -> Void)? = nil,
                  strictDestinations: Bool = false,
                  allMoved: (() throws -> Void)? = nil,
-                 rejectOrphanRAWs: Bool = false,
                  log: ((String) -> Void)? = nil) {
         self.boundary = boundary; self.trash = trash
         self.prepare = prepare; self.beforeMoves = beforeMoves
         self.strictDestinations = strictDestinations
-        self.allMoved = allMoved; self.rejectOrphanRAWs = rejectOrphanRAWs
+        self.allMoved = allMoved
         self.log = log
     }
 }
