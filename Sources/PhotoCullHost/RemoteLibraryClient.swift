@@ -508,6 +508,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         let files = try store.spoolFiles(sessionID: id)
         for file in files where file.state == .pending {
             guard let url = spoolFileURL(relPath: file.relPath),
+                  (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
                   (try? SyncHash.hex(fileAt: url.path)) == file.sha256 else {
                 throw RemoteLibraryError.invalidComponent(
                     "\(file.name) is missing or changed on the Mac; ingest the card again")
@@ -618,7 +619,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             guard assets[file.stem] == nil, file.state == .pending,
                   let url = spoolFileURL(relPath: file.relPath),
                   (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
-                  FileManager.default.fileExists(atPath: url.path) else { continue }
+                  (try? SyncHash.stamp(fileAt: url.path)) != nil else { continue }
             assets[file.stem] = LibraryImageAsset(url: url)
         }
         for file in files where assets[file.stem] == nil {
@@ -1563,6 +1564,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                 status: 0, message: "The Home Server is unreachable: \(error.localizedDescription)")
         }
         if reply.status == 304, let entry, let destination = cacheFileURL(relPath: entry.relPath),
+           (try? store.requireRealDirectory(destination.deletingLastPathComponent())) != nil,
            let stamp = try? SyncHash.stamp(fileAt: destination.path) {
             // The bytes on disk are the server's: only the local stamp moved
             // (a copy, a touched mtime), so re-validate the row and keep them.
@@ -1598,6 +1600,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                                                       variant: .original)
         }
         if reply.status == 304, let entry, let destination = cacheFileURL(relPath: entry.relPath),
+           (try? store.requireRealDirectory(destination.deletingLastPathComponent())) != nil,
            let stamp = try? SyncHash.stamp(fileAt: destination.path) {
             try? store.recordCacheEntry(kind: .original, sessionID: sessionID, stem: wanted,
                                         relPath: entry.relPath, size: stamp.size,
