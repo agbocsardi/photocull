@@ -89,46 +89,59 @@ struct SettingsView: View {
         readOnly || app.bulkOperation != nil || !changed || !draft.config.validate().isEmpty
     }
 
+    /// The page the window shows. Follows the library mode, and picking a page
+    /// switches the mode when it can (a Home Server needs a saved address first,
+    /// so its page also holds the setup).
+    @State private var page: LibraryPage = HomeServerSettings.shared.enabled ? .homeServer : .local
+    @ObservedObject private var homeServer = HomeServerSettings.shared
+
+    enum LibraryPage: Hashable { case local, homeServer }
+
     var body: some View {
         VStack(spacing: 0) {
+            // docs/ARCHITECTURE.md §4.3: one mutually exclusive Library choice.
+            // Each mode shows only its own settings, so a Home Server window
+            // cannot edit this Mac's folders, exports, Immich or phone server.
+            Picker("Library", selection: $page) {
+                Text("Local Library").tag(LibraryPage.local)
+                Text("Home Server").tag(LibraryPage.homeServer)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 280)
+            .padding(.top, Metric.elementGap)
+            .disabled(readOnly)
+            .help("Cull this Mac’s own library, or a library on your Home Server.")
             TabView {
-                // Local folders belong to this Mac: a Home Server owns its own,
-                // so the tab keeps its place and stops editing anything.
-                Group {
-                    if app.isHomeServer {
-                        UnavailableTab(title: "Folders", systemImage: "folder",
-                                       note: "The Home Server owns the library folders. "
-                                           + "Switch to this Mac’s library in Home Server to change them.")
-                    } else {
-                        FoldersTab(draft: draft, readOnly: readOnly)
-                    }
+                if page == .local {
+                    FoldersTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Folders", systemImage: "folder") }
+                    FilesTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Files", systemImage: "photo") }
+                    FinalizeTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
+                    RemoteCullPanel(remote: .shared)
+                        .tabItem { Label("Share with phone", systemImage: "iphone") }
+                } else {
+                    HomeServerPanel()
+                        .tabItem { Label("Home Server", systemImage: "server.rack") }
                 }
-                .tabItem { Label("Folders", systemImage: "folder") }
-                FilesTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Files", systemImage: "photo") }
-                FinalizeTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
-                // Home Server mode: the phone talks to the server, so this Mac's
-                // own listener stays off (docs/ARCHITECTURE.md §4.3).
-                Group {
-                    if app.isHomeServer {
-                        UnavailableTab(title: "Cull from phone", systemImage: "iphone",
-                                       note: "The phone connects to your Home Server directly.")
-                    } else {
-                        RemoteCullPanel(remote: .shared)
-                    }
-                }
-                .tabItem { Label("Cull from phone", systemImage: "iphone") }
-                HomeServerPanel()
-                    .tabItem { Label("Home Server", systemImage: "server.rack") }
                 GeneralTab(draft: draft, readOnly: readOnly)
                     .tabItem { Label("General", systemImage: "gearshape") }
             }
             Divider().overlay(Palette.separator)
             footer
         }
-        .frame(width: 560, height: 470)
+        .frame(width: 560, height: 500)
         .background(Palette.window)
+        .onChange(of: page) { _, wanted in
+            let on = wanted == .homeServer
+            if on != homeServer.enabled, !on || homeServer.canSwitch { homeServer.setEnabled(on) }
+        }
+        // A refused swap puts the switch back: the page follows the mode.
+        .onChange(of: homeServer.enabled) { _, on in
+            if on { page = .homeServer } else if homeServer.configured { page = .local }
+        }
     }
 
     /// Problems from the draft, then the shared action row.
@@ -164,27 +177,6 @@ struct SettingsView: View {
 
 // MARK: - Home Server
 
-/// A tab whose content belongs to the other library mode: it stays in place so
-/// the settings window does not reshuffle, and says why it cannot be edited.
-private struct UnavailableTab: View {
-    let title: String
-    let systemImage: String
-    let note: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Metric.elementGap) {
-            Text(title).font(Typo.headline).foregroundStyle(Palette.label)
-            Label(note, systemImage: systemImage)
-                .font(Typo.body)
-                .foregroundStyle(Palette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(Metric.sheetPadding)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-}
-
 /// Local Library vs. Home Server (docs/ARCHITECTURE.md §4.2, §4.3): the server
 /// address and token, the full-res JPG cache cap, the spool and the switch that
 /// decides which library this window culls. The server itself (health probe,
@@ -217,6 +209,8 @@ private struct HomeServerPanel: View {
                     modeSwitch
                     cacheCap
                     spoolSection
+                    // The server's own Immich queue (`/api/immich/*`).
+                    if settings.enabled { ImmichQueueSection() }
                     if settings.configured {
                         Button("Disconnect") {
                             settings.disconnect()
@@ -551,6 +545,7 @@ private struct FinalizeTab: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ImmichSettingsSection(readOnly: readOnly)
+                ImmichQueueSection()
             }
             .padding(Metric.sheetPadding)
             .frame(maxWidth: .infinity, alignment: .leading)

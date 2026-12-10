@@ -130,6 +130,40 @@ public enum ExifReader {
         #endif
     }
 
+    /// The inspector view of a cached `photos.exif_json` summary (image-core's
+    /// snake_case JSON, docs/ARCHITECTURE.md §3.1), formatted like `read(url:)`.
+    /// Nil when the text is not a summary. Lets a Home Server client show the
+    /// original's metadata instead of what survives in a 2048 px preview.
+    public static func info(summaryJSON text: String) -> PhotoInfo? {
+        struct Summary: Decodable {
+            var make: String?, model: String?, lens_model: String?
+            var iso: UInt32?, exposure_time: String?, f_number: Double?
+            var date_time_original: String?, orientation: UInt8?
+            var pixel_width: UInt32?, pixel_height: UInt32?
+        }
+        guard let data = text.data(using: .utf8),
+              let s = try? JSONDecoder().decode(Summary.self, from: data) else { return nil }
+        var info = PhotoInfo()
+        let camera = [s.make, s.model].compactMap { $0?.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        info.camera = camera.isEmpty ? nil : camera
+        info.lens = s.lens_model.flatMap { $0.isEmpty ? nil : $0 }
+        info.iso = s.iso.map(String.init)
+        info.shutter = s.exposure_time.flatMap { $0.isEmpty ? nil : $0 + "s" }
+        info.aperture = s.f_number.flatMap { $0 > 0 ? String(format: "f/%.1f", $0) : nil }
+        if let w = s.pixel_width, let h = s.pixel_height, w > 0, h > 0 {
+            info.pixelWidth = Int(w)
+            info.pixelHeight = Int(h)
+            info.size = "\(w)\u{00D7}\(h)"
+        }
+        // "YYYY-MM-DDTHH:MM:SS[offset]" → "YYYY-MM-DD HH:MM:SS", as `read` shows it.
+        info.dateTimeOriginal = s.date_time_original.map {
+            String($0.prefix(19)).replacingOccurrences(of: "T", with: " ")
+        }
+        if let o = s.orientation, (1...8).contains(o) { info.orientation = Int(o) }
+        return info
+    }
+
     /// EXIF DateTimeOriginal as "YYYY-MM-DD", else file modification date,
     /// else "undated". Used by ingest for date folder naming.
     public static func captureDate(url: URL) -> String {

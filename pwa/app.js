@@ -126,6 +126,7 @@ function cacheElements() {
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'list-parked', 'list-parked-text', 'list-parked-discard',
+    'list-immich', 'list-immich-text', 'list-immich-retry',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
     'cull-notice', 'cull-exif',
     'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
@@ -179,6 +180,7 @@ function wireEvents() {
 
   el.refresh.addEventListener('click', () => loadSessions());
   el.listParkedDiscard.addEventListener('click', () => discardParked());
+  el.listImmichRetry.addEventListener('click', () => retryImmich());
   el.listErrorRetry.addEventListener('click', () => loadSessions());
   el.unpair.addEventListener('click', unpair);
   el.pairForm.addEventListener('submit', (event) => {
@@ -333,6 +335,7 @@ async function loadHealth() {
     el.hostName.title = state.hostName;
     // Only photocull-serve advertises the §8 route; the Mac's API omits it.
     state.canFinalize = Boolean(health && health.finalize === true);
+    renderImmich(health && health.immich);
     updateTopbar();
   } catch (err) {
     if (authGen !== state.authGen) return;
@@ -465,6 +468,28 @@ async function showSessions() {
   stopPoll();
   setView('sessions');
   await loadSessions();
+}
+
+/** Health's `immich` object (present only on a host that uploads): a notice
+ * with Retry while any file failed for good. */
+function renderImmich(immich) {
+  const failed = immich ? num(immich.failed) : 0;
+  el.listImmich.hidden = failed === 0;
+  el.listImmichText.textContent =
+    `${failed} Immich upload${failed === 1 ? '' : 's'} failed on the host.`;
+}
+
+async function retryImmich() {
+  if (!state.api) return;
+  el.listImmichRetry.disabled = true;
+  try {
+    const body = await state.api.retryImmich();
+    renderImmich(body);
+  } catch (err) {
+    el.listImmichText.textContent = `Couldn’t retry: ${err.message}`;
+  } finally {
+    el.listImmichRetry.disabled = false;
+  }
 }
 
 async function loadSessions({ silent = false } = {}) {
@@ -1646,10 +1671,11 @@ function bodyStatus(body) {
 
 /**
  * `GET /api/events` names what changed and nothing more (§3.1), so every event
- * becomes one debounced refetch of the view that shows it. `immich_updated` is
- * ignored: this app has no Immich screen.
+ * becomes one debounced refetch of the view that shows it. `immich_updated`
+ * carries the queue depth itself, so it only updates the failed-upload notice.
  */
 function onLiveEvent(name, data) {
+  if (name === 'immich_updated') return renderImmich(data);
   if (name !== 'session_updated' && name !== 'upload_progress' && name !== 'session_finalized') return;
   const id = typeof data.id === 'string' ? data.id : '';
   if (state.view === 'cull' && state.id && id && id !== state.id) return; // nothing on screen changed

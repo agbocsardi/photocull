@@ -223,7 +223,7 @@ private struct SessionRowView: View {
             Button(isSelected ? "Deselect" : "Select for Multi-Finalize") {
                 app.toggleSelection(row.date)
             }
-            if row.total == 0 {
+            if row.total == 0, !app.isHomeServer {
                 Divider()
                 Button("Remove Empty Sessions…") { app.beginRemoveEmptySessions(date: row.date) }
                     .disabled(!app.canRemoveEmptySessions)

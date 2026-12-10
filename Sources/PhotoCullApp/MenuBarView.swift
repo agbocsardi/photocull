@@ -72,17 +72,20 @@ struct MenuBarView: View {
                 .disabled(app.sessions.isEmpty)
                 .help("Review selected sessions, or all visible sessions, before finalizing")
 
-                MenuBarButton("Check RAW Pairing", icon: "link") {
-                    app.checkPairing()
-                    activate()
-                }
-                .disabled(app.sessions.isEmpty)
-                .help("Check whether JPG files have their matching RAW files")
+                // This Mac's inbox only: a Home Server owns its folders and pairing.
+                if !app.isHomeServer {
+                    MenuBarButton("Check RAW Pairing", icon: "link") {
+                        app.checkPairing()
+                        activate()
+                    }
+                    .disabled(app.sessions.isEmpty)
+                    .help("Check whether JPG files have their matching RAW files")
 
-                MenuBarButton("Reveal Inbox in Finder", icon: "folder") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: app.cfg.paths.inbox))
+                    MenuBarButton("Reveal Inbox in Finder", icon: "folder") {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: app.cfg.paths.inbox))
+                    }
+                    .help("Open the inbox folder in Finder")
                 }
-                .help("Open the inbox folder in Finder")
             }
             .padding(6)
 

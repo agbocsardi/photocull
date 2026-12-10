@@ -77,6 +77,11 @@ export class Api {
     });
   }
 
+  /** Requeue every failed Immich upload (`POST /api/immich/retry`). */
+  retryImmich() {
+    return this.request('/api/immich/retry', { method: 'POST' });
+  }
+
   /**
    * Server-side Finalize (REMOTE-CULL.md §8). Only hosts whose health says
    * `finalize: true` have the route. Returns the finalized session's summary.

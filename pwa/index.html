@@ -60,6 +60,11 @@
       <p id="list-parked-text">Offline edits couldn’t be matched to a session.</p>
       <button id="list-parked-discard" class="mini-btn danger" type="button">Discard</button>
     </div>
+    <!-- §3.1/§5: the host's Immich queue gave up on some files. -->
+    <div id="list-immich" class="notice" hidden>
+      <p id="list-immich-text">Some Immich uploads failed.</p>
+      <button id="list-immich-retry" class="mini-btn" type="button">Retry</button>
+    </div>
     <div id="session-list" class="session-list"></div>
     <p id="session-empty" class="notice subtle" hidden>No sessions in the inbox yet.</p>
   </div>

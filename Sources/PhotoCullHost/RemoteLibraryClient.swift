@@ -236,6 +236,28 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         }
     }
 
+    // MARK: - Immich queue
+
+    /// `GET /api/immich/status`: the host's Immich queue depth and failed rows.
+    /// Nil when the host has no Immich uploader (the route answers 404).
+    public func immichStatus() async throws -> ImmichStatusResponse? {
+        let reply = try await send("GET", path: "/api/immich/status")
+        if reply.status == 404 { return nil }
+        guard reply.status == 200 else {
+            throw Self.remoteError(reply, context: "GET /api/immich/status")
+        }
+        return try JSONDecoder().decode(ImmichStatusResponse.self, from: reply.body)
+    }
+
+    /// `POST /api/immich/retry`: requeue every failed row; answers how many.
+    public func retryImmich() async throws -> Int {
+        let reply = try await send("POST", path: "/api/immich/retry")
+        guard reply.status == 200 else {
+            throw Self.remoteError(reply, context: "POST /api/immich/retry")
+        }
+        return try JSONDecoder().decode(ImmichRetryResponse.self, from: reply.body).requeued
+    }
+
     // MARK: - Sessions
 
     /// The open and recovering sessions the host lists, newest first — plus every
@@ -1578,6 +1600,15 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         let wanted = stem.uppercased()
         if let asset = cachedAsset(kind: .original, sessionID: sessionID, stem: wanted) {
             return asset
+        }
+        // A JPG still in the spool is the original itself (§4.2: warm 1:1 from
+        // the spool), and an unregistered session has nothing on the host yet.
+        if spoolSession(id: sessionID) != nil,
+           let file = try? store.spoolFiles(sessionID: sessionID)
+               .first(where: { $0.stem == wanted && $0.kind == .jpg && $0.state == .pending }),
+           let url = spoolFileURL(relPath: file.relPath),
+           FileManager.default.fileExists(atPath: url.path) {
+            return LibraryImageAsset(url: url, etag: Self.hashTag(file.sha256))
         }
         let entry = try? store.cacheEntry(kind: .original, sessionID: sessionID, stem: wanted)
         let path = "/api/sessions/\(try Self.component(sessionID))/photos/"
