@@ -47,7 +47,7 @@ extension RemoteLibraryClient {
         }
         switch reply.status {
         case 200:
-            deleteFlushed(rows)
+            guard commit({ () -> Void in deleteFlushed(rows) }) != nil else { return .transient }
             do {
                 return .accepted(try JSONDecoder().decode(SessionDetail.self, from: reply.body))
             } catch {
@@ -60,7 +60,7 @@ extension RemoteLibraryClient {
             // The host will never accept these rows (the session is finalizing
             // or gone, or a change is invalid): keeping them would retry for
             // ever, so they are dropped and the caller rolls back.
-            deleteFlushed(rows)
+            commit { deleteFlushed(rows) }
             return .refused(Self.message(reply)
                 ?? "The host refused the change (HTTP \(reply.status)).")
         case 404 where isSpoolSession(sessionID):

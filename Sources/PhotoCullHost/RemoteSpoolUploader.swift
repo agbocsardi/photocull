@@ -56,7 +56,9 @@ extension RemoteLibraryClient {
                     continue
                 }
                 do {
-                    _ = try store.createSpoolSession(id: id, date: date, files: files)
+                    guard try commit({ () throws -> Void in
+                        _ = try store.createSpoolSession(id: id, date: date, files: files)
+                    }) != nil else { throw RemoteLibraryError.stopped }
                 } catch {
                     // No rows means no session: a copy left behind would be an
                     // orphan nothing can list, upload or evict.
@@ -141,11 +143,15 @@ extension RemoteLibraryClient {
             // check stops flagging a file whose timestamp alone changed.
             if let stamp = try? SyncHash.stamp(fileAt: url.path),
                stamp.size != file.size || stamp.mtimeNs != file.mtimeNS {
-                try store.updateSpoolFileStamp(sessionID: id, stem: file.stem, kind: file.kind,
-                                               mtimeNS: stamp.mtimeNs)
+                guard try commit({ () throws -> Void in
+                    try store.updateSpoolFileStamp(sessionID: id, stem: file.stem,
+                                                   kind: file.kind, mtimeNS: stamp.mtimeNs)
+                }) != nil else { throw RemoteLibraryError.stopped }
             }
         }
-        _ = try store.setSpoolError(sessionID: id, error: nil)
+        guard try commit({ () throws -> Void in _ = try store.setSpoolError(sessionID: id, error: nil) }) != nil else {
+            throw RemoteLibraryError.stopped
+        }
         kickUploader()
     }
 
@@ -419,8 +425,9 @@ extension RemoteLibraryClient {
         }
         switch reply.status {
         case 200:
-            guard !isStopped else { return .stopped }
-            _ = try? store.markSessionRegistered(id: session.id)
+            guard commit({ () -> Void in _ = try? store.markSessionRegistered(id: session.id) }) != nil else {
+                return .stopped
+            }
             return .go
         case 410:
             // The host finalized this session (from the phone, while this Mac
@@ -433,7 +440,7 @@ extension RemoteLibraryClient {
             // help, so the session is paused with the host's own words.
             let message = Self.message(reply)
                 ?? "The host refused this session's upload manifest (HTTP \(reply.status))."
-            _ = try? store.setSpoolError(sessionID: session.id, error: message)
+            commit { _ = try? store.setSpoolError(sessionID: session.id, error: message) }
             log("upload: \(session.id) paused: \(message)")
             return .stopped
         default:
@@ -491,9 +498,10 @@ extension RemoteLibraryClient {
                 log("upload: \(session.id)/\(stem): the preview answered HTTP \(reply.status)")
                 continue
             }
-            guard !isStopped else { return .stopped }
-            _ = try? store.markPreviewUploaded(sessionID: session.id, stem: stem)
-            cachePreview(sessionID: session.id, stem: stem, jpeg: jpeg)
+            guard commit({ () -> Void in
+                _ = try? store.markPreviewUploaded(sessionID: session.id, stem: stem)
+                cachePreview(sessionID: session.id, stem: stem, jpeg: jpeg)
+            }) != nil else { return .stopped }
         }
         return .go
     }
@@ -501,8 +509,9 @@ extension RemoteLibraryClient {
     /// Keeps the preview this Mac rendered in the same `cache/previews/` file and
     /// `cache_index` row a downloaded one has, so opening the session never
     /// fetches its own bytes back from the host.
+    /// Call inside `commit`.
     func cachePreview(sessionID: String, stem: String, jpeg: Data) {
-        guard !isStopped, let relPath = try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: stem),
+        guard let relPath = try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: stem),
               let destination = try? writeCacheFile(relPath: relPath, bytes: jpeg) else { return }
         _ = try? record(destination, kind: .preview, sessionID: sessionID, stem: stem,
                         relPath: relPath, bytes: jpeg, etag: "")
@@ -705,40 +714,53 @@ extension RemoteLibraryClient {
     /// JPG into the bounded `cache/originals/` cache (so 1:1 zoom still needs no
     /// request), a RAW deleted outright (it is never displayed).
     func finishUploaded(_ session: RemoteSpoolSession, file: RemoteSpoolFile) -> Bool {
-        // A stopped client leaves the rows as they are: the next one resumes
-        // from the host's state, which already has these bytes.
-        guard !isStopped else { return false }
-        guard (try? store.markFileUploaded(sessionID: session.id, stem: file.stem,
-                                           kind: file.kind)) != nil else { return false }
-        switch file.kind {
-        case .jpg:
-            guard let relPath = try? cacheRelPath(kind: .original, sessionID: session.id,
-                                                 stem: file.stem),
-                  let source = spoolFileURL(relPath: file.relPath),
-                  let destination = cacheFileURL(relPath: relPath),
-                  (try? store.requireRealDirectory(source.deletingLastPathComponent())) != nil
-            else { return false }
-            // A move interrupted after its rename left the file in the cache: the
-            // verified bytes are there, only the row is behind.
-            // The host verified the bytes that were sent; the spool copy must
-            // still be those bytes before it becomes the cached original. A
-            // copy that differs is dropped instead: the cache re-fetches the
-            // host's verified original on demand.
-            if FileManager.default.fileExists(atPath: source.path),
-               (try? SyncHash.hex(fileAt: source.path)) != file.sha256 {
+        // Hashing is slow and stays outside the lifecycle gate; every move,
+        // row update and eviction below runs inside it, after re-checking that
+        // the client was not stopped meanwhile (the next client then resumes
+        // from the host's state, which already has these bytes).
+        guard file.kind == .jpg else {
+            return commit {
+                guard (try? store.markFileUploaded(sessionID: session.id, stem: file.stem,
+                                                   kind: .raw)) != nil else { return false }
+                if let url = spoolFileURL(relPath: file.relPath),
+                   (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .raw)
+                return true
+            } ?? false
+        }
+        guard let relPath = try? cacheRelPath(kind: .original, sessionID: session.id,
+                                             stem: file.stem),
+              let source = spoolFileURL(relPath: file.relPath),
+              let destination = cacheFileURL(relPath: relPath),
+              (try? store.requireRealDirectory(source.deletingLastPathComponent())) != nil
+        else { return false }
+        // The host verified the bytes that were sent; the spool copy must still
+        // be those bytes before it becomes the cached original. With no spool
+        // copy left, an interrupted move may have put it in the cache already:
+        // only bytes that hash to the verified sha256 are adopted. Anything
+        // else is dropped and re-fetched from the host on demand.
+        let sourceExists = FileManager.default.fileExists(atPath: source.path)
+        let sourceMatches = sourceExists && (try? SyncHash.hex(fileAt: source.path)) == file.sha256
+        let destinationDirOK = (try? store.requireRealDirectory(
+            destination.deletingLastPathComponent())) != nil
+        let destinationExists = destinationDirOK
+            && FileManager.default.fileExists(atPath: destination.path)
+        let destinationMatches = !sourceExists && destinationExists
+            && (try? SyncHash.hex(fileAt: destination.path)) == file.sha256
+
+        return commit { () -> Bool in
+            guard (try? store.markFileUploaded(sessionID: session.id, stem: file.stem,
+                                               kind: .jpg)) != nil else { return false }
+            if sourceExists, !sourceMatches {
                 log("upload: \(session.id)/\(file.name): the spool copy no longer matches the "
                     + "verified hash; dropping it, the original will be re-fetched")
                 try? FileManager.default.removeItem(at: source)
                 _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
                 return true
             }
-            // No spool copy left: an interrupted move may have put it in the
-            // cache. Only bytes that hash to the verified sha256 are adopted;
-            // anything else is dropped and re-fetched from the host on demand.
-            if !FileManager.default.fileExists(atPath: source.path),
-               (try? store.requireRealDirectory(destination.deletingLastPathComponent())) != nil,
-               FileManager.default.fileExists(atPath: destination.path),
-               (try? SyncHash.hex(fileAt: destination.path)) != file.sha256 {
+            if !sourceExists, destinationExists, !destinationMatches {
                 log("upload: \(session.id)/\(file.name): the cached copy does not match the "
                     + "verified hash; dropping it, the original will be re-fetched")
                 try? FileManager.default.removeItem(at: destination)
@@ -747,8 +769,7 @@ extension RemoteLibraryClient {
                 _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
                 return true
             }
-            if FileManager.default.fileExists(atPath: source.path)
-                || !FileManager.default.fileExists(atPath: destination.path) {
+            if sourceExists || !destinationExists {
                 do {
                     try store.requireRealDirectory(destination.deletingLastPathComponent(),
                                                    create: true)
@@ -773,14 +794,8 @@ extension RemoteLibraryClient {
             // The display bytes of this photo moved from `spool/` into the
             // cache: the UI holds the old path, so it is told to refetch.
             publish(.sessionChanged(id: session.id, rev: Self.assetsMovedRev))
-        case .raw:
-            if let url = spoolFileURL(relPath: file.relPath),
-               (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil {
-                try? FileManager.default.removeItem(at: url)
-            }
-            _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .raw)
-        }
-        return true
+            return true
+        } ?? false
     }
 
     /// The ETag spelling this client records for bytes it uploaded itself: the
@@ -797,7 +812,7 @@ extension RemoteLibraryClient {
 
     func pause(_ session: RemoteSpoolSession, file: RemoteSpoolFile) -> UploadStep {
         let reason = "\(file.name) changed or went missing on the Mac; re-ingest the card."
-        _ = try? store.setSpoolError(sessionID: session.id, error: reason)
+        commit { _ = try? store.setSpoolError(sessionID: session.id, error: reason) }
         log("upload: \(session.id) paused: \(reason)")
         return .stopped
     }

@@ -43,7 +43,7 @@ extension RemoteLibraryClient {
               let stamp = try? SyncHash.stamp(fileAt: url.path),
               stamp.size == entry.size, stamp.mtimeNs == entry.mtimeNS else { return nil }
         if touch {
-            _ = try? store.touchCacheEntry(kind: kind, sessionID: sessionID, stem: stem)
+            commit { _ = try? store.touchCacheEntry(kind: kind, sessionID: sessionID, stem: stem) }
         }
         return LibraryImageAsset(url: url, etag: entry.etag.isEmpty ? nil : entry.etag)
     }
@@ -121,13 +121,14 @@ extension RemoteLibraryClient {
             throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
                                                       variant: .display)
         }
-        guard !isStopped else { throw RemoteLibraryError.stopped }
         let relPath = try cacheRelPath(kind: .preview, sessionID: sessionID, stem: wanted)
-        let destination = try writeCacheFile(relPath: relPath, bytes: reply.body)
-        guard !isStopped else { throw RemoteLibraryError.stopped }
-        let asset = try record(destination, kind: .preview, sessionID: sessionID, stem: wanted,
-                               relPath: relPath, bytes: reply.body, etag: reply.eTag ?? "")
-        if evict { evictPreviews(keeping: [relPath]) }
+        guard let asset = try commit({ () throws -> LibraryImageAsset in
+            let destination = try writeCacheFile(relPath: relPath, bytes: reply.body)
+            let asset = try record(destination, kind: .preview, sessionID: sessionID, stem: wanted,
+                                   relPath: relPath, bytes: reply.body, etag: reply.eTag ?? "")
+            if evict { evictPreviews(keeping: [relPath]) }
+            return asset
+        }) else { throw RemoteLibraryError.stopped }
         return asset
     }
 
@@ -160,12 +161,14 @@ extension RemoteLibraryClient {
                 throw RemoteLibraryError.hashMismatch(sessionID: sessionID, stem: stem)
             }
         }
-        guard !isStopped else { throw RemoteLibraryError.stopped }
         let relPath = try cacheRelPath(kind: .original, sessionID: sessionID, stem: wanted)
-        let destination = try writeCacheFile(relPath: relPath, bytes: bytes)
-        let asset = try record(destination, kind: .original, sessionID: sessionID, stem: wanted,
-                               relPath: relPath, bytes: bytes, etag: etag)
-        evictOriginals(keeping: [relPath])
+        guard let asset = try commit({ () throws -> LibraryImageAsset in
+            let destination = try writeCacheFile(relPath: relPath, bytes: bytes)
+            let asset = try record(destination, kind: .original, sessionID: sessionID,
+                                   stem: wanted, relPath: relPath, bytes: bytes, etag: etag)
+            evictOriginals(keeping: [relPath])
+            return asset
+        }) else { throw RemoteLibraryError.stopped }
         return asset
     }
 
@@ -184,14 +187,19 @@ extension RemoteLibraryClient {
            (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
            (try? SyncHash.hex(fileAt: url.path)) == entry.sha256,
            let stamp = try? SyncHash.stamp(fileAt: url.path) {
-            try? store.recordCacheEntry(kind: kind, sessionID: sessionID, stem: stem,
-                                        relPath: entry.relPath, size: stamp.size,
-                                        mtimeNS: stamp.mtimeNs, sha256: entry.sha256,
-                                        etag: entry.etag)
+            commit {
+                try? store.recordCacheEntry(kind: kind, sessionID: sessionID, stem: stem,
+                                            relPath: entry.relPath, size: stamp.size,
+                                            mtimeNS: stamp.mtimeNs, sha256: entry.sha256,
+                                            etag: entry.etag)
+            }
             return LibraryImageAsset(url: url, etag: entry.etag.isEmpty ? nil : entry.etag)
         }
-        if let path = try? store.removeCacheEntry(kind: kind, sessionID: sessionID, stem: stem) {
-            removeCacheFile(relPath: path)
+        commit {
+            if let path = try? store.removeCacheEntry(kind: kind, sessionID: sessionID,
+                                                      stem: stem) {
+                removeCacheFile(relPath: path)
+            }
         }
         return nil
     }
@@ -250,9 +258,10 @@ extension RemoteLibraryClient {
             }
         }
         // One LRU pass per load, never removing a preview it hands out.
-        evictPreviews(keeping: Set(assets.keys.compactMap {
+        let keeping = Set(assets.keys.compactMap {
             try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: $0)
-        }))
+        })
+        commit { evictPreviews(keeping: keeping) }
         return assets
     }
 }

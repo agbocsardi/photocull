@@ -160,6 +160,12 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     var readers: [UUID: (task: Task<Void, Never>, relay: ChangeRelay)] = [:]
     /// Set once by `stop()`: nothing new is started afterwards.
     var stopped = false
+    /// The lifecycle gate: `stop()` sets `stopped` holding it, and every
+    /// mutation of `client.db`, the spool or the caches that follows an await
+    /// runs inside it via `commit`. So once `stop()` returns, a retired client
+    /// changes nothing the replacement client shares. Never held across an
+    /// await; commits never nest (the primitives they call are ungated).
+    let lifecycleLock = NSLock()
     /// Whether `checkHealth()` passed since the last connection failure.
     var healthVerified = false
     /// Whether the SSE reader has had a successful connect yet, so only a
@@ -231,6 +237,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// invalidated — which is also what releases its delegate. Rows already in
     /// `client.db` stay; the next client picks them up.
     public func stop() {
+        // Taking the gate waits for an in-progress commit to finish.
+        lifecycleLock.lock()
         let (tasks, relays): ([Task<Void, Never>], [ChangeRelay]) = withStateLock {
             stopped = true
             let tasks = [uploaderTask, retryTask, flushTask].compactMap { $0 }
@@ -242,6 +250,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             flushTask = nil
             return (tasks, relays)
         }
+        lifecycleLock.unlock()
         for task in tasks { task.cancel() }
         for relay in relays { relay.finish() }
         uploadSignal.stop()
@@ -252,6 +261,16 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     }
 
     var isStopped: Bool { withStateLock { stopped } }
+
+    /// Runs one synchronous mutation inside the lifecycle gate, or nothing
+    /// (nil) when the client is stopped. Hashing and network stay outside.
+    @discardableResult
+    func commit<T>(_ body: () throws -> T) rethrows -> T? {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard !isStopped else { return nil }
+        return try body()
+    }
 
     /// The `rev` a client-made `sessionChanged` carries when only local asset
     /// paths moved (a spool JPG moved into the cache): above any host `rev`,
@@ -268,10 +287,12 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// a `session_finalized` event does — its caches and spool copy go, and the
     /// UI hears it. Never inferred from a session merely missing from a list.
     func sessionGone(_ id: String) {
-        guard !isStopped else { return }
-        log("session \(id) is finalized on the host; dropping its local copy")
-        purgeSessionCaches(sessionID: id)
-        dropSpool(sessionID: id)
+        let dropped: Void? = commit { () -> Void in
+            log("session \(id) is finalized on the host; dropping its local copy")
+            purgeSessionCaches(sessionID: id)
+            dropSpool(sessionID: id)
+        }
+        guard dropped != nil else { return }
         publish(.sessionFinalized(id: id))
     }
 
@@ -692,8 +713,10 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
 
         // 4. Derived data only: the archive is the keepers' only copy, so the
         // caches and the spool copy of a session the host no longer has must go.
-        purgeSessionCaches(sessionID: sessionID)
-        dropSpool(sessionID: sessionID)
+        commit {
+            purgeSessionCaches(sessionID: sessionID)
+            dropSpool(sessionID: sessionID)
+        }
 
         var finalized = record
         finalized.status = LibrarySessionStatus(rawValue: summary.status) ?? .finalized

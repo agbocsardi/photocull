@@ -188,8 +188,10 @@ extension RemoteLibraryClient {
                   let id = body.id else { return }
             // The host no longer serves its photos: drop what is cached for it
             // and the spool copy, whose rejected RAWs were the only bytes left.
-            purgeSessionCaches(sessionID: id)
-            dropSpool(sessionID: id)
+            guard commit({ () -> Void in
+                purgeSessionCaches(sessionID: id)
+                dropSpool(sessionID: id)
+            }) != nil else { return }
             continuation.push(.sessionFinalized(id: id))
         case "upload_progress":
             guard let body = try? JSONDecoder().decode(EventBody.self, from: payload),
