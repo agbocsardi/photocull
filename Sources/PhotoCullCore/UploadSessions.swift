@@ -517,7 +517,9 @@ public enum LibraryUploads {
                     guard directoryFlock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
                     _ = unlinkat(staging.fd, part, 0)
                     _ = unlinkat(staging.fd, lockName, 0)
-                } else {
+                } else if errno == ENOENT {
+                    // No lock file: no writer can hold it. Any other open
+                    // error is uncertain, so the `.part` stays.
                     _ = unlinkat(staging.fd, part, 0)
                 }
             }
