@@ -256,6 +256,8 @@ enum HomeServerWiring {
             do {
                 let client = try remoteClient(server: server, token: token, cfg: app.cfg,
                                               originalsCapBytes: settings.cacheBytes)
+                // A throwaway probe: it must not linger with a live URLSession.
+                defer { client.stop() }
                 try await client.checkHealth()
                 return HomeServerProbe(ok: true,
                                        message: "The Home Server answered and serves API 2.")

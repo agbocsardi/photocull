@@ -598,6 +598,14 @@ final class AppState: ObservableObject {
     /// has already built the client, so a refused root leaves the window and the
     /// config on disk alone.
     private func swapClient(to next: LibraryClient, cfg applied: PCConfig) {
+        // The retired client's background work (a Home Server uploader, outbox
+        // retry, event stream) ends once the writes queued against it landed.
+        if let retired = client {
+            Task {
+                await flushPendingWrites(timeout: nil)
+                retired.stop()
+            }
+        }
         client = next
         clearActiveSession()
         imageLoader.invalidate()
@@ -727,7 +735,10 @@ final class AppState: ObservableObject {
         openSessionID = snapshot.session.id
         openRev = snapshot.session.rev
         let rebuilt = Self.displayPairs(snapshot)
-        if fresh || rebuilt.map(\.stem) != pairs.map(\.stem) {
+        // Compared by URL as well as stem: a Home Server photo's bytes move
+        // (spool → cache) without the photo set changing, and the old path is
+        // gone. The cursor below follows the viewed stem either way.
+        if fresh || rebuilt != pairs {
             pairs = rebuilt
         }
         if let viewed, let i = pairs.firstIndex(where: { $0.stem == viewed }) {
@@ -769,9 +780,11 @@ final class AppState: ObservableObject {
             guard let asset = snapshot.assets[photo.stem] else { return nil }
             let folder = asset.url.deletingLastPathComponent()
             var raw: URL?
-            if let jpgName = photo.jpgName, photo.jpgState == .complete,
-               asset.url.lastPathComponent == jpgName,
-               let rawName = photo.rawName, photo.rawState == .complete {
+            // The display source is the JPG (or a Home Server preview of it)
+            // whenever it is not the RAW file itself.
+            if photo.jpgName != nil, photo.jpgState == .complete,
+               let rawName = photo.rawName, photo.rawState == .complete,
+               asset.url.lastPathComponent != rawName {
                 raw = folder.appendingPathComponent(rawName)
             }
             return FilePair(stem: photo.stem, jpg: asset.url, raw: raw)

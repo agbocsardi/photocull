@@ -302,6 +302,16 @@ public protocol LibraryClient: Sendable {
     /// The live change stream. Each call is its own subscription; the stream
     /// ends when the caller stops iterating.
     func changes() -> AsyncStream<LibraryChange>
+
+    /// Ends this client's background work for good: the app calls it on the
+    /// client it swaps out, so a retired client never keeps sending, uploading
+    /// or streaming against state the new one now owns. Idempotent. A client
+    /// with no background work of its own needs nothing (the default).
+    func stop()
+}
+
+extension LibraryClient {
+    public func stop() {}
 }
 
 // MARK: - Change relay
