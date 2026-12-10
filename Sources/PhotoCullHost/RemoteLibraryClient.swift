@@ -131,6 +131,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     public let store: RemoteClientStore
 
     private let originalsCapBytes: Int64
+    private let previewsCapBytes: Int64
     private let log: @Sendable (String) -> Void
     private let session: URLSession
 
@@ -146,6 +147,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// Set by `kickUploader()`; cleared when the uploader starts a pass, so a kick
     /// that arrives mid-pass starts another one instead of being lost.
     private var uploadKick = false
+    /// Whether `checkHealth()` passed since the last connection failure.
+    private var healthVerified = false
     /// Whether the SSE reader has had a successful connect yet, so only a
     /// *re*connect says "refetch everything" (the bus has no replay).
     private var sawEventConnect = false
@@ -171,6 +174,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     ///   - store: the mode-scoped client database and cache root.
     ///   - originalsCapBytes: the LRU budget of `cache/originals/` (2 GiB by
     ///     default, as §4.2 documents).
+    ///   - previewsCapBytes: the LRU budget of `cache/previews/` (2 GiB by
+    ///     default, §4.2's "generous cap").
     ///   - log: where a retry that cannot make progress (and every reconnect)
     ///     is reported. Never a UI path.
     /// - Throws: `RemoteLibraryError.fixtureUnsupported` in fixture mode, and
@@ -179,6 +184,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     public init(server: String, token: String, mode: LibraryMode,
                 configuration: PCConfig, store: RemoteClientStore,
                 originalsCapBytes: Int64 = 2 << 30,
+                previewsCapBytes: Int64 = 2 << 30,
                 log: @escaping @Sendable (String) -> Void = { _ in }) throws {
         guard mode != .fixture else { throw RemoteLibraryError.fixtureUnsupported }
         guard let origin = WireValidation.serverOrigin(server, mode: mode) else {
@@ -191,6 +197,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         self.origin = origin
         self.store = store
         self.originalsCapBytes = max(0, originalsCapBytes)
+        self.previewsCapBytes = max(0, previewsCapBytes)
         self.log = log
         let sessionConfig = URLSessionConfiguration.ephemeral
         // One request is one small answer or one JPEG: a stalled request is
@@ -212,9 +219,11 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// `GET /api/health`, checked before the client is used as a library: a
     /// host that does not serve API v2 or belongs to another mode would answer
     /// every later request in a way this client would misread (a DEV Mac
-    /// culling a REAL library).
+    /// culling a REAL library). Settings' "Save & Test" calls it directly; every
+    /// other request goes through `requireHealth()`, so nothing is read, sent,
+    /// uploaded or finalized against a host that has not passed it.
     public func checkHealth() async throws {
-        let reply = try await send("GET", path: "/api/health")
+        let reply = try await sendUnchecked("GET", path: "/api/health")
         guard reply.status == 200 else { throw Self.remoteError(reply, context: "GET /api/health") }
         let health: HealthResponse
         do {
@@ -235,6 +244,25 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             throw RemoteLibraryError.healthMismatch(
                 "Library mode mismatch: the server is \(health.mode); no photos were sent.")
         }
+        withStateLock { healthVerified = true }
+    }
+
+    /// The runtime gate behind every API request: one `checkHealth()` per
+    /// connection. A transport failure or a dropped event stream forgets the
+    /// verdict, because whatever answers next at this origin may be another
+    /// host; a mismatch is logged and thrown, never sent past.
+    private func requireHealth() async throws {
+        if withStateLock({ healthVerified }) { return }
+        do {
+            try await checkHealth()
+        } catch let error as RemoteLibraryError {
+            if case .healthMismatch = error { log("health: \(error.localizedDescription)") }
+            throw error
+        }
+    }
+
+    private func forgetHealth() {
+        withStateLock { healthVerified = false }
     }
 
     // MARK: - Sessions
@@ -308,9 +336,26 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         }
         remember(detail)
         var snapshot = overlay(Self.snapshot(from: detail))
-        snapshot.assets = await previewAssets(sessionID: id, stems: snapshot.photos.map(\.stem),
-                                              cachedOnly: false)
+        snapshot.assets = await sessionAssets(sessionID: id, stems: snapshot.photos.map(\.stem),
+                                              spool: spool, cachedOnly: false)
         return snapshot
+    }
+
+    /// The display assets of a session the host describes. A spool session's
+    /// bytes on this Mac come first — the host answers `404` for a preview it
+    /// has not received yet, so a declared shoot would otherwise go blank
+    /// mid-upload — and only the stems the spool no longer covers are asked of
+    /// the preview cache (and, unless `cachedOnly`, the host).
+    private func sessionAssets(sessionID: String, stems: [String], spool: RemoteSpoolSession?,
+                               cachedOnly: Bool) async -> [String: LibraryImageAsset] {
+        var local: [String: LibraryImageAsset] = [:]
+        if let spool, let files = try? store.spoolFiles(sessionID: spool.id) {
+            local = spoolAssets(sessionID: sessionID, files: files)
+        }
+        let remaining = stems.filter { local[$0] == nil }
+        let fetched = await previewAssets(sessionID: sessionID, stems: remaining,
+                                          cachedOnly: cachedOnly)
+        return local.merging(fetched) { spoolAsset, _ in spoolAsset }
     }
 
     // MARK: - Changes
@@ -336,21 +381,23 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // change: the queue is durable, the answer is the spool snapshot with it
         // laid over, and the uploader flushes it after the declaration (which is
         // what makes an offline reject skip its RAW).
-        if let spool = spoolSession(id: sessionID), !spool.registered {
+        let spool = spoolSession(id: sessionID)
+        if let spool, !spool.registered {
             return try spoolSnapshot(spool)
         }
         guard let rows = try? store.pendingChanges(sessionID: sessionID), !rows.isEmpty else {
             // Nothing to send: the enqueued change lost to a newer queued one.
             if let cached = cachedSnapshot(id: sessionID) { return overlay(cached) }
+            if let spool { return try spoolSnapshot(spool) }
             throw RemoteLibraryError.offline(sessionID: sessionID)
         }
         switch await flush(rows: rows, sessionID: sessionID) {
         case let .accepted(detail):
             remember(detail)
             var snapshot = overlay(Self.snapshot(from: detail))
-            snapshot.assets = await previewAssets(sessionID: sessionID,
+            snapshot.assets = await sessionAssets(sessionID: sessionID,
                                                   stems: snapshot.photos.map(\.stem),
-                                                  cachedOnly: true)
+                                                  spool: spool, cachedOnly: true)
             return snapshot
         case let .refused(message):
             // The rows are already deleted — the host will never accept them —
@@ -362,11 +409,12 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             scheduleOutboxRetry()
             if let cached = cachedSnapshot(id: sessionID) {
                 var snapshot = overlay(cached)
-                snapshot.assets = await previewAssets(sessionID: sessionID,
+                snapshot.assets = await sessionAssets(sessionID: sessionID,
                                                       stems: snapshot.photos.map(\.stem),
-                                                      cachedOnly: true)
+                                                      spool: spool, cachedOnly: true)
                 return snapshot
             }
+            if let spool { return try spoolSnapshot(spool) }
             throw RemoteLibraryError.offline(sessionID: sessionID)
         }
     }
@@ -376,10 +424,21 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// `.display` is the server's 2048 px preview in `cache/previews/`;
     /// `.original` is the verified full-res JPG in `cache/originals/`, which is
     /// an LRU cache with a byte budget. A cached file whose size/mtime still
-    /// match its index row is a hit: no request at all. A recorded ETag is sent
-    /// as `If-None-Match`, so a re-fetch of unchanged bytes is a `304`.
+    /// match its index row is a hit: no request at all. One whose stamp moved is
+    /// hashed against the row: the same bytes stay a hit, anything else is
+    /// dropped and fetched again in full.
     public func image(sessionID: String, stem: String,
                       variant: LibraryImageVariant) async throws -> LibraryImageAsset {
+        // A spool photo's bytes are on this Mac until the host has verified
+        // them; the host may not have a preview or original to serve yet.
+        if spoolSession(id: sessionID) != nil,
+           let files = try? store.spoolFiles(sessionID: sessionID) {
+            let wanted = stem.uppercased()
+            let mine = files.filter { $0.stem == wanted && (variant == .display || $0.kind == .jpg) }
+            if let asset = spoolAssets(sessionID: sessionID, files: mine)[wanted] {
+                return asset
+            }
+        }
         switch variant {
         case .display:
             return try await displayAsset(sessionID: sessionID, stem: stem)
@@ -894,6 +953,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
               let destination = try? writeCacheFile(relPath: relPath, bytes: jpeg) else { return }
         _ = try? record(destination, kind: .preview, sessionID: sessionID, stem: stem,
                         relPath: relPath, bytes: jpeg, etag: "")
+        evictPreviews()
     }
 
     /// Uploads one kind of a session's files, one at a time, oldest row first.
@@ -1551,28 +1611,18 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
 
     private func displayAsset(sessionID: String, stem: String) async throws -> LibraryImageAsset {
         let wanted = stem.uppercased()
-        if let asset = cachedAsset(kind: .preview, sessionID: sessionID, stem: wanted) {
+        if let asset = cachedAsset(kind: .preview, sessionID: sessionID, stem: wanted)
+            ?? revalidatedAsset(kind: .preview, sessionID: sessionID, stem: wanted) {
             return asset
         }
-        let entry = try? store.cacheEntry(kind: .preview, sessionID: sessionID, stem: wanted)
         let path = "/api/sessions/\(try Self.component(sessionID))/photos/"
             + "\(try Self.component(wanted))/preview"
         let reply: HTTPReply
         do {
-            reply = try await send("GET", path: path, ifNoneMatch: entry?.etag)
+            reply = try await send("GET", path: path)
         } catch {
             throw RemoteLibraryError.serverError(
                 status: 0, message: "The Home Server is unreachable: \(error.localizedDescription)")
-        }
-        if reply.status == 304, let entry, let destination = cacheFileURL(relPath: entry.relPath),
-           let stamp = try? SyncHash.stamp(fileAt: destination.path) {
-            // The bytes on disk are the server's: only the local stamp moved
-            // (a copy, a touched mtime), so re-validate the row and keep them.
-            try? store.recordCacheEntry(kind: .preview, sessionID: sessionID, stem: wanted,
-                                        relPath: entry.relPath, size: stamp.size,
-                                        mtimeNS: stamp.mtimeNs, sha256: entry.sha256,
-                                        etag: entry.etag)
-            return LibraryImageAsset(url: destination, etag: entry.etag.isEmpty ? nil : entry.etag)
         }
         guard reply.status == 200 else {
             throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
@@ -1580,32 +1630,26 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         }
         let relPath = try cacheRelPath(kind: .preview, sessionID: sessionID, stem: wanted)
         let destination = try writeCacheFile(relPath: relPath, bytes: reply.body)
-        return try record(destination, kind: .preview, sessionID: sessionID, stem: wanted,
-                          relPath: relPath, bytes: reply.body, etag: reply.eTag ?? "")
+        let asset = try record(destination, kind: .preview, sessionID: sessionID, stem: wanted,
+                               relPath: relPath, bytes: reply.body, etag: reply.eTag ?? "")
+        evictPreviews()
+        return asset
     }
 
     private func originalAsset(sessionID: String, stem: String) async throws -> LibraryImageAsset {
         let wanted = stem.uppercased()
-        if let asset = cachedAsset(kind: .original, sessionID: sessionID, stem: wanted) {
+        if let asset = cachedAsset(kind: .original, sessionID: sessionID, stem: wanted)
+            ?? revalidatedAsset(kind: .original, sessionID: sessionID, stem: wanted) {
             return asset
         }
-        let entry = try? store.cacheEntry(kind: .original, sessionID: sessionID, stem: wanted)
         let path = "/api/sessions/\(try Self.component(sessionID))/photos/"
             + "\(try Self.component(wanted))/original"
         let reply: HTTPReply
         do {
-            reply = try await send("GET", path: path, ifNoneMatch: entry?.etag)
+            reply = try await send("GET", path: path)
         } catch {
             throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
                                                       variant: .original)
-        }
-        if reply.status == 304, let entry, let destination = cacheFileURL(relPath: entry.relPath),
-           let stamp = try? SyncHash.stamp(fileAt: destination.path) {
-            try? store.recordCacheEntry(kind: .original, sessionID: sessionID, stem: wanted,
-                                        relPath: entry.relPath, size: stamp.size,
-                                        mtimeNS: stamp.mtimeNs, sha256: entry.sha256,
-                                        etag: entry.etag)
-            return LibraryImageAsset(url: destination, etag: entry.etag.isEmpty ? nil : entry.etag)
         }
         guard reply.status == 200 else {
             throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
@@ -1629,8 +1673,43 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         return asset
     }
 
+    /// A cache row whose file's `(size, mtime)` no longer match: the bytes are
+    /// hashed against the row's `sha256`. Same bytes (a copy, a touched mtime)
+    /// re-stamp the row and stay a hit with no request. Anything else — the
+    /// file deleted, or its bytes changed — drops the row and the file, so the
+    /// caller fetches a clean copy without `If-None-Match`: a `304` would vouch
+    /// for bytes this Mac no longer has.
+    private func revalidatedAsset(kind: RemoteCacheKind, sessionID: String,
+                                  stem: String) -> LibraryImageAsset? {
+        guard let entry = try? store.cacheEntry(kind: kind, sessionID: sessionID, stem: stem) else {
+            return nil
+        }
+        if let url = cacheFileURL(relPath: entry.relPath), !entry.sha256.isEmpty,
+           (try? SyncHash.hex(fileAt: url.path)) == entry.sha256,
+           let stamp = try? SyncHash.stamp(fileAt: url.path) {
+            try? store.recordCacheEntry(kind: kind, sessionID: sessionID, stem: stem,
+                                        relPath: entry.relPath, size: stamp.size,
+                                        mtimeNS: stamp.mtimeNs, sha256: entry.sha256,
+                                        etag: entry.etag)
+            return LibraryImageAsset(url: url, etag: entry.etag.isEmpty ? nil : entry.etag)
+        }
+        if let path = try? store.removeCacheEntry(kind: kind, sessionID: sessionID, stem: stem) {
+            removeCacheFile(relPath: path)
+        }
+        return nil
+    }
+
     private func evictOriginals() {
         guard let evicted = try? store.evictLRU(kind: .original, maxBytes: originalsCapBytes) else {
+            return
+        }
+        for path in evicted { removeCacheFile(relPath: path) }
+    }
+
+    /// `cache/previews/` has its own, generous budget (§4.2): every open
+    /// session's previews fit, and only shoots nobody looked at age out.
+    private func evictPreviews() {
+        guard let evicted = try? store.evictLRU(kind: .preview, maxBytes: previewsCapBytes) else {
             return
         }
         for path in evicted { removeCacheFile(relPath: path) }
@@ -1951,6 +2030,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// Reads one connection until it ends: `true` once the host answered with a
     /// stream (however it ended), throws when no stream was had at all.
     private func streamEvents(into continuation: ChangeRelay) async throws -> Bool {
+        try await requireHealth()
+        // However this connection ends, the next one re-checks the host.
+        defer { forgetHealth() }
         var request = URLRequest(url: try Self.url(path: "/api/events", origin: origin))
         request.httpMethod = "GET"
         let (bytes, response) = try await session.bytes(for: request)
@@ -2077,15 +2159,24 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         var eTag: String?
     }
 
-    private func send(_ method: String, path: String, body: Data? = nil,
-                      ifNoneMatch: String? = nil) async throws -> HTTPReply {
+    private func send(_ method: String, path: String, body: Data? = nil) async throws -> HTTPReply {
+        try await requireHealth()
+        return try await sendUnchecked(method, path: path, body: body)
+    }
+
+    private func sendUnchecked(_ method: String, path: String,
+                               body: Data? = nil) async throws -> HTTPReply {
         var request = URLRequest(url: try Self.url(path: path, origin: origin))
         request.httpMethod = method
         request.httpBody = body
-        if let ifNoneMatch, !ifNoneMatch.isEmpty {
-            request.setValue(Self.quotedETag(ifNoneMatch), forHTTPHeaderField: "If-None-Match")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            forgetHealth()
+            throw error
         }
-        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw RemoteLibraryError.serverError(status: 0, message: "the response is not HTTP")
         }
@@ -2113,8 +2204,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                      message: message(reply) ?? "\(context) answered HTTP \(reply.status).")
     }
 
-    /// Strips a weak marker and quotes so the stored ETag and the one a request
-    /// sends are the same spelling.
+    /// Strips a weak marker and quotes so a stored ETag has one spelling.
     private static func normalizedETag(_ value: String) -> String {
         var tag = value.trimmingCharacters(in: .whitespaces)
         if tag.hasPrefix("W/") {
@@ -2125,10 +2215,6 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             tag = String(tag.dropFirst().dropLast())
         }
         return tag
-    }
-
-    private static func quotedETag(_ value: String) -> String {
-        "\"\(normalizedETag(value))\""
     }
 
     /// A session id or stem used as one cache path component: a plain, single
