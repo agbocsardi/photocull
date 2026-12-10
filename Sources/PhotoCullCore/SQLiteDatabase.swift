@@ -76,6 +76,13 @@ public final class SQLiteDatabase {
         try SQLiteDatabase(path: path, flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX)
     }
 
+    /// Opens (creating if needed) `path`, refusing it when any component of
+    /// the path is a symlink (`SQLITE_OPEN_NOFOLLOW`); pass a canonical path.
+    public static func openNoFollow(path: String) throws -> SQLiteDatabase {
+        try SQLiteDatabase(path: path, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+            | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW)
+    }
+
     public init(path: String, flags: Int32) throws {
         var db: OpaquePointer?
         let rc = sqlite3_open_v2(path, &db, flags, nil)

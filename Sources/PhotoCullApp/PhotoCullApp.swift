@@ -297,7 +297,7 @@ enum HomeServerWiring {
         if let store {
             database = store
         } else {
-            database = try RemoteClientStore(root: root)
+            database = try RemoteClientStore(root: root, mode: LibraryMode.current)
             store = database
         }
         return try RemoteLibraryClient(

@@ -205,11 +205,15 @@ public enum LibraryMode: Equatable, Sendable {
 
     /// Canonical containment of `path` in `root`, for an existing or not-yet
     /// existing path: realpath resolves only what exists, so containment is
-    /// judged from the deepest existing ancestor.
+    /// judged from the deepest existing ancestor. The missing suffix is never
+    /// resolved, so it may not contain `..` (or `.`): `<root>/missing/../../x`
+    /// would otherwise be judged by `<root>` while the kernel opens `x`.
     private static func contains(_ path: String, root: String) -> Bool {
         var candidate = PCConfig.expandHome(path)
         var resolved = canonical(candidate)
         while resolved == nil {
+            let name = (candidate as NSString).lastPathComponent
+            guard name != "..", name != "." else { return false }
             let parent = (candidate as NSString).deletingLastPathComponent
             guard parent != candidate else { return false }
             candidate = parent
@@ -237,6 +241,15 @@ public enum LibraryMode: Equatable, Sendable {
     /// symlink planted there could otherwise route dev reads/writes — or the
     /// regeneration of a bad dev config — into real data. Dev builds only.
     public static func requireSafeDevRoot() {
+        // Judge overlap before anything is created: `createDirectory` follows a
+        // symlinked ancestor, so a check after it would come too late. Both
+        // sides are spelled from their deepest existing ancestor, so legitimate
+        // aliases (/var vs /private/var, a relocated ~/Library/Caches) resolve
+        // the same way and pass. Re-checked once the folders exist.
+        func requireNoOverlap() {
+            precondition(!mayOverlapRealData(devRoot), "PhotoCull dev root overlaps real data: \(devRoot)")
+        }
+        requireNoOverlap()
         let fm = FileManager.default
         for dir in [devRoot, devRoot + "/config"] {
             if !fm.fileExists(atPath: dir) { try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true) }
@@ -245,8 +258,9 @@ public enum LibraryMode: Equatable, Sendable {
                          "PhotoCull dev root is not a real directory: \(dir)")
         }
         // Refuse symlinked data subfolders under the dev root so a planted link
-        // cannot redirect DEV Finalize/Ingest into real data.
-        for sub in ["inbox", "archive", "dump", "export"] {
+        // cannot redirect DEV Finalize/Ingest, the store (`.photocull/state.db`)
+        // or the trash into real data.
+        for sub in ["inbox", "archive", "dump", "export", ".photocull", "trash"] {
             var st = stat()
             let path = devRoot + "/" + sub
             if lstat(path, &st) == 0 {
@@ -258,12 +272,53 @@ public enum LibraryMode: Equatable, Sendable {
         if lstat(devRoot + "/config/config.toml", &st) == 0 {
             precondition(st.st_mode & S_IFMT == S_IFREG, "PhotoCull dev config is not a regular file")
         }
-        let root = canonical(devRoot) ?? devRoot
-        for real in ["Pictures/PhotoCull", ".config/photocull"] {
-            if let r = canonical(NSHomeDirectory() + "/" + real) {
-                precondition(root != r && !root.hasPrefix(r + "/") && !r.hasPrefix(root + "/"),
-                             "PhotoCull dev root overlaps real data: \(root)")
+        requireNoOverlap()
+    }
+
+    /// Whether `path`, once created, could land in (or contain) the real
+    /// library or config. Judged before anything is created, from each side's
+    /// `resolvedSpelling`; fails closed (true) when either side cannot be
+    /// resolved, and compares case-insensitively (APFS default), which can
+    /// only refuse more.
+    public static func mayOverlapRealData(_ path: String) -> Bool {
+        guard let mine = resolvedSpelling(path)?.lowercased() else { return true }
+        return realDataRoots().contains { real in
+            guard let r = resolvedSpelling(real)?.lowercased() else { return true }
+            return mine == r || mine.hasPrefix(r + "/") || r.hasPrefix(mine + "/")
+        }
+    }
+
+    /// Where `path` lands once created: realpath of its deepest existing
+    /// ancestor plus the missing suffix. A dangling symlink on the way is
+    /// followed by hand (creating through it lands at its target). Nil when
+    /// that cannot be judged: a missing suffix with `.` or `..`, a link loop,
+    /// or an entry that exists but neither resolves nor is a readable link.
+    static func resolvedSpelling(_ path: String, hops: Int = 0) -> String? {
+        guard hops < 32 else { return nil }
+        var candidate = PCConfig.expandHome(path)
+        var suffix: [String] = []
+        func appendingSuffix(_ base: String) -> String {
+            suffix.reversed().reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+        }
+        while true {
+            if let base = canonical(candidate) { return appendingSuffix(base) }
+            var st = stat()
+            if lstat(candidate, &st) == 0 {
+                guard st.st_mode & S_IFMT == S_IFLNK,
+                      let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate)
+                else { return nil }
+                let parent = (candidate as NSString).deletingLastPathComponent
+                let next = target.hasPrefix("/") ? target : parent + "/" + target
+                return resolvedSpelling(appendingSuffix(next), hops: hops + 1)
             }
+            // Only a missing entry is a suffix to append; any other failure
+            // (EACCES, ELOOP, ...) cannot be judged.
+            guard errno == ENOENT || errno == ENOTDIR else { return nil }
+            let name = (candidate as NSString).lastPathComponent
+            let parent = (candidate as NSString).deletingLastPathComponent
+            guard name != "..", name != ".", parent != candidate else { return nil }
+            suffix.append(name)
+            candidate = parent
         }
     }
 

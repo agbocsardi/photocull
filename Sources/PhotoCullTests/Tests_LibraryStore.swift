@@ -731,4 +731,29 @@ func suiteLibraryStore() throws {
         }
         check(tooNew, "a database from a newer schema is refused")
     }
+
+    // A symlinked `.photocull` or `state.db` is refused: the mode gate judges
+    // the root, so the store must not follow a link planted beneath it.
+    do {
+        let fm = FileManager.default
+        let outside = try tempStoreRoot("symlink-target")
+        defer { try? fm.removeItem(at: outside) }
+        let linkedDir = try tempStoreRoot("symlinked-state-dir")
+        defer { try? fm.removeItem(at: linkedDir) }
+        try fm.createSymbolicLink(at: linkedDir.appendingPathComponent(".photocull"),
+                                  withDestinationURL: outside)
+        check((try? LibraryStore(root: linkedDir)) == nil, "a symlinked .photocull is refused")
+        check(!fm.fileExists(atPath: outside.appendingPathComponent("state.db").path),
+              "nothing was created through the .photocull symlink")
+
+        let linkedDB = try tempStoreRoot("symlinked-state-db")
+        defer { try? fm.removeItem(at: linkedDB) }
+        try fm.createDirectory(at: linkedDB.appendingPathComponent(".photocull"),
+                               withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: LibraryStore.databasePath(root: linkedDB),
+                                  withDestinationURL: outside.appendingPathComponent("live.db"))
+        check((try? LibraryStore(root: linkedDB)) == nil, "a symlinked state.db is refused")
+        check(!fm.fileExists(atPath: outside.appendingPathComponent("live.db").path),
+              "nothing was created through the state.db symlink")
+    }
 }
