@@ -136,6 +136,9 @@ final class AppState: ObservableObject {
             refreshImmichQueue()
         }
     }
+    /// Set by the entry point: reads the Home Server connection and upload state
+    /// for the toolbar. Answers nil while this Mac's own library is open.
+    var serverStatusSource: (() async -> ServerStatus?)?
     /// The queue as last read; nil while unknown or when the library has no
     /// Immich uploader at all.
     @Published private(set) var immichQueue: ImmichQueueSummary?

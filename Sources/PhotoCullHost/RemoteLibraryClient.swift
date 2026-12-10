@@ -171,6 +171,12 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// Whether the SSE reader has had a successful connect yet, so only a
     /// *re*connect says "refetch everything" (the bus has no replay).
     var sawEventConnect = false
+    /// Event streams currently connected to the host. More than zero means the
+    /// host is reachable and live changes are arriving.
+    var liveEventStreams = 0
+
+    /// True while an event stream is connected: the toolbar's "connected".
+    public var isLive: Bool { withStateLock { liveEventStreams > 0 } }
 
     /// Previews fetched concurrently when a session is opened: enough to hide
     /// the round trips, few enough to leave a phone on the same Wi-Fi alone.

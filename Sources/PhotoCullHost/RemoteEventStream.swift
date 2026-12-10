@@ -120,6 +120,8 @@ extension RemoteLibraryClient {
                 // Whatever happened while the stream was down is not replayed.
                 continuation.push(.resync)
             }
+            withStateLock { liveEventStreams += 1 }
+            defer { withStateLock { liveEventStreams -= 1 } }
             kickOutboxFlush()
             kickUploader()
             log("events: connected")

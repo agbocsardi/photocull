@@ -6,6 +6,7 @@ import PhotoCullCore
 /// (NavigationSplitView), a unified toolbar for global actions, and a status bar.
 struct ContentView: View {
     @EnvironmentObject var app: AppState
+    @State private var serverStatus: ServerStatus?
 
     var body: some View {
         NavigationSplitView {
@@ -37,6 +38,7 @@ struct ContentView: View {
         .navigationTitle(app.activeDate ?? "PhotoCull")
         .background(Palette.window)
         .toolbar { toolbarContent }
+        .task(id: app.isHomeServer) { await pollServerStatus() }
         .overlay(alignment: .bottom) { ToastView() }
         .background(CullWindowTag())
         .sheet(item: $app.modal) { modal in
@@ -63,6 +65,16 @@ struct ContentView: View {
             // First launch only: teach the workflow once. Deferred a tick so
             // the window is fully presented before the sheet attaches.
             DispatchQueue.main.async { app.presentFirstLaunchGuide() }
+        }
+    }
+
+    /// Re-reads the Home Server status every 2 s while Home Server mode is on.
+    private func pollServerStatus() async {
+        serverStatus = nil
+        guard app.isHomeServer else { return }
+        while !Task.isCancelled {
+            serverStatus = await app.serverStatusSource?()
+            try? await Task.sleep(for: .seconds(2))
         }
     }
 
@@ -105,6 +117,12 @@ struct ContentView: View {
             // macOS 26 draws the principal item in a glass capsule; without inset
             // the trailing badge runs into its rounded end.
             .padding(.horizontal, 10)
+        }
+
+        if let serverStatus {
+            ToolbarItem(placement: .primaryAction) {
+                ServerStatusBadge(status: serverStatus)
+            }
         }
 
         ToolbarItemGroup(placement: .primaryAction) {

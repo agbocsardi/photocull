@@ -271,6 +271,18 @@ enum HomeServerWiring {
                 }
                 return try await MacImmich.retry()
             })
+        app.serverStatusSource = { [weak app] in
+            guard let client = app?.client as? RemoteLibraryClient else { return nil }
+            return await Task.detached {
+                let spool = (try? client.spoolStatus()) ?? []
+                let uploading = spool.filter { $0.uploaded < $0.files }
+                return ServerStatus(live: client.isLive,
+                                    uploaded: uploading.reduce(0) { $0 + $1.uploaded },
+                                    files: uploading.reduce(0) { $0 + $1.files },
+                                    paused: spool.filter { $0.pausedError != nil }.count,
+                                    unsynced: (try? client.store.pendingChanges().count) ?? 0)
+            }.value
+        }
         settings.probe = { server, token in
             do {
                 let client = try remoteClient(server: server, token: token, cfg: app.cfg,
