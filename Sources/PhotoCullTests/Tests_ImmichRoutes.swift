@@ -555,6 +555,19 @@ func suiteImmichRoutes() throws {
             waitUntil("the disconnected client is dropped", within: 10) {
                 host.bus.subscriberCount == 0
             }
+
+            // MARK: stop() with a client still connected
+
+            let lingering = try EventStream(port: host.port, token: host.token)
+            _ = try lingering.readHeaders()
+            waitUntil("the lingering client is subscribed", within: 5) {
+                host.bus.subscriberCount == 1
+            }
+            let stopped = LockedBox(false)
+            Task { await host.stop(); stopped.update { $0 = true } }
+            waitUntil("stop() ends a connected event stream instead of hanging", within: 10) {
+                stopped.snapshot()
+            }
         } catch {
             await host.stop()
             throw error

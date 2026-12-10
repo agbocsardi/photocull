@@ -123,14 +123,16 @@ extension LibraryStore {
                ON d.session_id = p.session_id AND d.stem = p.stem
         """
 
-    /// The `SELECT` both `uploadProgress` forms share. `verified` and `required`
-    /// mirror `CoreFinalizer.refuseStillArriving`: a declared JPG must always
-    /// arrive, a declared RAW only while its photo is not rejected.
+    /// The `SELECT` both `uploadProgress` forms share. `required` mirrors
+    /// `CoreFinalizer.refuseStillArriving`: a declared JPG must always arrive,
+    /// a declared RAW only while its photo is not rejected. `verified` counts
+    /// the required files that are complete, so it never exceeds `required`.
     private static let uploadProgressColumns = """
         SELECT p.session_id,
                COALESCE(SUM(CASE WHEN p.jpg_name IS NOT NULL AND p.jpg_state = 'complete'
                             THEN 1 ELSE 0 END), 0)
              + COALESCE(SUM(CASE WHEN p.raw_name IS NOT NULL AND p.raw_state = 'complete'
+                             AND COALESCE(d.decision, 'undecided') <> 'reject'
                             THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN p.jpg_name IS NOT NULL THEN 1 ELSE 0 END), 0)
              + COALESCE(SUM(CASE WHEN p.raw_name IS NOT NULL

@@ -408,13 +408,15 @@ public struct LibraryCullBackend: CullBackend {
     /// Fills `photos.exif_json` from the source the preview was just served from
     /// (§3.1). Only a landed file has bytes to read; a declared-but-arriving one
     /// leaves the column NULL. This is a derived cache, so every failure — an
-    /// unreadable source or bytes image-core cannot parse — is ignored.
+    /// unreadable source or bytes image-core cannot parse — is ignored. A fill
+    /// bumps `rev`, so connected clients hear of it like any other change.
     private func fillExifIfNeeded(_ store: LibraryStore, photo: PhotoRecord,
                                   source: UploadPreview) {
         guard photo.exifJSON == nil, source.landed,
-              let json = PhotoExifCache.json(fileAt: source.url) else { return }
-        try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem, json: json,
-                                source: photo)
+              let json = PhotoExifCache.json(fileAt: source.url),
+              let record = try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem,
+                                                   json: json, source: photo) else { return }
+        events?.publish(.sessionUpdated(id: record.id, rev: record.rev))
     }
 
     /// The complete JPG's URL, or nil when the store has none for this stem.
