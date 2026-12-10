@@ -487,14 +487,21 @@ function renderImmich(immich) {
 
 async function retryImmich() {
   if (!state.api) return;
+  const token = state.token;
+  const authGen = state.authGen;
   el.listImmichRetry.disabled = true;
   try {
     const body = await state.api.retryImmich();
+    if (authGen !== state.authGen) return; // unpaired or re-paired meanwhile
     renderImmich(body);
   } catch (err) {
+    if (authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) {
+      return unpair({ revoked: true, expectedToken: token });
+    }
     el.listImmichText.textContent = `Couldn’t retry: ${err.message}`;
   } finally {
-    el.listImmichRetry.disabled = false;
+    el.listImmichRetry.disabled = false; // harmless for a new pairing too
   }
 }
 

@@ -131,7 +131,10 @@ final class AppState: ObservableObject {
     /// culls — the Mac's own uploader in Local mode, the Home Server's
     /// `/api/immich/*` in Home Server mode. Nil in the headless checks.
     var immichQueueSource: ImmichQueueSource? {
-        didSet { refreshImmichQueue() }
+        didSet {
+            immichQueue = nil
+            refreshImmichQueue()
+        }
     }
     /// The queue as last read; nil while unknown or when the library has no
     /// Immich uploader at all.
@@ -422,6 +425,9 @@ final class AppState: ObservableObject {
             break
         case let .immichChanged(pending, failed):
             guard immichQueueSource != nil else { break }
+            // Every event outdates a read still in flight, even when only the
+            // pending count moved: an older answer must not restore old counts.
+            immichEpoch &+= 1
             let known = immichQueue
             immichQueue = ImmichQueueSummary(pending: Int(pending), failed: Int(failed),
                                              failures: known?.failures ?? [])
@@ -439,15 +445,19 @@ final class AppState: ObservableObject {
     /// Read the queue's depth and failed rows again.
     func refreshImmichQueue() {
         immichEpoch &+= 1
-        let epoch = immichEpoch
+        let epoch = immichEpoch, generation = clientGeneration
         guard let source = immichQueueSource else { immichQueue = nil; return }
         Task { [weak self] in
             do {
                 let summary = try await source.status()
-                guard let self, self.immichEpoch == epoch else { return }
+                // Adopted only for the client it was read from, and only when no
+                // newer read or queue event came since.
+                guard let self, self.immichEpoch == epoch,
+                      self.clientGeneration == generation else { return }
                 self.immichQueue = summary
             } catch {
-                // Unreachable for now: keep showing the last known queue.
+                // Unreachable for now: keep the last queue *of this client*
+                // (a swap already cleared the previous client's).
             }
         }
     }
@@ -673,6 +683,8 @@ final class AppState: ObservableObject {
         client = next
         clientGeneration &+= 1
         originalFetches = [:]
+        // The queue belongs to the library being left.
+        immichQueue = nil
         clearActiveSession()
         imageLoader.invalidate()
         thumbs.clear()
@@ -1454,8 +1466,9 @@ final class AppState: ObservableObject {
         fetchOriginal(stem: pair.stem) { [weak self] url in
             guard let self, let url, self.currentStem == pair.stem,
                   self.canvas.zoom > 1 else { return }
-            // The local decode cap: `info` may describe only the preview when
-            // the server has no EXIF summary yet, and ImageIO never upscales.
+            // Same 3072 px decode cap Local mode uses for its originals
+            // (`currentMaxPixel`, a deliberate memory/latency bound), so 1:1
+            // matches Local mode exactly; ImageIO never upscales.
             self.imageLoader.load(url: url, maxPixel: 3072)
         }
     }

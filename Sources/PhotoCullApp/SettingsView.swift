@@ -89,27 +89,28 @@ struct SettingsView: View {
         readOnly || app.bulkOperation != nil || !changed || !draft.config.validate().isEmpty
     }
 
-    /// The page picked while this Mac's own library is open: the Home Server
-    /// page is also where a server is set up, before any switch.
-    @State private var localPage: LibraryPage = .local
     @ObservedObject private var homeServer = HomeServerSettings.shared
+    /// Bumped after every switch request, so the picker redraws from the
+    /// adopted mode even when the request changed nothing it observes.
+    @State private var switchRequests = 0
 
-    enum LibraryPage: Hashable { case local, homeServer }
+    enum LibraryChoice: Hashable { case local, homeServer }
 
-    /// The page follows the *adopted* mode (`app.isHomeServer`, set only when a
-    /// client swap completed), never the requested one: a refused or pending
-    /// switch cannot show one library's controls while the other is open.
-    private var page: Binding<LibraryPage> {
+    /// The one mode control (docs/ARCHITECTURE.md §4.3). It shows the *adopted*
+    /// mode (`app.isHomeServer`, set only when a client swap completed); picking
+    /// the other one asks for the switch. A refused, failed or still pending
+    /// switch therefore leaves the selection on the library actually open.
+    private var mode: Binding<LibraryChoice> {
         Binding(
-            get: { app.isHomeServer ? .homeServer : localPage },
+            get: { app.isHomeServer ? .homeServer : .local },
             set: { wanted in
-                if app.isHomeServer {
-                    // Leaving the Home Server is a switch request; the page
-                    // moves when the swap completes.
-                    if wanted == .local { homeServer.setEnabled(false) }
+                let on = wanted == .homeServer
+                if on, !homeServer.canSwitch {
+                    app.toastMessage("Save the Home Server address and token first")
                 } else {
-                    localPage = wanted
+                    homeServer.setEnabled(on)
                 }
+                switchRequests &+= 1
             })
     }
 
@@ -122,10 +123,11 @@ struct SettingsView: View {
             // docs/ARCHITECTURE.md §4.3: one mutually exclusive Library choice.
             // Each mode shows only its own settings, so a Home Server window
             // cannot edit this Mac's folders, exports, Immich or phone server.
-            Picker("Library", selection: page) {
-                Text("Local Library").tag(LibraryPage.local)
-                Text("Home Server").tag(LibraryPage.homeServer)
+            Picker("Library", selection: mode) {
+                Text("Local Library").tag(LibraryChoice.local)
+                Text("Home Server").tag(LibraryChoice.homeServer)
             }
+            .id(switchRequests)
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 280)
@@ -133,7 +135,7 @@ struct SettingsView: View {
             .disabled(readOnly)
             .help("Cull this Mac’s own library, or a library on your Home Server.")
             TabView {
-                if page.wrappedValue == .local, localEditable {
+                if localEditable {
                     FoldersTab(draft: draft, readOnly: readOnly)
                         .tabItem { Label("Folders", systemImage: "folder") }
                     FilesTab(draft: draft, readOnly: readOnly)
@@ -142,14 +144,18 @@ struct SettingsView: View {
                         .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
                     RemoteCullPanel(remote: .shared)
                         .tabItem { Label("Share with phone", systemImage: "iphone") }
-                } else if page.wrappedValue == .local {
+                    // Setting up a server is not switching to it: address, token
+                    // and test only; the picker above does the switch.
+                    HomeServerPanel(active: false)
+                        .tabItem { Label("Home Server Setup", systemImage: "server.rack") }
+                } else if !app.isHomeServer {
                     // A switch away from this Mac's library is still pending.
                     Text("Switching libraries…")
                         .font(Typo.body)
                         .foregroundStyle(Palette.secondary)
                         .tabItem { Label("Library", systemImage: "arrow.triangle.2.circlepath") }
                 } else {
-                    HomeServerPanel()
+                    HomeServerPanel(active: true)
                         .tabItem { Label("Home Server", systemImage: "server.rack") }
                 }
                 GeneralTab(draft: draft, readOnly: readOnly, localEditable: localEditable)
@@ -160,8 +166,6 @@ struct SettingsView: View {
         }
         .frame(width: 560, height: 500)
         .background(Palette.window)
-        // Back on this Mac's library after a completed swap: show its settings.
-        .onChange(of: app.isHomeServer) { _, on in if !on { localPage = .local } }
     }
 
     /// Problems from the draft, then the shared action row.
@@ -208,6 +212,9 @@ struct SettingsView: View {
 /// and the entry point installs, because the panel cannot link PhotoCullHost.
 private struct HomeServerPanel: View {
     @ObservedObject private var settings = HomeServerSettings.shared
+    /// The Home Server is the adopted library: cache, spool and Immich apply.
+    /// Otherwise this is setup only.
+    let active: Bool
 
     private struct Draft {
         var server = ""
@@ -230,11 +237,17 @@ private struct HomeServerPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     addressFields
-                    modeSwitch
-                    cacheCap
-                    spoolSection
-                    // The server's own Immich queue (`/api/immich/*`).
-                    if settings.enabled { ImmichQueueSection() }
+                    if active {
+                        cacheCap
+                        spoolSection
+                        // The server's own Immich queue (`/api/immich/*`).
+                        ImmichQueueSection()
+                    } else {
+                        Text("Save & Test here, then choose Home Server above to cull its library.")
+                            .font(Typo.caption)
+                            .foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if settings.configured {
                         Button("Disconnect") {
                             settings.disconnect()
@@ -319,24 +332,6 @@ private struct HomeServerPanel: View {
                  + "Save & Test proves the server answers and speaks API 2.")
                 .font(Typo.caption)
                 .foregroundStyle(Palette.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var modeSwitch: some View {
-        VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
-            Toggle("Use the Home Server", isOn: Binding(get: { settings.enabled },
-                                                       set: { settings.setEnabled($0) }))
-                .font(Typo.body)
-                .disabled(!settings.canSwitch && !settings.enabled)
-                .help("With this on, PhotoCull culls the Home Server’s library and hides this Mac’s folders, "
-                      + "Immich uploader and phone server.")
-            Text(settings.enabled
-                 ? "This window culls the Home Server’s library."
-                 : "This window culls this Mac’s own library.\n"
-                   + "Folders, the Mac’s Immich uploader and Cull from phone come back when you turn this off.")
-                .font(Typo.caption)
-                .foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
