@@ -29,6 +29,7 @@ const SWIPE_NAV = 64; // px of vertical travel to move to the next photo
 const state = {
   token: null,
   authGen: 0,
+  immichEpoch: 0, // bumped per immich_updated: older health/retry counts are stale
   api: null,
   sync: null,
   events: null, // the live SSE stream (events.js); the rev poll is the fallback
@@ -126,6 +127,7 @@ function cacheElements() {
     'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'list-parked', 'list-parked-text', 'list-parked-discard',
+    'list-immich', 'list-immich-text', 'list-immich-retry',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
     'cull-notice', 'cull-exif',
     'stage', 'frame', 'viewport', 'canvas', 'stage-img', 'stage-msg', 'hint-left', 'hint-right',
@@ -177,8 +179,12 @@ function wireEvents() {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
   }
 
-  el.refresh.addEventListener('click', () => loadSessions());
+  el.refresh.addEventListener('click', () => {
+    loadSessions();
+    loadHealth(); // the Immich queue line too
+  });
   el.listParkedDiscard.addEventListener('click', () => discardParked());
+  el.listImmichRetry.addEventListener('click', () => retryImmich());
   el.listErrorRetry.addEventListener('click', () => loadSessions());
   el.unpair.addEventListener('click', unpair);
   el.pairForm.addEventListener('submit', (event) => {
@@ -196,6 +202,7 @@ function wireEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       state.events?.resume();
+      loadHealth(); // Immich events were missed while hidden
       if (state.view === 'cull') {
         pollOnce();
         startPoll();
@@ -308,6 +315,7 @@ async function startWithToken(token) {
     onConnect: () => {
       if (authGen !== state.authGen) return;
       scheduleLiveRefresh(); // the bus has no replay: catch up after a drop
+      loadHealth(); // including the Immich queue depth
     },
     onAuthError: () => {
       if (authGen !== state.authGen) return;
@@ -325,6 +333,7 @@ async function loadHealth() {
   if (!state.api) return;
   const token = state.token;
   const authGen = state.authGen;
+  const immichEpoch = state.immichEpoch;
   try {
     const health = await state.api.health();
     if (authGen !== state.authGen) return;
@@ -333,6 +342,7 @@ async function loadHealth() {
     el.hostName.title = state.hostName;
     // Only photocull-serve advertises the §8 route; the Mac's API omits it.
     state.canFinalize = Boolean(health && health.finalize === true);
+    if (immichEpoch === state.immichEpoch) renderImmich(health && health.immich);
     updateTopbar();
   } catch (err) {
     if (authGen !== state.authGen) return;
@@ -465,6 +475,37 @@ async function showSessions() {
   stopPoll();
   setView('sessions');
   await loadSessions();
+}
+
+/** Health's `immich` object (present only on a host that uploads): the queue
+ * depth while anything is pending or failed, with Retry for failed files. */
+function renderImmich(immich) {
+  const pending = immich ? num(immich.pending) : 0;
+  const failed = immich ? num(immich.failed) : 0;
+  el.listImmich.hidden = pending === 0 && failed === 0;
+  el.listImmichRetry.hidden = failed === 0;
+  el.listImmichText.textContent = `Immich: ${pending} pending · ${failed} failed`;
+}
+
+async function retryImmich() {
+  if (!state.api) return;
+  const token = state.token;
+  const authGen = state.authGen;
+  const immichEpoch = state.immichEpoch;
+  el.listImmichRetry.disabled = true;
+  try {
+    const body = await state.api.retryImmich();
+    if (authGen !== state.authGen) return; // unpaired or re-paired meanwhile
+    if (immichEpoch === state.immichEpoch) renderImmich(body); // else a newer event already says
+  } catch (err) {
+    if (authGen !== state.authGen) return;
+    if (err instanceof ApiError && err.status === 401) {
+      return unpair({ revoked: true, expectedToken: token });
+    }
+    el.listImmichText.textContent = `Couldn’t retry: ${err.message}`;
+  } finally {
+    el.listImmichRetry.disabled = false; // harmless for a new pairing too
+  }
 }
 
 async function loadSessions({ silent = false } = {}) {
@@ -1646,10 +1687,14 @@ function bodyStatus(body) {
 
 /**
  * `GET /api/events` names what changed and nothing more (§3.1), so every event
- * becomes one debounced refetch of the view that shows it. `immich_updated` is
- * ignored: this app has no Immich screen.
+ * becomes one debounced refetch of the view that shows it. `immich_updated`
+ * carries the queue depth itself, so it only updates the failed-upload notice.
  */
 function onLiveEvent(name, data) {
+  if (name === 'immich_updated') {
+    state.immichEpoch += 1;
+    return renderImmich(data);
+  }
   if (name !== 'session_updated' && name !== 'upload_progress' && name !== 'session_finalized') return;
   const id = typeof data.id === 'string' ? data.id : '';
   if (state.view === 'cull' && state.id && id && id !== state.id) return; // nothing on screen changed

@@ -173,6 +173,7 @@ struct ImagePane: View {
         .animation(Motion.normal, value: app.cropMode)
         .onDisappear { renderer.reset() }
         .onChange(of: tiltFocused) { _, focused in app.tiltFocused = focused }
+        .onChange(of: canvas.zoom) { _, zoom in if zoom > 1 { app.showOriginalIfRemote() } }
         .onChange(of: app.cropMode) { _, on in
             if !on {
                 tiltFocused = false
@@ -489,8 +490,11 @@ struct FloatingActionBar: View {
         HStack(spacing: 2) {
             action("arrow.up.forward.app", tint: Palette.secondary,
                    tip: "Open in Preview (o)", filled: false) { app.openInPreview() }
-            action("folder", tint: Palette.secondary,
-                   tip: "Reveal in Finder (f)", filled: false) { app.revealInFinder() }
+            // A Home Server photo has no Finder location on this Mac.
+            if !app.isHomeServer {
+                action("folder", tint: Palette.secondary,
+                       tip: "Reveal in Finder (f)", filled: false) { app.revealInFinder() }
+            }
         }
     }
 

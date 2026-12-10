@@ -89,45 +89,82 @@ struct SettingsView: View {
         readOnly || app.bulkOperation != nil || !changed || !draft.config.validate().isEmpty
     }
 
+    @ObservedObject private var homeServer = HomeServerSettings.shared
+    /// Bumped after every switch request, so the picker redraws from the
+    /// adopted mode even when the request changed nothing it observes.
+    @State private var switchRequests = 0
+
+    enum LibraryChoice: Hashable { case local, homeServer }
+
+    /// The one mode control (docs/ARCHITECTURE.md §4.3). It shows the *adopted*
+    /// mode (`app.isHomeServer`, set only when a client swap completed); picking
+    /// the other one asks for the switch. A refused, failed or still pending
+    /// switch therefore leaves the selection on the library actually open.
+    private var mode: Binding<LibraryChoice> {
+        Binding(
+            get: { app.isHomeServer ? .homeServer : .local },
+            set: { wanted in
+                let on = wanted == .homeServer
+                if on, !homeServer.canSwitch {
+                    app.toastMessage("Save the Home Server address and token first")
+                } else {
+                    homeServer.setEnabled(on)
+                }
+                switchRequests &+= 1
+            })
+    }
+
+    /// This Mac's library settings may be edited: it is the adopted library and
+    /// no switch to the Home Server is requested.
+    private var localEditable: Bool { !app.isHomeServer && !homeServer.enabled }
+
     var body: some View {
         VStack(spacing: 0) {
+            // docs/ARCHITECTURE.md §4.3: one mutually exclusive Library choice.
+            // Each mode shows only its own settings, so a Home Server window
+            // cannot edit this Mac's folders, exports, Immich or phone server.
+            Picker("Library", selection: mode) {
+                Text("Local Library").tag(LibraryChoice.local)
+                Text("Home Server").tag(LibraryChoice.homeServer)
+            }
+            .id(switchRequests)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 280)
+            .padding(.top, Metric.elementGap)
+            .disabled(readOnly)
+            .help("Cull this Mac’s own library, or a library on your Home Server.")
             TabView {
-                // Local folders belong to this Mac: a Home Server owns its own,
-                // so the tab keeps its place and stops editing anything.
-                Group {
-                    if app.isHomeServer {
-                        UnavailableTab(title: "Folders", systemImage: "folder",
-                                       note: "The Home Server owns the library folders. "
-                                           + "Switch to this Mac’s library in Home Server to change them.")
-                    } else {
-                        FoldersTab(draft: draft, readOnly: readOnly)
-                    }
+                if localEditable {
+                    FoldersTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Folders", systemImage: "folder") }
+                    FilesTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Files", systemImage: "photo") }
+                    FinalizeTab(draft: draft, readOnly: readOnly)
+                        .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
+                    RemoteCullPanel(remote: .shared)
+                        .tabItem { Label("Share with phone", systemImage: "iphone") }
+                    // Setting up a server is not switching to it: address, token
+                    // and test only; the picker above does the switch.
+                    HomeServerPanel(active: false)
+                        .tabItem { Label("Home Server Setup", systemImage: "server.rack") }
+                } else if !app.isHomeServer {
+                    // A switch away from this Mac's library is still pending.
+                    Text("Switching libraries…")
+                        .font(Typo.body)
+                        .foregroundStyle(Palette.secondary)
+                        .tabItem { Label("Library", systemImage: "arrow.triangle.2.circlepath") }
+                } else {
+                    HomeServerPanel(active: true)
+                        .tabItem { Label("Home Server", systemImage: "server.rack") }
                 }
-                .tabItem { Label("Folders", systemImage: "folder") }
-                FilesTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Files", systemImage: "photo") }
-                FinalizeTab(draft: draft, readOnly: readOnly)
-                    .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
-                // Home Server mode: the phone talks to the server, so this Mac's
-                // own listener stays off (docs/ARCHITECTURE.md §4.3).
-                Group {
-                    if app.isHomeServer {
-                        UnavailableTab(title: "Cull from phone", systemImage: "iphone",
-                                       note: "The phone connects to your Home Server directly.")
-                    } else {
-                        RemoteCullPanel(remote: .shared)
-                    }
-                }
-                .tabItem { Label("Cull from phone", systemImage: "iphone") }
-                HomeServerPanel()
-                    .tabItem { Label("Home Server", systemImage: "server.rack") }
-                GeneralTab(draft: draft, readOnly: readOnly)
+                GeneralTab(draft: draft, readOnly: readOnly, localEditable: localEditable)
                     .tabItem { Label("General", systemImage: "gearshape") }
             }
             Divider().overlay(Palette.separator)
             footer
         }
-        .frame(width: 560, height: 470)
+        .frame(width: 560, height: 500)
         .background(Palette.window)
     }
 
@@ -147,15 +184,19 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer(minLength: 0)
-                Button("Revert") { draft.adopt(app.cfg) }
-                    .disabled(!changed)
-                    .help("Discard unapplied changes.")
-                Button("Apply") {
-                    if app.updateConfig(draft.config) { draft.adopt(app.cfg) }
+                // config.toml describes this Mac's library only: nothing to
+                // apply while a Home Server is (or is becoming) the library.
+                if localEditable {
+                    Button("Revert") { draft.adopt(app.cfg) }
+                        .disabled(!changed)
+                        .help("Discard unapplied changes.")
+                    Button("Apply") {
+                        if app.updateConfig(draft.config) { draft.adopt(app.cfg) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(applyDisabled)
+                    .help("Save settings and reload the library. Missing folders are created.")
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(applyDisabled)
-                .help("Save settings and reload the library. Missing folders are created.")
             }
         }
         .padding(Metric.sheetPadding)
@@ -164,27 +205,6 @@ struct SettingsView: View {
 
 // MARK: - Home Server
 
-/// A tab whose content belongs to the other library mode: it stays in place so
-/// the settings window does not reshuffle, and says why it cannot be edited.
-private struct UnavailableTab: View {
-    let title: String
-    let systemImage: String
-    let note: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Metric.elementGap) {
-            Text(title).font(Typo.headline).foregroundStyle(Palette.label)
-            Label(note, systemImage: systemImage)
-                .font(Typo.body)
-                .foregroundStyle(Palette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(Metric.sheetPadding)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-}
-
 /// Local Library vs. Home Server (docs/ARCHITECTURE.md §4.2, §4.3): the server
 /// address and token, the full-res JPG cache cap, the spool and the switch that
 /// decides which library this window culls. The server itself (health probe,
@@ -192,6 +212,9 @@ private struct UnavailableTab: View {
 /// and the entry point installs, because the panel cannot link PhotoCullHost.
 private struct HomeServerPanel: View {
     @ObservedObject private var settings = HomeServerSettings.shared
+    /// The Home Server is the adopted library: cache, spool and Immich apply.
+    /// Otherwise this is setup only.
+    let active: Bool
 
     private struct Draft {
         var server = ""
@@ -214,9 +237,17 @@ private struct HomeServerPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     addressFields
-                    modeSwitch
-                    cacheCap
-                    spoolSection
+                    if active {
+                        cacheCap
+                        spoolSection
+                        // The server's own Immich queue (`/api/immich/*`).
+                        ImmichQueueSection()
+                    } else {
+                        Text("Save & Test here, then choose Home Server above to cull its library.")
+                            .font(Typo.caption)
+                            .foregroundStyle(Palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if settings.configured {
                         Button("Disconnect") {
                             settings.disconnect()
@@ -301,24 +332,6 @@ private struct HomeServerPanel: View {
                  + "Save & Test proves the server answers and speaks API 2.")
                 .font(Typo.caption)
                 .foregroundStyle(Palette.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var modeSwitch: some View {
-        VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
-            Toggle("Use the Home Server", isOn: Binding(get: { settings.enabled },
-                                                       set: { settings.setEnabled($0) }))
-                .font(Typo.body)
-                .disabled(!settings.canSwitch && !settings.enabled)
-                .help("With this on, PhotoCull culls the Home Server’s library and hides this Mac’s folders, "
-                      + "Immich uploader and phone server.")
-            Text(settings.enabled
-                 ? "This window culls the Home Server’s library."
-                 : "This window culls this Mac’s own library.\n"
-                   + "Folders, the Mac’s Immich uploader and Cull from phone come back when you turn this off.")
-                .font(Typo.caption)
-                .foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -551,6 +564,7 @@ private struct FinalizeTab: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 ImmichSettingsSection(readOnly: readOnly)
+                ImmichQueueSection()
             }
             .padding(Metric.sheetPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -564,6 +578,7 @@ private struct GeneralTab: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var draft: SettingsDraft
     var readOnly: Bool
+    var localEditable: Bool
 
     var body: some View {
         ScrollView {
@@ -595,7 +610,7 @@ private struct GeneralTab: View {
                     .help("Select config.toml in Finder.")
                 }
                 Button("Restore Defaults") { draft.adopt(LibraryMode.current == .dev ? PCConfig.devDefaultConfig() : PCConfig.defaultConfig()) }
-                    .disabled(readOnly)
+                    .disabled(readOnly || !localEditable)
                     .help("Restore the default configuration. Click Apply to save.")
             }
             .padding(Metric.sheetPadding)

@@ -350,6 +350,29 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     func forgetHealth() {
         withStateLock { healthVerified = false }
     }
+
+    // MARK: - Immich queue
+
+    /// `GET /api/immich/status`: the host's Immich queue depth and failed rows.
+    /// Nil when the host has no Immich uploader (the route answers 404).
+    public func immichStatus() async throws -> ImmichStatusResponse? {
+        let reply = try await send("GET", path: "/api/immich/status")
+        if reply.status == 404 { return nil }
+        guard reply.status == 200 else {
+            throw Self.remoteError(reply, context: "GET /api/immich/status")
+        }
+        return try JSONDecoder().decode(ImmichStatusResponse.self, from: reply.body)
+    }
+
+    /// `POST /api/immich/retry`: requeue every failed row; answers how many.
+    public func retryImmich() async throws -> Int {
+        let reply = try await send("POST", path: "/api/immich/retry")
+        guard reply.status == 200 else {
+            throw Self.remoteError(reply, context: "POST /api/immich/retry")
+        }
+        return try JSONDecoder().decode(ImmichRetryResponse.self, from: reply.body).requeued
+    }
+
     // MARK: - Sessions
 
     /// The open and recovering sessions the host lists, newest first — plus every

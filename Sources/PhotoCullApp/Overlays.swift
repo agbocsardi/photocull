@@ -214,10 +214,16 @@ struct FinalizeSheet: View {
                 }
 
                 if t.undecided > 0 {
-                    Label("\(t.undecided) undecided photo\(t.undecided == 1 ? "" : "s") will be treated as keep.",
+                    // The Home Server refuses undecided photos (409); only a
+                    // Mac finalize archives them as keep.
+                    Label(app.isHomeServer
+                          ? "\(t.undecided) photo\(t.undecided == 1 ? " is" : "s are") still undecided. "
+                            + "The Home Server finalizes only fully decided sessions: decide every photo first."
+                          : "\(t.undecided) undecided photo\(t.undecided == 1 ? "" : "s") will be treated as keep.",
                           systemImage: "exclamationmark.triangle")
                         .font(Typo.callout)
                         .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if app.isHomeServer {
@@ -266,6 +272,7 @@ struct FinalizeSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button("Finalize") { app.confirmFinalize() }
                 .keyboardShortcut(.defaultAction)
+                .disabled(app.finalizeBlockedByUndecided)
                 .help(app.isHomeServer
                       ? "Finalize this session on the Home Server."
                       : app.cfg.finalize.exportJPGs

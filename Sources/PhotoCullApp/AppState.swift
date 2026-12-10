@@ -115,8 +115,9 @@ final class AppState: ObservableObject {
     /// Set by the entry point (and kept current by the Home Server switch):
     /// this window culls a Home Server's library, so folder-level actions and
     /// this Mac's JPG/crop exports do not apply — the server owns the folders and
-    /// renders its own edited keepers (docs/ARCHITECTURE.md §4.2).
-    var isHomeServer = false
+    /// renders its own edited keepers (docs/ARCHITECTURE.md §4.2). Published:
+    /// Settings, the menus and the Finalize sheet change with it.
+    @Published var isHomeServer = false
     /// Folder name -> the store's opaque session id. The sidebar keeps the folder
     /// name as its key (it is what the owner sees), so this is the one
     /// translation the UI needs.
@@ -126,6 +127,22 @@ final class AppState: ObservableObject {
     /// Set by the app entry point: the Mac's one Immich uploader, kicked after a
     /// finalize committed its queue rows. Nil in the headless checks.
     var immichDidQueue: (() -> Void)?
+    /// Set by the entry point: the Immich queue of whichever library this window
+    /// culls — the Mac's own uploader in Local mode, the Home Server's
+    /// `/api/immich/*` in Home Server mode. Nil in the headless checks.
+    var immichQueueSource: ImmichQueueSource? {
+        didSet {
+            immichQueue = nil
+            refreshImmichQueue()
+        }
+    }
+    /// The queue as last read; nil while unknown or when the library has no
+    /// Immich uploader at all.
+    @Published private(set) var immichQueue: ImmichQueueSummary?
+    /// Guards queue reads: only the newest answer is adopted.
+    private var immichEpoch = 0
+    /// A status read for the current epoch has not answered yet.
+    private var immichReadInFlight = false
 
     // MARK: Active session
 
@@ -146,6 +163,21 @@ final class AppState: ObservableObject {
     private var openRev: Int64 = 0
     /// Guards the open session's loads: only the newest answer is adopted.
     private var openToken = 0
+    /// The open session's photo rows by stem: the cached EXIF summary lives here.
+    private var photoRecords: [String: PhotoRecord] = [:]
+    /// Home Server mode: original fetches in flight (1:1 zoom, Preview), shared
+    /// by every caller asking for the same photo of the same client, so a zoom
+    /// burst asks once and a Preview during a zoom download still opens. Only
+    /// in-flight work is shared: each new request goes through the client's own
+    /// validated cache lookup.
+    private var originalFetches: [OriginalKey: Task<URL?, Never>] = [:]
+    private struct OriginalKey: Hashable {
+        let generation: Int
+        let sessionID: String
+        let stem: String
+    }
+    /// Bumped per client swap: a fetch started against an older client is obsolete.
+    private var clientGeneration = 0
     /// The session a file operation must open again once the list is refetched
     /// (a finalize that failed after some files moved, an ingest).
     private var pendingReopen: String?
@@ -389,13 +421,75 @@ final class AppState: ObservableObject {
             sessionIDs = sessionIDs.filter { $0.value != id }
             if id == openSessionID { clearActiveSession() }
             reloadLibrary()
-        case .uploadProgress, .immichChanged:
-            // The upload/queue badges read those counts where they are shown;
-            // nothing in this window depends on them yet.
+        case .uploadProgress:
+            // The sidebar counts come from the list; nothing here shows the
+            // per-file upload badge yet.
             break
+        case let .immichChanged(pending, failed):
+            guard immichQueueSource != nil else { break }
+            let known = immichQueue
+            // No failures: no details to fetch.
+            immichQueue = ImmichQueueSummary(pending: Int(pending), failed: Int(failed),
+                                             failures: failed == 0 ? [] : known?.failures ?? [])
+            // Every event outdates a read still in flight, even when only the
+            // pending count moved: an older answer must not restore old counts.
+            // A read is still needed when the failed rows changed or the
+            // outdated one was fetching them, so start a fresh one (it bumps
+            // the epoch itself); otherwise just invalidate.
+            if failed > 0, Int(failed) != known?.failed || immichReadInFlight {
+                refreshImmichQueue()
+            } else {
+                immichEpoch &+= 1
+                immichReadInFlight = false
+            }
         case .resync:
             reloadLibrary()
             refetchOpenSession()
+            refreshImmichQueue()
+        }
+    }
+
+    // MARK: - Immich queue
+
+    /// Read the queue's depth and failed rows again.
+    func refreshImmichQueue() {
+        immichEpoch &+= 1
+        let epoch = immichEpoch, generation = clientGeneration
+        guard let source = immichQueueSource else {
+            immichQueue = nil
+            immichReadInFlight = false
+            return
+        }
+        immichReadInFlight = true
+        Task { [weak self] in
+            do {
+                let summary = try await source.status()
+                // Adopted only for the client it was read from, and only when no
+                // newer read or queue event came since.
+                guard let self, self.immichEpoch == epoch,
+                      self.clientGeneration == generation else { return }
+                self.immichReadInFlight = false
+                self.immichQueue = summary
+            } catch {
+                if let self, self.immichEpoch == epoch { self.immichReadInFlight = false }
+                // Unreachable for now: keep the last queue *of this client*
+                // (a swap already cleared the previous client's).
+            }
+        }
+    }
+
+    /// Requeue every failed Immich upload of this library.
+    func retryImmich() {
+        guard permitsOrdinaryIO(), let source = immichQueueSource else { return }
+        Task { [weak self] in
+            do {
+                let count = try await source.retry()
+                self?.toastMessage(count == 0 ? "No failed Immich uploads to retry"
+                                              : "Retrying \(count) Immich upload(s)")
+            } catch {
+                self?.fail("Could not retry Immich uploads: \(error.localizedDescription)")
+            }
+            self?.refreshImmichQueue()
         }
     }
 
@@ -538,6 +632,7 @@ final class AppState: ObservableObject {
         session = nil
         openSessionID = nil
         openRev = 0
+        photoRecords = [:]
         info = PhotoInfo()
         cropMode = false
         cropBase = nil
@@ -558,6 +653,9 @@ final class AppState: ObservableObject {
     /// fixture mode and while a bulk file operation runs.
     func updateConfig(_ new: PCConfig) -> Bool {
         guard permitsOrdinaryIO() else { return false }
+        // config.toml and its folders are this Mac's library: a Home Server
+        // window must not create local folders or save local settings.
+        guard !isHomeServer else { toastMessage("Settings for this Mac’s library apply in Local mode"); return false }
         guard bulkOperation == nil else { toastMessage("Wait for the file operation to finish"); return false }
         guard !cropMode else { toastMessage("Commit or cancel the crop draft first"); return false }
         guard modal != .removeEmptySessions else { return false }
@@ -607,6 +705,10 @@ final class AppState: ObservableObject {
             }
         }
         client = next
+        clientGeneration &+= 1
+        originalFetches = [:]
+        // The queue belongs to the library being left.
+        immichQueue = nil
         clearActiveSession()
         imageLoader.invalidate()
         thumbs.clear()
@@ -616,6 +718,7 @@ final class AppState: ObservableObject {
         streamTask?.cancel()
         startChangeStream()
         reloadLibrary(openFirst: true)
+        refreshImmichQueue()
     }
 
     // MARK: - Library mode
@@ -680,6 +783,7 @@ final class AppState: ObservableObject {
             pairs = []
             openSessionID = nil
             openRev = 0
+            photoRecords = [:]
             index = 0
             cropMode = false
             cropBase = nil
@@ -734,6 +838,8 @@ final class AppState: ObservableObject {
         if !fresh, let current = session { current.adopt(view) } else { session = view }
         openSessionID = snapshot.session.id
         openRev = snapshot.session.rev
+        photoRecords = Dictionary(snapshot.photos.map { ($0.stem, $0) },
+                                  uniquingKeysWith: { first, _ in first })
         let rebuilt = Self.displayPairs(snapshot)
         // Compared by URL as well as stem: a Home Server photo's bytes move
         // (spool → cache) without the photo set changing, and the old path is
@@ -826,7 +932,14 @@ final class AppState: ObservableObject {
             return
         }
         let url = pair.jpg
-        info = ExifReader.read(url: url)
+        // A Home Server display file is a 2048 px preview: the server's EXIF
+        // summary of the original is the truth when it has one.
+        if isHomeServer, let json = photoRecords[pair.stem]?.exifJSON,
+           let summary = ExifReader.info(summaryJSON: json) {
+            info = summary
+        } else {
+            info = ExifReader.read(url: url)
+        }
         let target = currentMaxPixel
         imageLoader.load(url: url, maxPixel: target)
         // Prefetch neighbours so j/k feels instant.
@@ -835,6 +948,8 @@ final class AppState: ObservableObject {
         if index - 1 >= 0 { neighbours.append(pairs[index - 1].jpg) }
         imageLoader.prefetch(urls: neighbours, maxPixel: target)
         canvas.cropRect = session?.crop(for: pair.stem) ?? .full
+        // A refetch while zoomed in keeps showing the original, not the preview.
+        showOriginalIfRemote()
     }
 
     /// Full-resolution target for decoding: big enough to crop from, bounded
@@ -1341,10 +1456,23 @@ final class AppState: ObservableObject {
     // MARK: - External preview
 
     func openInPreview() {
-        guard permitsOrdinaryIO(), bulkOperation == nil else { return }
-        guard let url = currentPair?.jpg else { return }
-        // A Home Server asset is a local cache or spool file that eviction may
-        // already have reclaimed: a missing file is a toast, never a wrong open.
+        guard permitsOrdinaryIO(), bulkOperation == nil, let pair = currentPair else { return }
+        guard isHomeServer else { openInPreviewApp(pair.jpg); return }
+        // Home Server: the display file is a 2048 px preview, so Preview gets
+        // the verified full-res original, fetched (or read from the LRU cache).
+        fetchOriginal(stem: pair.stem) { [weak self] url in
+            guard let self else { return }
+            guard let url else {
+                self.toastMessage("The full-res JPG of \(pair.stem) is not available")
+                return
+            }
+            self.openInPreviewApp(url)
+        }
+    }
+
+    private func openInPreviewApp(_ url: URL) {
+        // A Home Server asset is a local cache file that eviction may already
+        // have reclaimed: a missing file is a toast, never a wrong open.
         guard FileManager.default.fileExists(atPath: url.path) else {
             toastMessage("\(url.lastPathComponent) is not on this Mac yet")
             return
@@ -1358,8 +1486,52 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Home Server mode, zoomed past fit: decode the verified original instead
+    /// of the 2048 px preview, so 1:1 shows real pixels (docs/ARCHITECTURE.md
+    /// §4.2). The image pane calls this when the zoom changes.
+    func showOriginalIfRemote() {
+        guard isHomeServer, bulkOperation == nil, canvas.zoom > 1,
+              let pair = currentPair else { return }
+        fetchOriginal(stem: pair.stem) { [weak self] url in
+            guard let self, let url, self.currentStem == pair.stem,
+                  self.canvas.zoom > 1 else { return }
+            // Same 3072 px decode cap Local mode uses for its originals
+            // (`currentMaxPixel`, a deliberate memory/latency bound), so 1:1
+            // matches Local mode exactly; ImageIO never upscales.
+            self.imageLoader.load(url: url, maxPixel: 3072)
+        }
+    }
+
+    /// The full-res JPG of `stem` in the open Home Server session, through the
+    /// client's validated, bounded original cache. `done` runs on the main actor
+    /// for every caller, with nil when the original is unavailable; it is not
+    /// called when the client or the open session changed meanwhile.
+    private func fetchOriginal(stem: String, _ done: @escaping (URL?) -> Void) {
+        guard let client, let id = openSessionID else { return }
+        let key = OriginalKey(generation: clientGeneration, sessionID: id, stem: stem)
+        let task: Task<URL?, Never>
+        if let running = originalFetches[key] {
+            task = running
+        } else {
+            task = Task { try? await client.image(sessionID: id, stem: stem, variant: .original).url }
+            originalFetches[key] = task
+        }
+        Task { [weak self] in
+            let url = await task.value
+            guard let self else { return }
+            if self.originalFetches[key] == task { self.originalFetches[key] = nil }
+            guard self.clientGeneration == key.generation, self.openSessionID == id else { return }
+            done(url)
+        }
+    }
+
     func revealInFinder() {
         guard permitsOrdinaryIO(), bulkOperation == nil else { return }
+        guard !isHomeServer else {
+            // The only file on this Mac is a cache copy; the photo lives on the server.
+            toastMessage("The photo lives on the Home Server")
+            return
+        }
         guard let url = currentPair?.jpg else { return }
         guard FileManager.default.fileExists(atPath: url.path) else {
             toastMessage("\(url.lastPathComponent) is not on this Mac yet")
@@ -1484,8 +1656,18 @@ final class AppState: ObservableObject {
         scheduleLibraryRefresh()
     }
 
+    /// Home Server mode: the server refuses a session with undecided photos
+    /// (409), so the sheet must not offer the finalize at all.
+    var finalizeBlockedByUndecided: Bool {
+        isHomeServer && finalizeStats.contains { $0.undecided > 0 }
+    }
+
     func confirmFinalize() {
         guard let prepared = pendingFinalize, prepared.ready, preparationMatches(prepared.token), !cropMode else { return }
+        guard !finalizeBlockedByUndecided else {
+            toastMessage("Decide every photo first: the Home Server refuses undecided photos")
+            return
+        }
         let token = prepared.token, dates = prepared.dates, cfg = prepared.cfg
         let ids = prepared.ids, expectations = prepared.snapshots
         let exportMode = cropExportMode, hooks = operationHooks
@@ -1588,6 +1770,9 @@ final class AppState: ObservableObject {
     /// background so the first phone request is instant. Low QoS and
     /// cancellable; nothing here touches the UI path.
     private func warmPreviews(_ dates: [String], cfg: PCConfig) {
+        // Home Server mode: the server renders its own previews, and these
+        // folders are spool sessions, not the local inbox.
+        guard !isHomeServer else { return }
         for date in dates {
             guard let pairs = try? Library.pairs(cfg: cfg, date: date), !pairs.isEmpty else { continue }
             previewWarmTasks[date]?.cancel()
@@ -1598,6 +1783,8 @@ final class AppState: ObservableObject {
     /// A finalized session has no photos left: stop any warm-up that would
     /// recreate its cache, then drop the cache.
     private func discardPreviews(_ dates: Set<String>, cfg: PCConfig) {
+        // Home Server mode keeps no local preview store to drop.
+        guard !isHomeServer else { return }
         for date in dates {
             previewWarmTasks.removeValue(forKey: date)?.cancel()
             try? PreviewStore.remove(cfg: cfg, date: date)
@@ -1743,7 +1930,16 @@ final class AppState: ObservableObject {
     func checkPairing() { planPairRepair(interactive: false) }
     func repairPairingInteractive() { planPairRepair(interactive: true) }
 
+    /// RAW pair repair renames files in this Mac's inbox: a Home Server owns its
+    /// files, so there is nothing local to check or rename.
+    private func refuseHomeServerRepair() -> Bool {
+        guard isHomeServer else { return false }
+        toastMessage("RAW pairing is the Home Server's; nothing to repair on this Mac")
+        return true
+    }
+
     private func planPairRepair(interactive: Bool) {
+        guard !refuseHomeServerRepair() else { return }
         guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let token = UUID(), cfg = cfg, hooks = operationHooks
         bulkOperation = .repair(token)
@@ -1779,6 +1975,7 @@ final class AppState: ObservableObject {
     }
 
     func applyPairRepair() {
+        guard !refuseHomeServerRepair() else { return }
         guard permitsOrdinaryIO(), canStartBulk(), modal == nil else { return }
         let token = UUID()
         bulkOperation = .repair(token)

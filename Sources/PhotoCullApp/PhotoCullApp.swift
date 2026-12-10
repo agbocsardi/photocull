@@ -3,6 +3,7 @@ import AppKit
 import PhotoCullCore
 import PhotoCullHost
 import PhotoCullImmich
+import PhotoCullServer
 
 @main
 enum PhotoCullMain {
@@ -95,17 +96,20 @@ struct PhotoCullApp: App {
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(app.currentPair == nil)
                 Button("Reveal in Finder") { app.revealInFinder() }
-                    .disabled(app.currentPair == nil)
+                    .disabled(app.currentPair == nil || app.isHomeServer)
                 Divider()
-                Button("Reload Inbox") { app.reloadLibrary() }
+                Button(app.isHomeServer ? "Reload Sessions" : "Reload Inbox") { app.reloadLibrary() }
                     .keyboardShortcut("r", modifiers: .command)
-                Button("Check RAW Pairing") { app.checkPairing() }
-                    .disabled(app.sessions.isEmpty)
-                Button("Re-pair RAW Files…") { app.repairPairingInteractive() }
-                    .disabled(app.sessions.isEmpty)
-                Button("Remove Empty Sessions…") { app.beginRemoveEmptySessions() }
-                    .disabled(!app.canRemoveEmptySessions || !app.sessions.contains { $0.total == 0 })
-                    .help("Remove finalized session folders that hold only their sidecar")
+                // Local inbox repairs: a Home Server owns its files (§4.2).
+                if !app.isHomeServer {
+                    Button("Check RAW Pairing") { app.checkPairing() }
+                        .disabled(app.sessions.isEmpty)
+                    Button("Re-pair RAW Files…") { app.repairPairingInteractive() }
+                        .disabled(app.sessions.isEmpty)
+                    Button("Remove Empty Sessions…") { app.beginRemoveEmptySessions() }
+                        .disabled(!app.canRemoveEmptySessions || !app.sessions.contains { $0.total == 0 })
+                        .help("Remove finalized session folders that hold only their sidecar")
+                }
             }
             // The standard “PhotoCull Help” search item is replaced by the
             // app's own guide — the Controls sheet already answers “which key?”.
@@ -252,6 +256,21 @@ enum HomeServerWiring {
                 }
             }
         }
+        // The Immich queue of whichever library the window culls, resolved per
+        // call because the Home Server switch swaps the client underneath.
+        app.immichQueueSource = ImmichQueueSource(
+            status: { [weak app] in
+                if let remote = app?.client as? RemoteLibraryClient {
+                    return try await remote.immichStatus().map(summary)
+                }
+                return try await MacImmich.status().map(summary)
+            },
+            retry: { [weak app] in
+                if let remote = app?.client as? RemoteLibraryClient {
+                    return try await remote.retryImmich()
+                }
+                return try await MacImmich.retry()
+            })
         settings.probe = { server, token in
             do {
                 let client = try remoteClient(server: server, token: token, cfg: app.cfg,
@@ -288,6 +307,14 @@ enum HomeServerWiring {
                 return error.localizedDescription
             }
         }
+    }
+
+    private static func summary(_ status: ImmichStatusResponse) -> ImmichQueueSummary {
+        ImmichQueueSummary(pending: status.pending, failed: status.failed,
+                           failures: status.items.map {
+                               ImmichQueueFailure(stem: $0.stem, date: $0.date,
+                                                  lastError: $0.lastError)
+                           })
     }
 
     private static func remoteClient(server: String, token: String, cfg: PCConfig,
@@ -518,6 +545,19 @@ enum MacImmich {
                 RemoteCullWiring.log("immich: \(error)")
             }
         }
+    }
+
+    /// The running uploader's queue (`GET /api/immich/status`'s body), or nil
+    /// when this Mac runs none.
+    static func status() async throws -> ImmichStatusResponse? {
+        guard let uploader else { return nil }
+        return try await uploader.immichStatus()
+    }
+
+    /// Requeue every failed row through the running uploader.
+    static func retry() async throws -> Int {
+        guard let uploader else { return 0 }
+        return try await uploader.retryFailedImmich()
     }
 
     /// A finalize committed fresh rows: upload them now rather than after the
