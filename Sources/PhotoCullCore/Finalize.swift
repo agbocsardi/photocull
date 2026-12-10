@@ -57,6 +57,29 @@ public struct FinalizeResult: Sendable, Equatable {
     }
 }
 
+/// The session folder's Finalize lock, taken by a host *before* it claims the
+/// session in the store and held until the row is settled (`finalized`,
+/// `recovering` or `open` again). `Finalize.run` reuses it instead of taking
+/// its own, so there is no window in which a session is `finalizing` while its
+/// folder is unlocked; crash recovery takes the same lock before it decides a
+/// `finalizing` row was abandoned (docs/ARCHITECTURE.md §2.4).
+///
+/// It is the same cooperative flock every Finalize takes, so it contends with
+/// another process and with another open of the folder in this process alike.
+public final class FinalizeSessionLock {
+    let directory: FinalizeDirectory
+
+    /// Throws `FinalizeSafetyError` with `lockContention` when another owner holds
+    /// it, and a POSIX error (ENOENT for a missing folder) when it cannot be taken.
+    public init(cfg: PCConfig, date: String) throws {
+        directory = try FinalizeDirectory(Finalize.inboxFolder(cfg: cfg, date: date), lock: true)
+    }
+
+    /// Releases the lock now; deinit would too, but only once the last reference
+    /// (including any a finished worker closure kept) is gone.
+    public func release() { directory.releaseLock() }
+}
+
 public enum Finalize {
     public static func summary(cfg: PCConfig, date: String) throws -> FinalizeStats {
         try summarySnapshot(cfg: cfg, date: date).stats
@@ -132,18 +155,29 @@ public enum Finalize {
     /// read from `state.db` after claiming the session, and the folder's legacy
     /// `.photocull.json` is never read for it. Without one, the sidecar is the
     /// state (the stand-alone Core path).
+    ///
+    /// `lock`, when given, is the session lock the host took before claiming
+    /// the session; the run uses it and leaves releasing it to the host, which
+    /// holds it until the row is settled. Without one the run takes and
+    /// releases its own.
     package static func run(cfg: PCConfig, date: String, dump: Bool,
                             cropMode: CropExportMode, dumpOverride: URL?,
-                            hooks: FinalizeHooks, session provided: Session? = nil) throws -> FinalizeResult {
+                            hooks: FinalizeHooks, session provided: Session? = nil,
+                            lock held: FinalizeSessionLock? = nil) throws -> FinalizeResult {
         // Foreground work assertion; this option still allows idle system sleep.
         #if canImport(Darwin)
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                              reason: "PhotoCull finalize in progress")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         #endif
-        let input = try FinalizeDirectory(inboxFolder(cfg: cfg, date: date), lock: true)
+        let folder = try inboxFolder(cfg: cfg, date: date)
+        if let held, held.directory.url.path != folder.path {
+            throw FinalizeSafetyError("Session lock is for \(held.directory.url.path), not \(folder.path)")
+        }
+        let input = try held?.directory ?? FinalizeDirectory(folder, lock: true)
         // Finished OperationQueue closures may retain descriptors past return; ownership ends here, after drain.
-        defer { input.releaseLock() }
+        // A host's lock stays held until the host has settled the session row.
+        defer { if held == nil { input.releaseLock() } }
         // Only ENOENT means no record. Dangling links, unreadable records and directories block retries.
         var st = stat()
         if fstatat(input.fd, FinalizeRecovery.name, &st, AT_SYMLINK_NOFOLLOW) == 0 {

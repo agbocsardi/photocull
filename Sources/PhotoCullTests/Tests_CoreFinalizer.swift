@@ -642,6 +642,41 @@ func suiteCoreFinalizer() throws {
         checkEqual(later.reopened, [id], "once the lock is free it is settled")
     }
 
+    // MARK: - the session lock is taken before the claim
+
+    asyncBlock("lock-before-claim") {
+        let (root, cfg) = try tempLibrary("lock-before-claim")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFile(sessionFile(root, "2026-02-05", "DSCF0160.JPG"), Data(repeating: 0x55, count: 8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+        _ = try await backend.applyChanges(id: id, changes: [
+            SessionChange(stem: "DSCF0160", value: .decision(.keep), at: LibraryStore.nowMilliseconds()),
+        ])
+        let before = try LibraryStore(root: root)
+        let rev = try before.session(id: id)?.rev
+        before.close()
+        // A `finalizing` row whose folder is unlocked must always be an
+        // abandoned one, so a finalize that cannot take the lock never claims
+        // the row — not even briefly, which would have bumped `rev`.
+        let folder = sessionFolder(root, "2026-02-05")
+        let held = open(folder.path, O_RDONLY | O_DIRECTORY)
+        check(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "the stand-in owner takes the lock")
+        do {
+            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+            check(false, "a locked session is refused")
+        } catch let error as CullBackendError {
+            if case .locked = error { check(true, "a locked session is a retryable 409") }
+            else { check(false, "a locked session is a retryable 409 (got \(error))") }
+        }
+        _ = flock(held, LOCK_UN)
+        close(held)
+        let after = try LibraryStore(root: root)
+        defer { after.close() }
+        checkEqual(try after.session(id: id)?.status, .open, "the session stays open")
+        checkEqual(try after.session(id: id)?.rev, rev, "and was never claimed")
+    }
+
     // MARK: - an unstamped legacy decision survives the one-time import
 
     asyncBlock("legacy-unstamped") {

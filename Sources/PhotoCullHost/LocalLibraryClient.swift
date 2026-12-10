@@ -417,6 +417,21 @@ public struct LocalLibraryClient: LibraryClient {
               isDirectory.boolValue else {
             throw LibraryClientError.sessionFolderMissing(sessionID: sessionID)
         }
+        // The session lock comes before the claim and is held until the row is
+        // settled (this function's exit), so a `finalizing` row whose folder is
+        // unlocked is always an abandoned one: a client built meanwhile (its
+        // init runs crash recovery) leaves this finalize alone.
+        let lock: FinalizeSessionLock
+        do {
+            lock = try FinalizeSessionLock(cfg: configuration, date: date)
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID, reason: "Another Finalize owns session \(date); try again")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            throw LibraryClientError.sessionFolderMissing(sessionID: sessionID)
+        }
+        defer { lock.release() }
+
         // A `recovering` session resumes only once its interrupted moves really
         // are repaired; it is `finalizing` from there on, so it is not claimed
         // twice.
@@ -489,7 +504,7 @@ public struct LocalLibraryClient: LibraryClient {
                         committed = try FinalizeQueue.commit(store: store, sessionID: sessionID)
                     },
                     log: { message in log("\(date): \(message)") }),
-                session: session)
+                session: session, lock: lock)
             guard let record = committed else {
                 throw LibraryClientError.finalizeRefused(
                     sessionID: sessionID,

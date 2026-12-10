@@ -71,20 +71,6 @@ public enum ServerFinalize {
         return URL(fileURLWithPath: inbox).deletingLastPathComponent().appendingPathComponent("trash")
     }
 
-    /// True when another Finalize holds the session folder's lock right now. A missing folder is not locked.
-    public static func isLocked(cfg: PCConfig, date: String) -> Bool {
-        guard let folder = try? Finalize.inboxFolder(cfg: cfg, date: date) else { return false }
-        do {
-            let directory = try FinalizeDirectory(folder, lock: true)
-            directory.releaseLock()
-            return false
-        } catch let error as FinalizeSafetyError where error.lockContention {
-            return true
-        } catch {
-            return false
-        }
-    }
-
     /// The record Finalize leaves in the session folder when it stops between
     /// two moves (`FinalizeRecovery.name`). `run` refuses a folder that still has
     /// one instead of guessing the state of files it may have moved.
@@ -125,8 +111,10 @@ public enum ServerFinalize {
     /// stayed in the archive (docs/REMOTE-CULL.md §8).
     /// `session` is the culling state to move on — the store's, read after the
     /// session was claimed (docs/ARCHITECTURE.md §2.4); the folder's legacy
-    /// sidecar is not consulted.
-    public static func run(cfg: PCConfig, date: String, session: Session,
+    /// sidecar is not consulted. `lock` is the session lock the host took before
+    /// that claim (`FinalizeSessionLock`); the host releases it once the row is
+    /// settled.
+    public static func run(cfg: PCConfig, date: String, session: Session, lock: FinalizeSessionLock,
                            beforeMoves: ((FinalizePreparation) throws -> Void)? = nil,
                            commit: (() throws -> Void)? = nil,
                            log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
@@ -165,7 +153,7 @@ public enum ServerFinalize {
             // store's state, and JPG-only keepers keep their original
             // bytes.
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
-                                      dumpOverride: nil, hooks: hooks, session: session)
+                                      dumpOverride: nil, hooks: hooks, session: session, lock: lock)
         } catch let error as FinalizeSafetyError where error.lockContention {
             throw ServerFinalizeRefusal.locked("another Finalize owns session \(date); retry later")
         } catch let error as FinalizeSafetyError where error.destinationTaken {

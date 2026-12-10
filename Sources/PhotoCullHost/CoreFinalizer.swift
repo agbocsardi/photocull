@@ -96,6 +96,13 @@ public struct CoreFinalizer: SessionFinalizer {
             throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
         }
 
+        // The session lock comes before the claim and is held until the row is
+        // settled (this function's exit): a `finalizing` row whose folder is
+        // unlocked is then always an abandoned one, which is what startup
+        // recovery relies on (`LibraryCullBackend.recoverInterruptedFinalizes`).
+        let lock = try sessionLock(date: date, sessionID: sessionID)
+        defer { lock.release() }
+
         // A `recovering` session resumes only once its interrupted moves really
         // are repaired (`resumeRepairedSession`); it is `finalizing` from there
         // on, so it must not be claimed a second time.
@@ -156,6 +163,7 @@ public struct CoreFinalizer: SessionFinalizer {
                 cfg: cfg,
                 date: date,
                 session: session,
+                lock: lock,
                 beforeMoves: { preparation in
                     // §2.4 step 4/§5: the queue rows describe exactly the keepers
                     // this run is about to move — the state it acts on, the
@@ -232,6 +240,23 @@ public struct CoreFinalizer: SessionFinalizer {
                               total: result.total, keep: result.keep,
                               reject: result.reject, undecided: 0,
                               folder: date)
+    }
+
+    /// The session folder's Finalize lock, mapped onto the route: held elsewhere
+    /// is a retryable 409, a folder gone in the meantime a 404.
+    private func sessionLock(date: String, sessionID: String) throws -> FinalizeSessionLock {
+        do {
+            return try FinalizeSessionLock(cfg: cfg, date: date)
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            throw CullBackendError.locked("another Finalize owns session \(date); retry later")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
+        } catch let error as FinalizeSafetyError {
+            throw CullBackendError.scrubbedFailure(error.message, cfg: cfg)
+        } catch {
+            throw CullBackendError.scrubbedFailure("cannot lock session \(date): \(error.localizedDescription)",
+                                                   cfg: cfg)
+        }
     }
 
     /// `recovering` → `finalizing` for a session a crash left behind, or no-op
