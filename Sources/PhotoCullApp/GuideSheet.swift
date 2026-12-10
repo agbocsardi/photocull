@@ -95,7 +95,7 @@ struct GuideSheet: View {
 
     var body: some View {
         SheetShell(title: "Getting Started",
-                   subtitle: "PhotoCull is a fast, keyboard-first culler for RAW+JPG shoots. Four steps, no database, nothing destructive.",
+                   subtitle: "PhotoCull is a fast, keyboard-first culler for RAW+JPG shoots. Four steps, nothing destructive.",
                    width: 680) {
             VStack(alignment: .leading, spacing: 16) {
                 SheetGroup(title: "The workflow") {
@@ -132,13 +132,13 @@ struct GuideSheet: View {
                         GuidePromise(symbol: "sdcard",
                                      text: "The card is never modified — ingest copies, it never moves or deletes.")
                         GuidePromise(symbol: "checkmark.shield",
-                                     text: "Originals are never modified — crop, tilt and rotation live in the session's .photocull.json, not inside your photos.")
+                                     text: "Originals are never modified — crop, tilt and rotation live in the library's database, not inside your photos.")
                         GuidePromise(symbol: "trash",
                                      text: "Nothing is deleted outright — rejected photos move to the Trash, where you can get them back.")
                     }
                 }
 
-                Text("Photos you leave undecided are treated as keep when you finalize. Every decision is stored next to the photos, in the session folder's .photocull.json.")
+                Text("Photos you leave undecided are treated as keep when you finalize. Every decision is stored in the library's database (.photocull/state.db next to the inbox), never in your photos.")
                     .font(Typo.callout)
                     .foregroundStyle(Palette.tertiary)
                     .fixedSize(horizontal: false, vertical: true)

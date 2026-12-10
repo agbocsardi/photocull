@@ -85,6 +85,11 @@ public struct LocalLibraryClient: LibraryClient {
         self.trash = trash
         self.root = URL(fileURLWithPath: roots.root)
         self.inbox = URL(fileURLWithPath: roots.inbox)
+        // A crash mid-finalize leaves the session `finalizing`: hidden from every
+        // list and refusing every write, forever, unless something settles it
+        // (docs/ARCHITECTURE.md §2.4 step 3). Standalone Local mode has no
+        // `CullServerHost` to do it, so the client does, after the root gate.
+        LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg, log: log)
     }
 
     /// The client for a host that already runs the embedded server: it shares
@@ -301,9 +306,9 @@ public struct LocalLibraryClient: LibraryClient {
     /// 2. `FinalizeStorePolicy.stillArriving` - the server's declared-file check,
     ///    shared with `CoreFinalizer` - runs right after the claim.
     /// 3. The undecided count is reported, never a refusal (the Mac keeps them).
-    /// 4. The sidecar Finalize reads is built **from the store** and written: it
-    ///    is a write-through of the store's state, never a source (the one-time
-    ///    legacy import happened at `openInboxFolder`).
+    /// 4. The `Session` Finalize acts on is read **from the store** and handed
+    ///    to it directly; the folder's legacy `.photocull.json` is neither read
+    ///    nor written (the one-time import happened at `openInboxFolder`).
     /// 5. `Finalize.run` moves the files with the Mac's default hooks plus
     ///    `beforeMoves` - `FinalizeQueue.stage`, from the archive names that run
     ///    planned - and `allMoved` - `FinalizeQueue.commit`, which marks the
@@ -344,10 +349,8 @@ public struct LocalLibraryClient: LibraryClient {
                 guard record.status != .finalized else {
                     throw LibraryStoreError.sessionFinalized(id)
                 }
-                let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: record.folderName)
                 let summary = try FinalizeStorePolicy.summary(
-                    cfg: configuration, date: record.folderName, store: store,
-                    sessionID: id, folder: folder)
+                    cfg: configuration, date: record.folderName, store: store, sessionID: id)
                 return LibraryFinalizeSummary(session: record, stats: summary.stats,
                                               consent: summary.consent)
             }
@@ -443,12 +446,10 @@ public struct LocalLibraryClient: LibraryClient {
             log("\(date): \(counts.undecided) undecided photo(s) archived as keep")
         }
 
-        // What Finalize moves is the store's state, written through as the
-        // sidecar Finalize reads (never merged back).
+        // What Finalize moves is the store's state, handed to it directly.
+        let session: Session
         do {
-            try ServerFinalize.writeSidecar(
-                try FinalizeStorePolicy.sidecar(store: store, sessionID: sessionID, folder: folder),
-                cfg: configuration, date: date)
+            session = try FinalizeStorePolicy.session(store: store, sessionID: sessionID)
         } catch {
             reopen(store, sessionID: sessionID, resumed: resumed)
             throw LibraryClientError.finalizeRefused(
@@ -487,7 +488,8 @@ public struct LocalLibraryClient: LibraryClient {
                     allMoved: {
                         committed = try FinalizeQueue.commit(store: store, sessionID: sessionID)
                     },
-                    log: { message in log("\(date): \(message)") }))
+                    log: { message in log("\(date): \(message)") }),
+                session: session)
             guard let record = committed else {
                 throw LibraryClientError.finalizeRefused(
                     sessionID: sessionID,

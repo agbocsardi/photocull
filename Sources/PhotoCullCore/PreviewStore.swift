@@ -274,34 +274,6 @@ public enum PreviewStore {
         try writeAtomic(Data(SourceStamp(file).text(contentTag: tag).utf8), name: stampName, in: dir)
     }
 
-    /// After an original arrives, point a preview recorded against its
-    /// declared stamp at the file actually on disk, in case this filesystem
-    /// stored the modification time at a coarser resolution.
-    static func adoptSource(cfg: PCConfig, date: String, stem: String, declared file: UploadFile, source: URL) {
-        guard (try? validate(date, name: "date")) != nil,
-              (try? validate(stem, name: "stem")) != nil,
-              let actual = try? sourceStamp(source) else { return }
-        let base = cacheBaseName(forStem: stem)
-        let previewName = base + ".jpg"
-        let stampName = base + ".jpg.src"
-        guard let folder = try? directory(cfg: cfg, date: date) else { return }
-        let lock = lock(forPath: folder.appendingPathComponent(previewName).path)
-        lock.lock()
-        defer { lock.unlock() }
-        guard let dir = try? existingCacheDirectory(cfg: cfg, date: date) else { return }
-        let declaredStamp = SourceStamp(file)
-        guard actual != declaredStamp,
-              let stampData = try? readRegularFile(in: dir, name: stampName, maxBytes: 256),
-              let recorded = String(data: stampData, encoding: .utf8) else { return }
-        let parsed = parseStamp(recorded, expected: declaredStamp)
-        guard parsed.matched else { return }
-        var st = stat()
-        guard fstatat(dir.fd, previewName, &st, AT_SYMLINK_NOFOLLOW) == 0,
-              st.st_mode & S_IFMT == S_IFREG else { return }
-        let updated = parsed.contentTag.map { actual.text(contentTag: $0) } ?? actual.text
-        try? writeAtomic(Data(updated.utf8), name: stampName, in: dir)
-    }
-
     /// Generate every missing/stale preview for `date` in the background: low
     /// QoS, bounded concurrency, skipping the work already up to date. Cancel
     /// the returned task to stop it between photos; errors are swallowed (a

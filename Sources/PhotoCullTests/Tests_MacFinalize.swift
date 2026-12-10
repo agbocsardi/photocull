@@ -8,7 +8,7 @@ import PhotoCullServer
 // rejects to the macOS Trash (a synthetic seam here), `dump/` exports, an
 // undecided photo kept, a colliding archive name suffixed — while the queue and
 // the session state come from the store: claim first, the shared still-arriving
-// check, the sidecar built from the store, Immich rows staged from the archive
+// check, the state handed to Finalize from the store, Immich rows staged from the archive
 // names the run planned and committed `pending` in the transaction that marks
 // the session `finalized`, a refusal reopened and a failure held `recovering`.
 //
@@ -378,6 +378,22 @@ func suiteMacFinalize() throws {
         } catch {
             check(true, "an unrepaired recovering session is refused")
         }
+    }
+
+    // MARK: - a crash mid-finalize is settled when the local client starts
+
+    macFinalizeBlock("startup-recovery") {
+        let (root, cfg) = try library("startup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try write(inbox(root, "2026-04-08", "DSCF0070.JPG"))
+        let first = try LocalLibraryClient(cfg: cfg, mode: .real)
+        let id = try await openAndDecide(first, folder: "2026-04-08", [decide("DSCF0070", .keep)])
+        // The process died after the claim, before anything moved.
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: id)
+        store.close()
+        _ = try LocalLibraryClient(cfg: cfg, mode: .real)
+        checkEqual(try status(root, id), .open, "a standalone Mac start reopens a crashed finalize")
     }
 
     // MARK: - discarding an empty session's row

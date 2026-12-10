@@ -127,9 +127,14 @@ public enum Finalize {
                 hooks: FinalizeHooks(trash: syntheticTrash.map { handler in { url in try handler(url); return nil } }))
     }
 
+    /// `session`, when given, is the culling state to act on: a host whose
+    /// store is authoritative (docs/ARCHITECTURE.md §2.4) passes the state it
+    /// read from `state.db` after claiming the session, and the folder's legacy
+    /// `.photocull.json` is never read for it. Without one, the sidecar is the
+    /// state (the stand-alone Core path).
     package static func run(cfg: PCConfig, date: String, dump: Bool,
                             cropMode: CropExportMode, dumpOverride: URL?,
-                            hooks: FinalizeHooks) throws -> FinalizeResult {
+                            hooks: FinalizeHooks, session provided: Session? = nil) throws -> FinalizeResult {
         // Foreground work assertion; this option still allows idle system sleep.
         #if canImport(Darwin)
         let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
@@ -152,8 +157,10 @@ public enum Finalize {
             throw FinalizeSafetyError("Manual recovery required; retained claims in \(input.currentPath): \(leftovers.joined(separator: ", "))")
         }
         try input.verifyVisible()
+        // Captured either way: its identity is still checked before every claim
+        // and decides the emptied-folder cleanup, even when it is not the state.
         let sidecar = try FinalizeSidecar.capture(input)
-        let session = try sidecar.session()
+        let session = try provided ?? sidecar.session()
         try input.verifyVisible()
         let (pairs, orphans) = try FilePairs.scan(folder: input.url, jpgExts: cfg.jpgExtSet, rawExts: cfg.rawExtSet)
         let sources = pairs.flatMap { [$0.jpg] + ($0.raw.map { [$0] } ?? []) } + orphans
@@ -749,8 +756,10 @@ public enum Finalize {
     /// Like `runMulti`, but a failure after some dates finished returns those
     /// dates' totals (with `completedDates`) next to the error, so a caller can
     /// still hand completed sessions to their post-Finalize work.
+    /// `sessions` maps a date to the state `run` acts on for it (see `run`);
+    /// a date without one reads its sidecar.
     package static func runMultiPartial(cfg: PCConfig, dates: [String], dump: Bool, cropMode: CropExportMode,
-                                        hooks: FinalizeHooks) throws
+                                        hooks: FinalizeHooks, sessions: [String: Session] = [:]) throws
         -> (result: FinalizeResult, error: Error?) {
         var total = FinalizeResult(sessions: 0, archived: 0, trashed: 0, dumped: 0, cropped: 0, dumpFolder: "")
         guard !dates.isEmpty else { return (total, nil) }
@@ -760,7 +769,8 @@ public enum Finalize {
         for date in dates {
             let result: FinalizeResult
             do {
-                result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil, hooks: hooks)
+                result = try run(cfg: cfg, date: date, dump: dump, cropMode: cropMode, dumpOverride: dump ? folder : nil,
+                                 hooks: hooks, session: sessions[date])
             } catch {
                 return (total, error)
             }

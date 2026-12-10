@@ -71,25 +71,7 @@ public enum ServerFinalize {
         return URL(fileURLWithPath: inbox).deletingLastPathComponent().appendingPathComponent("trash")
     }
 
-    /// Writes `session` into the session folder's `.photocull.json`.
-    ///
-    /// The API's store is authoritative for decisions and edits
-    /// (docs/ARCHITECTURE.md §2.4), while Finalize's own machinery still reads the
-    /// sidecar: a host merges the sidecar and the store per field and calls this
-    /// with the result before `run`, so the moves act on exactly that state. The
-    /// folder is opened the way `run` opens it (a pinned, no-follow descriptor),
-    /// so a symlinked or replaced folder is refused with nothing written.
-    public static func writeSidecar(_ session: Session, cfg: PCConfig, date: String) throws {
-        try FinalizeDirectory.basename(date)
-        // Through the session-folder lock the Mac's saves and Finalize take, as a
-        // per-field merge with what is on disk *now* (larger stamp wins): a Mac
-        // save that landed after `session` was built is kept, not overwritten.
-        let folder = try Finalize.inboxFolder(cfg: cfg, date: date)
-        try SessionStore.merge(session, folder: folder, retryFor: 2)
-    }
-
-    /// True when another writer (a running Finalize, or a sidecar save) holds the
-    /// session folder's lock right now. A missing folder is not locked.
+    /// True when another Finalize holds the session folder's lock right now. A missing folder is not locked.
     public static func isLocked(cfg: PCConfig, date: String) -> Bool {
         guard let folder = try? Finalize.inboxFolder(cfg: cfg, date: date) else { return false }
         do {
@@ -129,7 +111,7 @@ public enum ServerFinalize {
     /// `beforeMoves`, when provided, runs under the session lock after every
     /// refusal check (readiness, trash destinations and strict archive
     /// destinations) has passed and before any photo moves, with the exact
-    /// sidecar and files Finalize is about to move: its JPG pairs (each with its
+    /// state and files Finalize is about to move: its JPG pairs (each with its
     /// RAW when it has one) and every RAW-only stem. Throwing refuses the
     /// finalize with nothing moved.
     ///
@@ -141,7 +123,10 @@ public enum ServerFinalize {
     /// `log` reports decisions that are not errors — such as an edited keeper
     /// whose render failed or could not preserve EXIF, so its original JPG
     /// stayed in the archive (docs/REMOTE-CULL.md §8).
-    public static func run(cfg: PCConfig, date: String,
+    /// `session` is the culling state to move on — the store's, read after the
+    /// session was claimed (docs/ARCHITECTURE.md §2.4); the folder's legacy
+    /// sidecar is not consulted.
+    public static func run(cfg: PCConfig, date: String, session: Session,
                            beforeMoves: ((FinalizePreparation) throws -> Void)? = nil,
                            commit: (() throws -> Void)? = nil,
                            log: @escaping (String) -> Void = { _ in }) throws -> ServerFinalizeResult {
@@ -177,10 +162,10 @@ public enum ServerFinalize {
         do {
             // No dump: the server Finalize writes no dump folder. RAW-backed
             // edited keepers are rendered natively via image-core from the
-            // authoritative sidecar, and JPG-only keepers keep their original
+            // store's state, and JPG-only keepers keep their original
             // bytes.
             result = try Finalize.run(cfg: cfg, date: date, dump: false, cropMode: .original,
-                                      dumpOverride: nil, hooks: hooks)
+                                      dumpOverride: nil, hooks: hooks, session: session)
         } catch let error as FinalizeSafetyError where error.lockContention {
             throw ServerFinalizeRefusal.locked("another Finalize owns session \(date); retry later")
         } catch let error as FinalizeSafetyError where error.destinationTaken {
@@ -195,7 +180,7 @@ public enum ServerFinalize {
             log("\(date): \(result.editFallbacks) edited keeper(s) kept their original JPG")
         }
         // The archived names are not reported onward: this run staged its queue
-        // rows from the sidecar and pairs it moved (PhotoCullHost's
+        // rows from the state and pairs it moved (PhotoCullHost's
         // `FinalizeQueue`), so nothing here has to describe the archive again.
         return ServerFinalizeResult(total: counted.total, keep: counted.keep,
                                     reject: counted.reject,
@@ -211,7 +196,7 @@ public enum ServerFinalize {
         // files on disk, orphan RAWs included — the store's declared but
         // unlanded files were refused before the claim). Undecided photos are
         // counted here a second time on purpose: the route counted the store's
-        // rows, while this counts the sidecar Finalize acts on, under its lock.
+        // rows, while this counts them against the files on disk, under the lock.
         let stems = Set(preparation.stems)
         var keep = 0, reject = 0, undecided = 0
         for stem in stems {
