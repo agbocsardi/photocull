@@ -682,6 +682,7 @@ final class AppState: ObservableObject {
             }
             try applied.save()
         } catch {
+            nextClient?.stop()
             fail("Could not apply settings: \(error.localizedDescription)")
             return false
         }

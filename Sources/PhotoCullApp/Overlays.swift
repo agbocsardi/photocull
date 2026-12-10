@@ -305,15 +305,15 @@ struct FinalizeSheet: View {
 
 // MARK: - Empty session cleanup
 
-/// Confirmation for removing finalized leftovers: session folders that hold
-/// only their `.photocull.json` sidecar. Anything else in the folder keeps
-/// it, so only genuinely empty sessions are ever listed here.
+/// Confirmation for removing legacy finalized leftovers: session folders that
+/// hold only a legacy `.photocull.json` sidecar. Anything else in the folder
+/// keeps it, so only genuinely empty legacy sessions are ever listed here.
 struct RemoveEmptySessionsSheet: View {
     @EnvironmentObject var app: AppState
 
     var body: some View {
         SheetShell(title: "Remove Empty Sessions",
-                   subtitle: "These session folders have no photos left, only their .photocull.json. Removing them deletes that file and the folder.",
+                   subtitle: "These session folders have no photos left, only a legacy .photocull.json sidecar. Removing them deletes that file and the folder.",
                    width: 560) {
             SheetGroup(title: "Empty sessions") {
                 VStack(alignment: .leading, spacing: 4) {
@@ -329,7 +329,7 @@ struct RemoveEmptySessionsSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button("Remove") { app.confirmRemoveEmptySessions() }
                 .keyboardShortcut(.defaultAction)
-                .help("Delete the listed sidecar-only session folders and their sidecars")
+                .help("Delete the listed empty session folders and their legacy sidecars")
         }
     }
 }

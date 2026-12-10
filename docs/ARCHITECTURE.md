@@ -1,6 +1,6 @@
 # PhotoCull — Unified Client-Server Architecture
 
-Status: **proposed target architecture (2026-12-09)**.
+Status: **implemented (2026-12-10)**.
 Supersedes the dual-library Mac↔server peer-sync model in [REMOTE-CULL.md](REMOTE-CULL.md) §2, §7–§10 while preserving the core safety gates (`LibraryMode`, `FinalizeSafety`, loopback-only API + `tailscale serve` HTTPS) and the portable Rust image core ([IMAGE-PIPELINE.md](IMAGE-PIPELINE.md)).
 
 ---
@@ -301,9 +301,9 @@ One `ImmichUploader` actor in `PhotoCullHost` (or `PhotoCullCore` + `PhotoCullIm
 
 ---
 
-## 7. Staged Migration Plan
+## 7. Staged Migration (Completed)
 
-Detailed slice-by-slice checklist lives in [2026-12-09_unified-architecture_TODO.md](../2026-12-09_unified-architecture_TODO.md). Each slice builds, passes `scripts/test.sh` and the pinned Linux `swift:6.2-noble` Docker build, and preserves live-data isolation:
+All six slices are implemented and verified against `scripts/test.sh`, `scripts/check-all.sh`, and the pinned Linux `swift:6.2-noble` Docker build while preserving live-data isolation:
 
 1. **Slice 0 — Trim dead weight:** Remove Mac→Server edit-render upload routes and `syncEdits`.
 2. **Slice 1 — `CSQLite` + `LibraryStore`:** Vendor SQLite amalgamation, implement `LibraryStore` (schema, WAL, transactions, one-time `.photocull.json` auto-import, disk reconcile, `immich_queue`), verify on macOS + Linux.

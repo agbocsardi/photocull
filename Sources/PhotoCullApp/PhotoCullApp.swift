@@ -108,7 +108,7 @@ struct PhotoCullApp: App {
                         .disabled(app.sessions.isEmpty)
                     Button("Remove Empty Sessions…") { app.beginRemoveEmptySessions() }
                         .disabled(!app.canRemoveEmptySessions || !app.sessions.contains { $0.total == 0 })
-                        .help("Remove finalized session folders that hold only their sidecar")
+                        .help("Remove empty session folders that hold only a legacy .photocull.json sidecar")
                 }
             }
             // The standard “PhotoCull Help” search item is replaced by the
