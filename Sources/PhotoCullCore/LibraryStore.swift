@@ -275,11 +275,21 @@ public final class LibraryStore {
 
     /// Opens (creating if needed) `<root>/.photocull/state.db` and brings its
     /// schema up to `schemaVersion`.
+    ///
+    /// The mode gate judges `root` after realpath, not what lies beneath it, so
+    /// `.photocull` and `state.db` must be the root's own entries: the folder is
+    /// pinned as a real directory and SQLite opens the canonical path with
+    /// `SQLITE_OPEN_NOFOLLOW`, refusing a symlink planted at either.
     public init(root: URL) throws {
-        let directory = root.appendingPathComponent(".photocull", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        guard let canonicalRoot = LibraryMode.canonical(root.path) else {
+            throw finalizePOSIX("realpath \(root.path)")
+        }
+        _ = try FinalizeDirectory(URL(fileURLWithPath: canonicalRoot, isDirectory: true))
+            .ensureChildDirectory(".photocull")
         let path = Self.databasePath(root: root).path
-        let database = try SQLiteDatabase(path: path)
+        let database = try SQLiteDatabase.openNoFollow(
+            path: Self.databasePath(root: URL(fileURLWithPath: canonicalRoot, isDirectory: true)).path)
         do {
             try database.configure()
         } catch {

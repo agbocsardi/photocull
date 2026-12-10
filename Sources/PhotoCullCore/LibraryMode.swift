@@ -205,11 +205,15 @@ public enum LibraryMode: Equatable, Sendable {
 
     /// Canonical containment of `path` in `root`, for an existing or not-yet
     /// existing path: realpath resolves only what exists, so containment is
-    /// judged from the deepest existing ancestor.
+    /// judged from the deepest existing ancestor. The missing suffix is never
+    /// resolved, so it may not contain `..` (or `.`): `<root>/missing/../../x`
+    /// would otherwise be judged by `<root>` while the kernel opens `x`.
     private static func contains(_ path: String, root: String) -> Bool {
         var candidate = PCConfig.expandHome(path)
         var resolved = canonical(candidate)
         while resolved == nil {
+            let name = (candidate as NSString).lastPathComponent
+            guard name != "..", name != "." else { return false }
             let parent = (candidate as NSString).deletingLastPathComponent
             guard parent != candidate else { return false }
             candidate = parent
@@ -245,8 +249,9 @@ public enum LibraryMode: Equatable, Sendable {
                          "PhotoCull dev root is not a real directory: \(dir)")
         }
         // Refuse symlinked data subfolders under the dev root so a planted link
-        // cannot redirect DEV Finalize/Ingest into real data.
-        for sub in ["inbox", "archive", "dump", "export"] {
+        // cannot redirect DEV Finalize/Ingest, the store (`.photocull/state.db`)
+        // or the trash into real data.
+        for sub in ["inbox", "archive", "dump", "export", ".photocull", "trash"] {
             var st = stat()
             let path = devRoot + "/" + sub
             if lstat(path, &st) == 0 {

@@ -272,12 +272,14 @@ public enum InboxReconcile {
 
     /// The inbox's child folders, minus dot entries, in directory order. A
     /// missing inbox is an empty library, not an error (docs/REMOTE-CULL.md §6).
+    /// Only real directories count (lstat): a symlink in the inbox is never a
+    /// session folder, so it cannot lead a scan out of the library.
     public static func inboxFolders(inbox: URL) -> [URL] {
         let entries = (try? FileManager.default.contentsOfDirectory(
-            at: inbox, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            at: inbox, includingPropertiesForKeys: nil)) ?? []
         return entries.filter { entry in
             guard entry.lastPathComponent.utf8.first != UInt8(ascii: ".") else { return false }
-            return (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            return isDirectory(entry)
         }
     }
 

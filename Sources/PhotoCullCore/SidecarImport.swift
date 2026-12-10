@@ -109,9 +109,9 @@ extension LibraryStore {
                                 now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionOpenResult {
         try Self.validateInboxFolderName(folderName)
         let folder = inboxURL(inbox).appendingPathComponent(folderName, isDirectory: true)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
+        // lstat, not fileExists: a symlink in the inbox is never a session folder.
+        var st = stat()
+        guard lstat(folder.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else {
             throw LibraryStoreError.invalidValue("not an inbox folder: \(folderName)")
         }
 
