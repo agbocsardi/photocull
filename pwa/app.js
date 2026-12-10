@@ -178,7 +178,10 @@ function wireEvents() {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
   }
 
-  el.refresh.addEventListener('click', () => loadSessions());
+  el.refresh.addEventListener('click', () => {
+    loadSessions();
+    loadHealth(); // the Immich queue line too
+  });
   el.listParkedDiscard.addEventListener('click', () => discardParked());
   el.listImmichRetry.addEventListener('click', () => retryImmich());
   el.listErrorRetry.addEventListener('click', () => loadSessions());
@@ -198,6 +201,7 @@ function wireEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       state.events?.resume();
+      loadHealth(); // Immich events were missed while hidden
       if (state.view === 'cull') {
         pollOnce();
         startPoll();
@@ -310,6 +314,7 @@ async function startWithToken(token) {
     onConnect: () => {
       if (authGen !== state.authGen) return;
       scheduleLiveRefresh(); // the bus has no replay: catch up after a drop
+      loadHealth(); // including the Immich queue depth
     },
     onAuthError: () => {
       if (authGen !== state.authGen) return;
@@ -470,13 +475,14 @@ async function showSessions() {
   await loadSessions();
 }
 
-/** Health's `immich` object (present only on a host that uploads): a notice
- * with Retry while any file failed for good. */
+/** Health's `immich` object (present only on a host that uploads): the queue
+ * depth while anything is pending or failed, with Retry for failed files. */
 function renderImmich(immich) {
+  const pending = immich ? num(immich.pending) : 0;
   const failed = immich ? num(immich.failed) : 0;
-  el.listImmich.hidden = failed === 0;
-  el.listImmichText.textContent =
-    `${failed} Immich upload${failed === 1 ? '' : 's'} failed on the host.`;
+  el.listImmich.hidden = pending === 0 && failed === 0;
+  el.listImmichRetry.hidden = failed === 0;
+  el.listImmichText.textContent = `Immich: ${pending} pending · ${failed} failed`;
 }
 
 async function retryImmich() {

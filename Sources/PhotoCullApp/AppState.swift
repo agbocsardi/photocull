@@ -160,11 +160,19 @@ final class AppState: ObservableObject {
     private var openToken = 0
     /// The open session's photo rows by stem: the cached EXIF summary lives here.
     private var photoRecords: [String: PhotoRecord] = [:]
-    /// Home Server mode: full-res originals fetched for 1:1 zoom or Preview, by
-    /// stem, for the open session (the display file is only a 2048 px preview).
-    private var originalURLs: [String: URL] = [:]
-    /// Stems whose original fetch is in flight, so a zoom burst asks once.
-    private var originalFetches: Set<String> = []
+    /// Home Server mode: original fetches in flight (1:1 zoom, Preview), shared
+    /// by every caller asking for the same photo of the same client, so a zoom
+    /// burst asks once and a Preview during a zoom download still opens. Only
+    /// in-flight work is shared: each new request goes through the client's own
+    /// validated cache lookup.
+    private var originalFetches: [OriginalKey: Task<URL?, Never>] = [:]
+    private struct OriginalKey: Hashable {
+        let generation: Int
+        let sessionID: String
+        let stem: String
+    }
+    /// Bumped per client swap: a fetch started against an older client is obsolete.
+    private var clientGeneration = 0
     /// The session a file operation must open again once the list is refetched
     /// (a finalize that failed after some files moved, an ingest).
     private var pendingReopen: String?
@@ -599,7 +607,6 @@ final class AppState: ObservableObject {
         openSessionID = nil
         openRev = 0
         photoRecords = [:]
-        originalURLs = [:]
         info = PhotoInfo()
         cropMode = false
         cropBase = nil
@@ -620,6 +627,9 @@ final class AppState: ObservableObject {
     /// fixture mode and while a bulk file operation runs.
     func updateConfig(_ new: PCConfig) -> Bool {
         guard permitsOrdinaryIO() else { return false }
+        // config.toml and its folders are this Mac's library: a Home Server
+        // window must not create local folders or save local settings.
+        guard !isHomeServer else { toastMessage("Settings for this Mac’s library apply in Local mode"); return false }
         guard bulkOperation == nil else { toastMessage("Wait for the file operation to finish"); return false }
         guard !cropMode else { toastMessage("Commit or cancel the crop draft first"); return false }
         guard modal != .removeEmptySessions else { return false }
@@ -661,6 +671,8 @@ final class AppState: ObservableObject {
     /// config on disk alone.
     private func swapClient(to next: LibraryClient, cfg applied: PCConfig) {
         client = next
+        clientGeneration &+= 1
+        originalFetches = [:]
         clearActiveSession()
         imageLoader.invalidate()
         thumbs.clear()
@@ -736,7 +748,6 @@ final class AppState: ObservableObject {
             openSessionID = nil
             openRev = 0
             photoRecords = [:]
-            originalURLs = [:]
             index = 0
             cropMode = false
             cropBase = nil
@@ -789,7 +800,6 @@ final class AppState: ObservableObject {
         writeQueue.confirm(snapshot)
         let view = writeQueue.merge(Self.viewSession(snapshot), sessionID: snapshot.session.id)
         if !fresh, let current = session { current.adopt(view) } else { session = view }
-        if fresh { originalURLs = [:] }
         openSessionID = snapshot.session.id
         openRev = snapshot.session.rev
         photoRecords = Dictionary(snapshot.photos.map { ($0.stem, $0) },
@@ -1451,22 +1461,25 @@ final class AppState: ObservableObject {
     }
 
     /// The full-res JPG of `stem` in the open Home Server session, through the
-    /// client's bounded original cache. `done` runs on the main actor with nil
-    /// when the session changed or the original is unavailable.
+    /// client's validated, bounded original cache. `done` runs on the main actor
+    /// for every caller, with nil when the original is unavailable; it is not
+    /// called when the client or the open session changed meanwhile.
     private func fetchOriginal(stem: String, _ done: @escaping (URL?) -> Void) {
-        if let url = originalURLs[stem], FileManager.default.fileExists(atPath: url.path) {
-            done(url)
-            return
+        guard let client, let id = openSessionID else { return }
+        let key = OriginalKey(generation: clientGeneration, sessionID: id, stem: stem)
+        let task: Task<URL?, Never>
+        if let running = originalFetches[key] {
+            task = running
+        } else {
+            task = Task { try? await client.image(sessionID: id, stem: stem, variant: .original).url }
+            originalFetches[key] = task
         }
-        guard let client, let id = openSessionID, !originalFetches.contains(stem) else { return }
-        originalFetches.insert(stem)
         Task { [weak self] in
-            let asset = try? await client.image(sessionID: id, stem: stem, variant: .original)
+            let url = await task.value
             guard let self else { return }
-            self.originalFetches.remove(stem)
-            guard self.openSessionID == id else { done(nil); return }
-            if let asset { self.originalURLs[stem] = asset.url }
-            done(asset?.url)
+            if self.originalFetches[key] == task { self.originalFetches[key] = nil }
+            guard self.clientGeneration == key.generation, self.openSessionID == id else { return }
+            done(url)
         }
     }
 

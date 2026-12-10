@@ -89,20 +89,40 @@ struct SettingsView: View {
         readOnly || app.bulkOperation != nil || !changed || !draft.config.validate().isEmpty
     }
 
-    /// The page the window shows. Follows the library mode, and picking a page
-    /// switches the mode when it can (a Home Server needs a saved address first,
-    /// so its page also holds the setup).
-    @State private var page: LibraryPage = HomeServerSettings.shared.enabled ? .homeServer : .local
+    /// The page picked while this Mac's own library is open: the Home Server
+    /// page is also where a server is set up, before any switch.
+    @State private var localPage: LibraryPage = .local
     @ObservedObject private var homeServer = HomeServerSettings.shared
 
     enum LibraryPage: Hashable { case local, homeServer }
+
+    /// The page follows the *adopted* mode (`app.isHomeServer`, set only when a
+    /// client swap completed), never the requested one: a refused or pending
+    /// switch cannot show one library's controls while the other is open.
+    private var page: Binding<LibraryPage> {
+        Binding(
+            get: { app.isHomeServer ? .homeServer : localPage },
+            set: { wanted in
+                if app.isHomeServer {
+                    // Leaving the Home Server is a switch request; the page
+                    // moves when the swap completes.
+                    if wanted == .local { homeServer.setEnabled(false) }
+                } else {
+                    localPage = wanted
+                }
+            })
+    }
+
+    /// This Mac's library settings may be edited: it is the adopted library and
+    /// no switch to the Home Server is requested.
+    private var localEditable: Bool { !app.isHomeServer && !homeServer.enabled }
 
     var body: some View {
         VStack(spacing: 0) {
             // docs/ARCHITECTURE.md §4.3: one mutually exclusive Library choice.
             // Each mode shows only its own settings, so a Home Server window
             // cannot edit this Mac's folders, exports, Immich or phone server.
-            Picker("Library", selection: $page) {
+            Picker("Library", selection: page) {
                 Text("Local Library").tag(LibraryPage.local)
                 Text("Home Server").tag(LibraryPage.homeServer)
             }
@@ -113,7 +133,7 @@ struct SettingsView: View {
             .disabled(readOnly)
             .help("Cull this Mac’s own library, or a library on your Home Server.")
             TabView {
-                if page == .local {
+                if page.wrappedValue == .local, localEditable {
                     FoldersTab(draft: draft, readOnly: readOnly)
                         .tabItem { Label("Folders", systemImage: "folder") }
                     FilesTab(draft: draft, readOnly: readOnly)
@@ -122,11 +142,17 @@ struct SettingsView: View {
                         .tabItem { Label("Finalize", systemImage: "checkmark.circle") }
                     RemoteCullPanel(remote: .shared)
                         .tabItem { Label("Share with phone", systemImage: "iphone") }
+                } else if page.wrappedValue == .local {
+                    // A switch away from this Mac's library is still pending.
+                    Text("Switching libraries…")
+                        .font(Typo.body)
+                        .foregroundStyle(Palette.secondary)
+                        .tabItem { Label("Library", systemImage: "arrow.triangle.2.circlepath") }
                 } else {
                     HomeServerPanel()
                         .tabItem { Label("Home Server", systemImage: "server.rack") }
                 }
-                GeneralTab(draft: draft, readOnly: readOnly)
+                GeneralTab(draft: draft, readOnly: readOnly, localEditable: localEditable)
                     .tabItem { Label("General", systemImage: "gearshape") }
             }
             Divider().overlay(Palette.separator)
@@ -134,14 +160,8 @@ struct SettingsView: View {
         }
         .frame(width: 560, height: 500)
         .background(Palette.window)
-        .onChange(of: page) { _, wanted in
-            let on = wanted == .homeServer
-            if on != homeServer.enabled, !on || homeServer.canSwitch { homeServer.setEnabled(on) }
-        }
-        // A refused swap puts the switch back: the page follows the mode.
-        .onChange(of: homeServer.enabled) { _, on in
-            if on { page = .homeServer } else if homeServer.configured { page = .local }
-        }
+        // Back on this Mac's library after a completed swap: show its settings.
+        .onChange(of: app.isHomeServer) { _, on in if !on { localPage = .local } }
     }
 
     /// Problems from the draft, then the shared action row.
@@ -160,15 +180,19 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.tertiary)
                 }
                 Spacer(minLength: 0)
-                Button("Revert") { draft.adopt(app.cfg) }
-                    .disabled(!changed)
-                    .help("Discard unapplied changes.")
-                Button("Apply") {
-                    if app.updateConfig(draft.config) { draft.adopt(app.cfg) }
+                // config.toml describes this Mac's library only: nothing to
+                // apply while a Home Server is (or is becoming) the library.
+                if localEditable {
+                    Button("Revert") { draft.adopt(app.cfg) }
+                        .disabled(!changed)
+                        .help("Discard unapplied changes.")
+                    Button("Apply") {
+                        if app.updateConfig(draft.config) { draft.adopt(app.cfg) }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(applyDisabled)
+                    .help("Save settings and reload the library. Missing folders are created.")
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(applyDisabled)
-                .help("Save settings and reload the library. Missing folders are created.")
             }
         }
         .padding(Metric.sheetPadding)
@@ -559,6 +583,7 @@ private struct GeneralTab: View {
     @EnvironmentObject var app: AppState
     @ObservedObject var draft: SettingsDraft
     var readOnly: Bool
+    var localEditable: Bool
 
     var body: some View {
         ScrollView {
@@ -590,7 +615,7 @@ private struct GeneralTab: View {
                     .help("Select config.toml in Finder.")
                 }
                 Button("Restore Defaults") { draft.adopt(LibraryMode.current == .dev ? PCConfig.devDefaultConfig() : PCConfig.defaultConfig()) }
-                    .disabled(readOnly)
+                    .disabled(readOnly || !localEditable)
                     .help("Restore the default configuration. Click Apply to save.")
             }
             .padding(Metric.sheetPadding)

@@ -9,12 +9,13 @@ import PhotoCullCore
 // Server mode. Both are Host types, and the headless checks compile app sources
 // against PhotoCullCore only, so the entry point installs the reads as closures.
 
-/// One failed upload, as the status row lists it.
-struct ImmichQueueFailure: Equatable, Identifiable {
+/// One failed upload, as the status row lists it. A photo's JPG and RAW are
+/// separate queue rows with the same date and stem, so this is no identity:
+/// the list keys rows by position.
+struct ImmichQueueFailure: Equatable {
     var stem: String
     var date: String
     var lastError: String?
-    var id: String { date + "/" + stem }
 }
 
 /// The queue as the last read saw it.
@@ -57,7 +58,7 @@ struct ImmichQueueSection: View {
             Text("\(queue.pending) pending · \(queue.failed) failed")
                 .font(Typo.callout)
                 .foregroundStyle(queue.failed > 0 ? Palette.warning : Palette.secondary)
-            ForEach(queue.failures.prefix(5)) { item in
+            ForEach(Array(queue.failures.prefix(5).enumerated()), id: \.offset) { _, item in
                 Text("\(item.date)/\(item.stem): \(item.lastError ?? "failed")")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.secondary)
