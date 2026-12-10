@@ -1022,7 +1022,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             guard let relPath = try? cacheRelPath(kind: .original, sessionID: session.id,
                                                  stem: file.stem),
                   let source = spoolFileURL(relPath: file.relPath),
-                  let destination = cacheFileURL(relPath: relPath) else { return false }
+                  let destination = cacheFileURL(relPath: relPath),
+                  (try? store.requireRealDirectory(source.deletingLastPathComponent())) != nil
+            else { return false }
             // A move interrupted after its rename left the file in the cache: the
             // verified bytes are there, only the row is behind.
             // The host verified the bytes that were sent; the spool copy must
@@ -1040,9 +1042,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             if FileManager.default.fileExists(atPath: source.path)
                 || !FileManager.default.fileExists(atPath: destination.path) {
                 do {
-                    try FileManager.default.createDirectory(
-                        at: destination.deletingLastPathComponent(),
-                        withIntermediateDirectories: true)
+                    try store.requireRealDirectory(destination.deletingLastPathComponent(),
+                                                   create: true)
                     // The verified bytes are the spool copy's, so a destination
                     // left by an interrupted move is simply replaced.
                     try? FileManager.default.removeItem(at: destination)
@@ -1062,7 +1063,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
             evictOriginals()
         case .raw:
-            if let url = spoolFileURL(relPath: file.relPath) {
+            if let url = spoolFileURL(relPath: file.relPath),
+               (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil {
                 try? FileManager.default.removeItem(at: url)
             }
             _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .raw)
@@ -1097,7 +1099,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         _ = try? store.removeSpoolSession(id: sessionID)
         var folders: [String] = []
         for file in files {
-            guard let url = spoolFileURL(relPath: file.relPath) else { continue }
+            guard let url = spoolFileURL(relPath: file.relPath),
+                  (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil
+            else { continue }
             try? FileManager.default.removeItem(at: url)
             let folder = url.deletingLastPathComponent()
             guard folder.deletingLastPathComponent().standardizedFileURL
@@ -1497,7 +1501,7 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             throw RemoteLibraryError.invalidComponent(relPath)
         }
         let folder = destination.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try store.requireRealDirectory(folder, create: true)
         let temp = folder.appendingPathComponent(
             ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
         try bytes.write(to: temp)
@@ -1525,7 +1529,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     }
 
     private func removeCacheFile(relPath: String) {
-        guard let url = cacheFileURL(relPath: relPath) else { return }
+        guard let url = cacheFileURL(relPath: relPath),
+              (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil else { return }
         try? FileManager.default.removeItem(at: url)
     }
 

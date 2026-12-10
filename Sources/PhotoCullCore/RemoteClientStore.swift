@@ -211,9 +211,11 @@ public final class RemoteClientStore: @unchecked Sendable {
 
     private let db: SQLiteDatabase
     private let lock = NSLock()
+    /// realpath of `rootURL`, the anchor `requireRealDirectory` pins from.
+    private let canonicalRoot: String
 
-    public convenience init(root: String) throws {
-        try self.init(root: URL(fileURLWithPath: root, isDirectory: true))
+    public convenience init(root: String, mode: LibraryMode = LibraryMode.current) throws {
+        try self.init(root: URL(fileURLWithPath: root, isDirectory: true), mode: mode)
     }
 
     /// Opens (creating if needed) `client.db` and its folders, and brings the
@@ -223,8 +225,9 @@ public final class RemoteClientStore: @unchecked Sendable {
     /// is written (never into the real library or config), and what lies
     /// beneath it must be the root's own entries: `spool`, `cache` and its
     /// subfolders are pinned as real directories and SQLite opens the canonical
-    /// `client.db` with `SQLITE_OPEN_NOFOLLOW`.
-    public init(root: URL) throws {
+    /// `client.db` with `SQLITE_OPEN_NOFOLLOW`. `mode` names whose root this
+    /// is: a root resolving into another mode's client root is refused.
+    public init(root: URL, mode: LibraryMode = LibraryMode.current) throws {
         guard !LibraryMode.realDataContains(root.path) else {
             throw RemoteClientStoreError.invalidValue("client root resolves into real data: \(root.path)")
         }
@@ -236,14 +239,19 @@ public final class RemoteClientStore: @unchecked Sendable {
             throw RemoteClientStoreError.invalidValue("client root resolves into real data: \(root.path)")
         }
         // Each mode has its own client root: one that resolves into another
-        // mode's (a symlinked `remote/dev` -> `remote/real`) is refused.
-        for mode in [LibraryMode.dev, .real] {
-            guard let modeRoot = Self.defaultRoot(mode: mode),
-                  root.standardizedFileURL.path != modeRoot.path,
-                  let resolved = LibraryMode.resolvedSpelling(modeRoot.path) else { continue }
-            guard canonicalRoot != resolved, !canonicalRoot.hasPrefix(resolved + "/") else {
+        // mode's (a symlinked `remote/dev` -> `remote/real`) is refused. Both
+        // sides are resolved and compared case-insensitively (APFS default),
+        // which can only refuse more, never let a different spelling through.
+        let mine = canonicalRoot.lowercased()
+        for other in [LibraryMode.dev, .real] where other != mode {
+            guard let otherRoot = Self.defaultRoot(mode: other) else { continue }
+            guard let resolved = LibraryMode.resolvedSpelling(otherRoot.path)?.lowercased() else {
                 throw RemoteClientStoreError.invalidValue(
-                    "client root resolves into the \(mode) client root: \(root.path)")
+                    "the \(other) client root cannot be resolved: \(otherRoot.path)")
+            }
+            guard mine != resolved, !mine.hasPrefix(resolved + "/"), !resolved.hasPrefix(mine + "/") else {
+                throw RemoteClientStoreError.invalidValue(
+                    "client root resolves into the \(other) client root: \(root.path)")
             }
         }
         let pinned = try FinalizeDirectory(URL(fileURLWithPath: canonicalRoot, isDirectory: true))
@@ -262,11 +270,33 @@ public final class RemoteClientStore: @unchecked Sendable {
             throw error
         }
         self.rootURL = root
+        self.canonicalRoot = canonicalRoot
         self.databasePath = path
         self.db = database
     }
 
     deinit { db.close() }
+
+    /// Pins every folder from the client root down to `url` (a folder under
+    /// `spool/` or `cache/`) as a real, non-symlink directory, creating missing
+    /// ones when `create`. Callers run it before writing or unlinking inside a
+    /// session folder, so a symlinked session folder cannot redirect them.
+    public func requireRealDirectory(_ url: URL, create: Bool = false) throws {
+        let base = rootURL.path, target = url.path
+        guard target.hasPrefix(base + "/") else {
+            throw RemoteClientStoreError.invalidValue("not inside the client root: \(target)")
+        }
+        var directory = try FinalizeDirectory(URL(fileURLWithPath: canonicalRoot, isDirectory: true))
+        for name in target.dropFirst(base.count + 1).split(separator: "/").map(String.init) {
+            if create {
+                directory = try directory.ensureChildDirectory(name)
+            } else if let next = try directory.openExistingChildDirectory(name) {
+                directory = next
+            } else {
+                throw finalizePOSIX("open \(directory.currentPath)/\(name)", code: ENOENT)
+            }
+        }
+    }
 
     public func close() { locked { db.close() } }
 

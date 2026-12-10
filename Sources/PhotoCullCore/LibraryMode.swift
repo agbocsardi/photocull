@@ -250,7 +250,11 @@ public enum LibraryMode: Equatable, Sendable {
             let root = resolvedSpelling(devRoot)
             precondition(root != nil, "PhotoCull dev root cannot be resolved: \(devRoot)")
             for real in realDataRoots() {
-                guard let r = resolvedSpelling(real) else { continue }
+                // An indeterminate protected root fails closed: it might be
+                // exactly where the dev root would land.
+                let spelled = resolvedSpelling(real)
+                precondition(spelled != nil, "PhotoCull real-data root cannot be resolved: \(real)")
+                let r = spelled!
                 precondition(root! != r && !root!.hasPrefix(r + "/") && !r.hasPrefix(root! + "/"),
                              "PhotoCull dev root overlaps real data: \(root!)")
             }
@@ -282,14 +286,27 @@ public enum LibraryMode: Equatable, Sendable {
     }
 
     /// Where `path` lands once created: realpath of its deepest existing
-    /// ancestor plus the missing suffix, or nil when that suffix contains `.`
-    /// or `..` (it is never resolved, so it cannot be judged).
-    static func resolvedSpelling(_ path: String) -> String? {
+    /// ancestor plus the missing suffix. A dangling symlink on the way is
+    /// followed by hand (creating through it lands at its target). Nil when
+    /// that cannot be judged: a missing suffix with `.` or `..`, a link loop,
+    /// or an entry that exists but neither resolves nor is a readable link.
+    static func resolvedSpelling(_ path: String, hops: Int = 0) -> String? {
+        guard hops < 32 else { return nil }
         var candidate = PCConfig.expandHome(path)
         var suffix: [String] = []
+        func appendingSuffix(_ base: String) -> String {
+            suffix.reversed().reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+        }
         while true {
-            if let base = canonical(candidate) {
-                return suffix.reversed().reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+            if let base = canonical(candidate) { return appendingSuffix(base) }
+            var st = stat()
+            if lstat(candidate, &st) == 0 {
+                guard st.st_mode & S_IFMT == S_IFLNK,
+                      let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate)
+                else { return nil }
+                let parent = (candidate as NSString).deletingLastPathComponent
+                let next = target.hasPrefix("/") ? target : parent + "/" + target
+                return resolvedSpelling(appendingSuffix(next), hops: hops + 1)
             }
             let name = (candidate as NSString).lastPathComponent
             let parent = (candidate as NSString).deletingLastPathComponent
