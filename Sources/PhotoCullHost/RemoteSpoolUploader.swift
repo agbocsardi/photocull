@@ -268,79 +268,45 @@ extension RemoteLibraryClient {
     /// SSE connect — the host is obviously reachable — and by the uploader's own
     /// timer while spool sessions remain. A kick wakes a parked uploader at once.
     public func kickUploader() {
-        let waiter: CheckedContinuation<Void, Never>? = withStateLock {
-            guard !stopped else { return nil }
-            uploadKick = true
-            if uploaderTask == nil {
-                uploaderTask = Task { [weak self] in
-                    await self?.runUploader()
-                    guard let self else { return }
-                    let restart: Bool = self.withStateLock { () -> Bool in
-                        self.uploaderTask = nil
-                        // A kick that landed exactly as the task finished.
-                        return self.uploadKick && !self.stopped
-                    }
-                    if restart, !Task.isCancelled { self.kickUploader() }
+        withStateLock { () -> Void in
+            guard !stopped else { return }
+            uploadSignal.kick()
+            guard uploaderTask == nil else { return }
+            let signal = uploadSignal
+            // The loop holds the client weakly: only for one bounded pass at a
+            // time, never while it waits, so a client nobody holds goes away.
+            uploaderTask = Task { [weak self] in
+                var backoff = Self.initialRetryDelay
+                while !Task.isCancelled {
+                    signal.consume()
+                    guard let wait = await self?.uploadIteration(backoff: &backoff) else { break }
+                    if Task.isCancelled { break }
+                    await signal.wait(seconds: wait)
                 }
-            }
-            let waiter = uploadWaiter
-            uploadWaiter = nil
-            return waiter
-        }
-        waiter?.resume()
-    }
-
-    func runUploader() async {
-        // Backoff while the host is unreachable; a kick (an SSE connect, an
-        // ingest) cuts any wait short.
-        var backoff = Self.initialRetryDelay
-        while !Task.isCancelled {
-            withStateLock { uploadKick = false }
-            let sessions = (try? store.spoolSessions()) ?? []
-            if sessions.isEmpty { return }
-            let wait: Double
-            if await uploadPass(sessions) {
-                wait = Self.uploadInterval
-                backoff = Self.initialRetryDelay
-            } else {
-                wait = backoff
-                backoff = min(backoff * 2, Self.maxRetryDelay)
-            }
-            if Task.isCancelled { return }
-            await waitForUploadKick(seconds: wait)
-        }
-    }
-
-    /// Parks until a kick, `seconds`, or cancellation — whichever comes first.
-    /// No polling: the kick resumes the parked continuation directly.
-    func waitForUploadKick(seconds: Double) async {
-        let timer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.resumeUploadWaiter()
-        }
-        defer { timer.cancel() }
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                let now: Bool = withStateLock {
-                    if uploadKick || stopped || Task.isCancelled { return true }
-                    uploadWaiter = continuation
-                    return false
+                guard let self else { return }
+                let restart: Bool = self.withStateLock { () -> Bool in
+                    self.uploaderTask = nil
+                    // A kick that landed exactly as the task finished.
+                    return signal.pending && !self.stopped
                 }
-                if now { continuation.resume() }
+                if restart, !Task.isCancelled { self.kickUploader() }
             }
-        } onCancel: {
-            resumeUploadWaiter()
         }
     }
 
-    func resumeUploadWaiter() {
-        let waiter: CheckedContinuation<Void, Never>? = withStateLock {
-            let waiter = uploadWaiter
-            uploadWaiter = nil
-            return waiter
+    /// One pass over the spool, and how long to wait before the next: the
+    /// normal interval after a pass that reached the host, the growing backoff
+    /// (2 s → 60 s) after one that did not. Nil when the spool is empty.
+    func uploadIteration(backoff: inout Double) async -> Double? {
+        let sessions = (try? store.spoolSessions()) ?? []
+        if sessions.isEmpty { return nil }
+        if await uploadPass(sessions) {
+            backoff = Self.initialRetryDelay
+            return Self.uploadInterval
         }
-        waiter?.resume()
+        let wait = backoff
+        backoff = min(backoff * 2, Self.maxRetryDelay)
+        return wait
     }
 
     /// How one session's pass ended: carry on, stop this session, or stop the
@@ -451,9 +417,15 @@ extension RemoteLibraryClient {
         }
         switch reply.status {
         case 200:
+            guard !isStopped else { return .stopped }
             _ = try? store.markSessionRegistered(id: session.id)
             return .go
-        case 400, 409, 410:
+        case 410:
+            // The host finalized this session (from the phone, while this Mac
+            // was away): its spool copy is no longer owed to anyone.
+            sessionGone(session.id)
+            return .stopped
+        case 400, 409:
             // The host will never accept this manifest (another declaration, an
             // unusable id or name, a session that is gone): retrying cannot
             // help, so the session is paused with the host's own words.
@@ -517,6 +489,7 @@ extension RemoteLibraryClient {
                 log("upload: \(session.id)/\(stem): the preview answered HTTP \(reply.status)")
                 continue
             }
+            guard !isStopped else { return .stopped }
             _ = try? store.markPreviewUploaded(sessionID: session.id, stem: stem)
             cachePreview(sessionID: session.id, stem: stem, jpeg: jpeg)
         }
@@ -527,11 +500,11 @@ extension RemoteLibraryClient {
     /// `cache_index` row a downloaded one has, so opening the session never
     /// fetches its own bytes back from the host.
     func cachePreview(sessionID: String, stem: String, jpeg: Data) {
-        guard let relPath = try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: stem),
+        guard !isStopped, let relPath = try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: stem),
               let destination = try? writeCacheFile(relPath: relPath, bytes: jpeg) else { return }
         _ = try? record(destination, kind: .preview, sessionID: sessionID, stem: stem,
                         relPath: relPath, bytes: jpeg, etag: "")
-        evictPreviews()
+        evictPreviews(keeping: [relPath])
     }
 
     /// Uploads one kind of a session's files, one at a time, oldest row first.
@@ -617,13 +590,20 @@ extension RemoteLibraryClient {
                   let stream = Self.bodyStream(of: url, from: offset) else {
                 return pause(session, file: file)
             }
+            guard let id = try? Self.component(session.id),
+                  let name = try? Self.component(file.name) else { return .stopped }
+            let path = "/api/uploads/sessions/\(id)/files/\(name)?offset=\(offset)"
             let reply: HTTPReply
             do {
-                reply = try await send("PUT", path: "/api/uploads/sessions/"
-                    + "\(try Self.component(session.id))/files/\(try Self.component(file.name))"
-                    + "?offset=\(offset)",
-                    bodyStream: stream, length: file.size - offset,
-                    timeout: Self.fileUploadTimeout)
+                guard let sent = try await sendWatchingRejects(
+                    path: path, stream: stream, length: file.size - offset,
+                    watch: file.kind == .raw ? (session.id, file.stem) : nil) else {
+                    // Rejected while it was on its way: the host keeps the
+                    // partial bytes, and nothing more of this RAW is sent.
+                    log("upload: \(session.id)/\(file.name): rejected mid-upload; stopped sending it")
+                    return .go
+                }
+                reply = sent
             } catch {
                 log("upload: \(session.id)/\(file.name): \(error.localizedDescription)")
                 return .offline
@@ -642,6 +622,37 @@ extension RemoteLibraryClient {
             }
         }
         return finishUploaded(session, file: file) ? .go : .stopped
+    }
+
+    /// The file PUT. For a RAW (`watch`), the host's reject set is re-read
+    /// every `rejectRecheckInterval` while the bytes stream, and the upload is
+    /// cancelled the moment its stem is rejected — answered as nil. A recheck
+    /// that fails leaves the upload alone.
+    func sendWatchingRejects(path: String, stream: InputStream, length: Int64,
+                             watch: (sessionID: String, stem: String)?) async throws -> HTTPReply? {
+        guard let watch else {
+            return try await send("PUT", path: path, bodyStream: stream, length: length,
+                                  timeout: Self.fileUploadTimeout)
+        }
+        return try await withThrowingTaskGroup(of: HTTPReply?.self) { group in
+            group.addTask {
+                try await self.send("PUT", path: path, bodyStream: stream, length: length,
+                                    timeout: Self.fileUploadTimeout)
+            }
+            group.addTask {
+                while true {
+                    try await Task.sleep(nanoseconds: UInt64(Self.rejectRecheckInterval
+                                                              * 1_000_000_000))
+                    if case let .success(rejected) = await self.currentRejects(
+                        sessionID: watch.sessionID), rejected.contains(watch.stem) {
+                        return nil
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { return nil }
+            return first
+        }
     }
 
     /// One spool file from `offset` to its end, streamed from disk: a RAW is
@@ -674,6 +685,7 @@ extension RemoteLibraryClient {
         }
         guard reply.status == 200 else {
             log("upload: \(sessionID): the upload state answered HTTP \(reply.status)")
+            if reply.status == 410 { sessionGone(sessionID) }
             return .gone
         }
         guard let body = try? JSONDecoder().decode(UploadSessionResponse.self, from: reply.body) else {
@@ -691,6 +703,9 @@ extension RemoteLibraryClient {
     /// JPG into the bounded `cache/originals/` cache (so 1:1 zoom still needs no
     /// request), a RAW deleted outright (it is never displayed).
     func finishUploaded(_ session: RemoteSpoolSession, file: RemoteSpoolFile) -> Bool {
+        // A stopped client leaves the rows as they are: the next one resumes
+        // from the host's state, which already has these bytes.
+        guard !isStopped else { return false }
         guard (try? store.markFileUploaded(sessionID: session.id, stem: file.stem,
                                            kind: file.kind)) != nil else { return false }
         switch file.kind {
@@ -710,6 +725,20 @@ extension RemoteLibraryClient {
                 log("upload: \(session.id)/\(file.name): the spool copy no longer matches the "
                     + "verified hash; dropping it, the original will be re-fetched")
                 try? FileManager.default.removeItem(at: source)
+                _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
+                return true
+            }
+            // No spool copy left: an interrupted move may have put it in the
+            // cache. Only bytes that hash to the verified sha256 are adopted;
+            // anything else is dropped and re-fetched from the host on demand.
+            if !FileManager.default.fileExists(atPath: source.path),
+               FileManager.default.fileExists(atPath: destination.path),
+               (try? SyncHash.hex(fileAt: destination.path)) != file.sha256 {
+                log("upload: \(session.id)/\(file.name): the cached copy does not match the "
+                    + "verified hash; dropping it, the original will be re-fetched")
+                try? FileManager.default.removeItem(at: destination)
+                _ = try? store.removeCacheEntry(kind: .original, sessionID: session.id,
+                                                stem: file.stem)
                 _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
                 return true
             }
@@ -736,7 +765,10 @@ extension RemoteLibraryClient {
                                             etag: Self.hashTag(file.sha256))
             }
             _ = try? store.markFileEvicted(sessionID: session.id, stem: file.stem, kind: .jpg)
-            evictOriginals()
+            evictOriginals(keeping: [relPath])
+            // The display bytes of this photo moved from `spool/` into the
+            // cache: the UI holds the old path, so it is told to refetch.
+            publish(.sessionChanged(id: session.id, rev: Self.assetsMovedRev))
         case .raw:
             if let url = spoolFileURL(relPath: file.relPath) {
                 try? FileManager.default.removeItem(at: url)
@@ -786,6 +818,70 @@ extension RemoteLibraryClient {
             let folder = store.spoolURL.appendingPathComponent(name, isDirectory: true)
             try? FileManager.default.removeItem(at: folder)
         }
+    }
+}
+/// The uploader's wake-up: `kick()` sets a flag and resumes a parked
+/// `wait`, the timer resumes it after `seconds`, and `stop()` makes every
+/// later wait return at once. No polling.
+final class UploadSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var kicked = false
+    private var stopped = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    /// Whether a kick arrived since the last `consume()`.
+    var pending: Bool { lock.withLock { kicked } }
+
+    func consume() { lock.withLock { kicked = false } }
+
+    func kick() {
+        let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+            kicked = true
+            return take()
+        }
+        waiter?.resume()
+    }
+
+    func stop() {
+        let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+            stopped = true
+            return take()
+        }
+        waiter?.resume()
+    }
+
+    /// Parks until a kick, `seconds`, `stop()` or cancellation.
+    func wait(seconds: Double) async {
+        let timer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.wake()
+        }
+        defer { timer.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let now: Bool = lock.withLock {
+                    if kicked || stopped || Task.isCancelled { return true }
+                    waiter = continuation
+                    return false
+                }
+                if now { continuation.resume() }
+            }
+        } onCancel: {
+            wake()
+        }
+    }
+
+    private func wake() {
+        let waiter: CheckedContinuation<Void, Never>? = lock.withLock { take() }
+        waiter?.resume()
+    }
+
+    /// Call with the lock held.
+    private func take() -> CheckedContinuation<Void, Never>? {
+        let taken = waiter
+        waiter = nil
+        return taken
     }
 }
 #endif

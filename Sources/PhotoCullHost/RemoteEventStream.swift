@@ -14,29 +14,23 @@ extension RemoteLibraryClient {
     /// One subscription's reader: connect, parse frames, reconnect with backoff
     /// until the consumer stops iterating. A successful connect after the first
     /// yields `.resync` (the bus has no replay) and drains the outbox.
-    func readEvents(into continuation: ChangeRelay) async {
-        var delay = Self.initialReconnectDelay
+    ///
+    /// Static, holding the client weakly: only for one connection (or one
+    /// poll) at a time, never across the reconnect wait, so a client nobody
+    /// holds is not kept alive by its own reader.
+    static func readEvents(client weakClient: WeakClient, into continuation: ChangeRelay) async {
+        var delay = initialReconnectDelay
         // §3.1: while the stream is down, the session list's `rev`s stand in
         // for it. Nil until the first poll of an outage.
         var polledRevs: [String: Int64]?
         while !Task.isCancelled {
-            let connected: Bool
-            do {
-                connected = try await streamEvents(into: continuation)
-            } catch {
-                if Task.isCancelled { return }
-                log("events: \(error.localizedDescription); reconnecting in \(Int(delay))s")
-                connected = false
-            }
-            if connected {
-                polledRevs = nil
-            } else if !Task.isCancelled {
-                polledRevs = await pollRevs(previous: polledRevs, into: continuation)
+            guard let connected = await connectOnce(weakClient, polledRevs: &polledRevs,
+                                                    delay: delay, into: continuation) else {
+                return
             }
             // A host that answered and then dropped starts from the first wait,
             // so a flapping connection is not punished with minutes of silence.
-            delay = connected ? Self.initialReconnectDelay
-                : min(delay * 2, Self.maxReconnectDelay)
+            delay = connected ? initialReconnectDelay : min(delay * 2, maxReconnectDelay)
             if Task.isCancelled { return }
             do {
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -44,6 +38,32 @@ extension RemoteLibraryClient {
                 return
             }
         }
+    }
+
+    /// One connection (or, failing that, one `rev` poll) with the client held
+    /// strongly for its duration only. Nil when the client is gone.
+    private static func connectOnce(_ weakClient: WeakClient, polledRevs: inout [String: Int64]?,
+                                    delay: Double, into continuation: ChangeRelay) async -> Bool? {
+        guard let client = weakClient.value else { return nil }
+        let connected: Bool
+        do {
+            connected = try await client.streamEvents(into: continuation)
+        } catch {
+            if Task.isCancelled { return nil }
+            client.log("events: \(error.localizedDescription); reconnecting in \(Int(delay))s")
+            connected = false
+        }
+        if connected {
+            polledRevs = nil
+        } else if !Task.isCancelled {
+            polledRevs = await client.pollRevs(previous: polledRevs, into: continuation)
+        }
+        return connected
+    }
+
+    final class WeakClient: @unchecked Sendable {
+        weak var value: RemoteLibraryClient?
+        init(_ value: RemoteLibraryClient) { self.value = value }
     }
 
     /// One `rev` poll while the event stream is down: the first successful
@@ -60,6 +80,12 @@ extension RemoteLibraryClient {
         var revs: [String: Int64] = [:]
         for summary in body.sessions { revs[summary.id] = summary.rev }
         guard let previous, Set(previous.keys) == Set(revs.keys) else {
+            // A spool session the host stopped listing is asked about: only
+            // its `410` (in `fetchDetail`) drops the local copy.
+            let spoolIDs = Set(((try? store.spoolSessions()) ?? []).filter(\.registered).map(\.id))
+            for id in spoolIDs.subtracting(revs.keys).sorted() {
+                _ = try? await fetchDetail(id: id)
+            }
             continuation.push(.resync)
             return revs
         }
@@ -75,43 +101,44 @@ extension RemoteLibraryClient {
         try await requireHealth()
         // However this connection ends, the next one re-checks the host.
         defer { forgetHealth() }
-        let (bytes, response) = try await transport.bytes(path: "/api/events")
-        guard let http = response as? HTTPURLResponse else {
-            throw RemoteLibraryError.serverError(status: 0,
-                                                 message: "the event response is not HTTP")
-        }
-        guard http.statusCode == 200 else {
-            throw RemoteLibraryError.serverError(status: http.statusCode,
-                                                 message: "the event stream answered HTTP "
-                                                     + "\(http.statusCode)")
-        }
-        let reconnected: Bool = withStateLock { () -> Bool in
-            let seen = sawEventConnect
-            sawEventConnect = true
-            return seen
-        }
-        if reconnected {
-            // Whatever happened while the stream was down is not replayed.
-            continuation.push(.resync)
-        }
-        kickOutboxFlush()
-        kickUploader()
-        log("events: connected")
+        return try await transport.stream(path: "/api/events") { bytes, response in
+            guard let http = response as? HTTPURLResponse else {
+                throw RemoteLibraryError.serverError(status: 0,
+                                                     message: "the event response is not HTTP")
+            }
+            guard http.statusCode == 200 else {
+                throw RemoteLibraryError.serverError(status: http.statusCode,
+                                                     message: "the event stream answered HTTP "
+                                                         + "\(http.statusCode)")
+            }
+            let reconnected: Bool = withStateLock { () -> Bool in
+                let seen = sawEventConnect
+                sawEventConnect = true
+                return seen
+            }
+            if reconnected {
+                // Whatever happened while the stream was down is not replayed.
+                continuation.push(.resync)
+            }
+            kickOutboxFlush()
+            kickUploader()
+            log("events: connected")
 
-        // Frames are split on the blank line that ends them. They are read from
-        // the byte stream rather than through `AsyncBytes.lines`, which would
-        // keep the frame delimiter to itself: a frame's last line would then
-        // never look complete to a line-at-a-time parser.
-        var pending: [UInt8] = []
-        for try await byte in bytes {
-            if Task.isCancelled { return true }
-            pending.append(byte)
-            guard let end = Self.frameTerminator(ending: pending) else { continue }
-            let frame = String(decoding: pending.dropLast(end), as: UTF8.self)
-            pending.removeAll(keepingCapacity: true)
-            handleFrame(frame, into: continuation)
+            // Frames are split on the blank line that ends them. They are read from
+            // the byte stream rather than through `AsyncBytes.lines`, which would
+            // keep the frame delimiter to itself: a frame's last line would then
+            // never look complete to a line-at-a-time parser.
+            var pending: [UInt8] = []
+            for try await byte in bytes {
+                if Task.isCancelled { return true }
+                pending.append(byte)
+                guard let end = Self.frameTerminator(ending: pending) else { continue }
+                let frame = String(decoding: pending.dropLast(end), as: UTF8.self)
+                pending.removeAll(keepingCapacity: true)
+                handleFrame(frame, into: continuation)
+            }
+            return true
         }
-        return true
     }
 
     /// How many bytes end `pending` as an SSE frame terminator: a blank line,

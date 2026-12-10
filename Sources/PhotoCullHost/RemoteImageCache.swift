@@ -97,7 +97,10 @@ extension RemoteLibraryClient {
         withStateLock { snapshots[sessionID] = nil }
     }
 
-    func displayAsset(sessionID: String, stem: String) async throws -> LibraryImageAsset {
+    /// `evict: false` leaves the LRU pass to the caller (a session load evicts
+    /// once, keeping every asset it hands out).
+    func displayAsset(sessionID: String, stem: String,
+                      evict: Bool = true) async throws -> LibraryImageAsset {
         let wanted = stem.uppercased()
         if let asset = cachedAsset(kind: .preview, sessionID: sessionID, stem: wanted)
             ?? revalidatedAsset(kind: .preview, sessionID: sessionID, stem: wanted) {
@@ -116,11 +119,13 @@ extension RemoteLibraryClient {
             throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
                                                       variant: .display)
         }
+        guard !isStopped else { throw RemoteLibraryError.stopped }
         let relPath = try cacheRelPath(kind: .preview, sessionID: sessionID, stem: wanted)
         let destination = try writeCacheFile(relPath: relPath, bytes: reply.body)
+        guard !isStopped else { throw RemoteLibraryError.stopped }
         let asset = try record(destination, kind: .preview, sessionID: sessionID, stem: wanted,
                                relPath: relPath, bytes: reply.body, etag: reply.eTag ?? "")
-        evictPreviews()
+        if evict { evictPreviews(keeping: [relPath]) }
         return asset
     }
 
@@ -153,11 +158,12 @@ extension RemoteLibraryClient {
                 throw RemoteLibraryError.hashMismatch(sessionID: sessionID, stem: stem)
             }
         }
+        guard !isStopped else { throw RemoteLibraryError.stopped }
         let relPath = try cacheRelPath(kind: .original, sessionID: sessionID, stem: wanted)
         let destination = try writeCacheFile(relPath: relPath, bytes: bytes)
         let asset = try record(destination, kind: .original, sessionID: sessionID, stem: wanted,
                                relPath: relPath, bytes: bytes, etag: etag)
-        evictOriginals()
+        evictOriginals(keeping: [relPath])
         return asset
     }
 
@@ -187,8 +193,9 @@ extension RemoteLibraryClient {
         return nil
     }
 
-    func evictOriginals() {
-        guard let evicted = try? store.evictLRU(kind: .original, maxBytes: originalsCapBytes) else {
+    func evictOriginals(keeping: Set<String> = []) {
+        guard let evicted = try? store.evictLRU(kind: .original, maxBytes: originalsCapBytes,
+                                                keeping: keeping) else {
             return
         }
         for path in evicted { removeCacheFile(relPath: path) }
@@ -196,8 +203,9 @@ extension RemoteLibraryClient {
 
     /// `cache/previews/` has its own, generous budget (§4.2): every open
     /// session's previews fit, and only shoots nobody looked at age out.
-    func evictPreviews() {
-        guard let evicted = try? store.evictLRU(kind: .preview, maxBytes: previewsCapBytes) else {
+    func evictPreviews(keeping: Set<String> = []) {
+        guard let evicted = try? store.evictLRU(kind: .preview, maxBytes: previewsCapBytes,
+                                                keeping: keeping) else {
             return
         }
         for path in evicted { removeCacheFile(relPath: path) }
@@ -223,7 +231,8 @@ extension RemoteLibraryClient {
                 let stem = stems[index]
                 index += 1
                 group.addTask {
-                    (stem, try? await self.displayAsset(sessionID: sessionID, stem: stem))
+                    (stem, try? await self.displayAsset(sessionID: sessionID, stem: stem,
+                                                        evict: false))
                 }
             }
             while let finished = await group.next() {
@@ -232,10 +241,15 @@ extension RemoteLibraryClient {
                 let stem = stems[index]
                 index += 1
                 group.addTask {
-                    (stem, try? await self.displayAsset(sessionID: sessionID, stem: stem))
+                    (stem, try? await self.displayAsset(sessionID: sessionID, stem: stem,
+                                                        evict: false))
                 }
             }
         }
+        // One LRU pass per load, never removing a preview it hands out.
+        evictPreviews(keeping: Set(assets.keys.compactMap {
+            try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: $0)
+        }))
         return assets
     }
 }

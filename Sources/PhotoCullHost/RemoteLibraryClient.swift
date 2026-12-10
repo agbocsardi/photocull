@@ -64,6 +64,8 @@ public enum RemoteLibraryError: Error, Equatable, Sendable, LocalizedError {
     /// A path component the client is about to use in a cache or spool path is
     /// not a single plain component.
     case invalidComponent(String)
+    /// The client was stopped (the app swapped it out); it sends nothing more.
+    case stopped
 
     public var errorDescription: String? {
         switch self {
@@ -83,6 +85,8 @@ public enum RemoteLibraryError: Error, Equatable, Sendable, LocalizedError {
             return "The full-resolution JPG of \(stem) did not match the hash the server named."
         case let .invalidComponent(value):
             return "Refused a path component for the local cache: \(value)"
+        case .stopped:
+            return "This Home Server connection was closed."
         }
     }
 }
@@ -147,12 +151,11 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     var retryTask: Task<Void, Never>?
     /// The one background uploader task per client (nil while it is not running).
     var uploaderTask: Task<Void, Never>?
-    /// Set by `kickUploader()`; cleared when the uploader starts a pass, so a kick
-    /// that arrives mid-pass starts another one instead of being lost.
-    var uploadKick = false
-    /// The uploader parked between passes; a kick, its timer, or `stop()`
-    /// resumes it (exactly once: whoever takes it out of here resumes it).
-    var uploadWaiter: CheckedContinuation<Void, Never>?
+    /// The uploader's wake-up: a kick, its timer or `stop()`. Its own object,
+    /// so the parked uploader holds the signal and not the client.
+    let uploadSignal = UploadSignal()
+    /// The outbox drain a (re)connect started, so `stop()` can end it.
+    var flushTask: Task<Void, Never>?
     /// Every live `changes()` reader, so `stop()` can end them.
     var readers: [UUID: (task: Task<Void, Never>, relay: ChangeRelay)] = [:]
     /// Set once by `stop()`: nothing new is started afterwards.
@@ -228,25 +231,54 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// invalidated — which is also what releases its delegate. Rows already in
     /// `client.db` stay; the next client picks them up.
     public func stop() {
-        let (tasks, relays, waiter): ([Task<Void, Never>], [ChangeRelay],
-                                      CheckedContinuation<Void, Never>?) = withStateLock {
+        let (tasks, relays): ([Task<Void, Never>], [ChangeRelay]) = withStateLock {
             stopped = true
-            let tasks = [uploaderTask, retryTask].compactMap { $0 } + readers.values.map(\.task)
+            let tasks = [uploaderTask, retryTask, flushTask].compactMap { $0 }
+                + readers.values.map(\.task)
             let relays = readers.values.map(\.relay)
             readers = [:]
             uploaderTask = nil
             retryTask = nil
-            let waiter = uploadWaiter
-            uploadWaiter = nil
-            return (tasks, relays, waiter)
+            flushTask = nil
+            return (tasks, relays)
         }
         for task in tasks { task.cancel() }
         for relay in relays { relay.finish() }
-        waiter?.resume()
+        uploadSignal.stop()
+        // Requests are refused from here on and in-flight ones cancelled; the
+        // uploader and cache writers also check `isStopped` after each await,
+        // so nothing reaches client.db or the caches through a late reply.
         transport.invalidate()
     }
 
     var isStopped: Bool { withStateLock { stopped } }
+
+    /// The `rev` a client-made `sessionChanged` carries when only local asset
+    /// paths moved (a spool JPG moved into the cache): above any host `rev`,
+    /// so every UI refetches the session; nothing stores it as a revision.
+    public static let assetsMovedRev = Int64.max
+
+    /// Pushes a change to every live `changes()` subscriber.
+    func publish(_ change: LibraryChange) {
+        let relays = withStateLock { readers.values.map(\.relay) }
+        for relay in relays { relay.push(change) }
+    }
+
+    /// The host confirmed (`410`) that a session is finalized: the same cleanup
+    /// a `session_finalized` event does — its caches and spool copy go, and the
+    /// UI hears it. Never inferred from a session merely missing from a list.
+    func sessionGone(_ id: String) {
+        guard !isStopped else { return }
+        log("session \(id) is finalized on the host; dropping its local copy")
+        purgeSessionCaches(sessionID: id)
+        dropSpool(sessionID: id)
+        publish(.sessionFinalized(id: id))
+    }
+
+    static func isGone(_ error: any Error) -> Bool {
+        if case let RemoteLibraryError.serverError(status, _) = error, status == 410 { return true }
+        return false
+    }
     // MARK: - Health
 
     /// `GET /api/health`, checked before the client is used as a library: a
@@ -549,8 +581,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // behind gets one `.resync`, never a silent gap.
         let relay = ChangeRelay(limit: LocalLibraryClient.changeBufferLimit)
         let key = UUID()
-        let reader: Task<Void, Never> = Task { [weak self] in
-            await self?.readEvents(into: relay)
+        let weakSelf = WeakClient(self)
+        let reader: Task<Void, Never> = Task {
+            await Self.readEvents(client: weakSelf, into: relay)
         }
         let started: Bool = withStateLock { () -> Bool in
             guard !stopped else { return false }

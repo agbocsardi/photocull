@@ -14,6 +14,8 @@ extension RemoteLibraryClient {
     func fetchDetail(id: String) async throws -> SessionDetail {
         let reply = try await send("GET", path: "/api/sessions/\(try Self.component(id))")
         guard reply.status == 200 else {
+            // 410 is the host's own word that the session is finalized.
+            if reply.status == 410 { sessionGone(id) }
             throw Self.remoteError(reply, context: "session \(id)")
         }
         return try JSONDecoder().decode(SessionDetail.self, from: reply.body)

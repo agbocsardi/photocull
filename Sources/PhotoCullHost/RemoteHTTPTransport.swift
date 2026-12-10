@@ -21,6 +21,16 @@ final class RemoteHTTPTransport: @unchecked Sendable {
 
     let origin: URL
     private let session: URLSession
+    /// Guards `closed`, `tasks` and `streams`: a request is created and
+    /// registered under it, and `invalidate()` flips `closed` under it, so no
+    /// request is ever started on an invalidated session (that raises an
+    /// Objective-C exception, not a Swift error).
+    private let lock = NSLock()
+    private var closed = false
+    private var tasks: [Int: URLSessionTask] = [:]
+    /// Event streams being read. They are cancelled through their Swift task;
+    /// the session is invalidated once the last one has left.
+    private var streams = 0
 
     init(origin: URL, token: String) {
         self.origin = origin
@@ -37,10 +47,23 @@ final class RemoteHTTPTransport: @unchecked Sendable {
 
     deinit { session.invalidateAndCancel() }
 
-    func invalidate() { session.invalidateAndCancel() }
+    /// Final: refuses every later request with `RemoteLibraryError.stopped`,
+    /// cancels the ones in flight, and invalidates the session (which releases
+    /// its delegate) — at once, or when the last event stream has left.
+    func invalidate() {
+        let (inFlight, now): ([URLSessionTask], Bool) = lock.withLock {
+            closed = true
+            let inFlight = Array(tasks.values)
+            tasks = [:]
+            return (inFlight, streams == 0)
+        }
+        for task in inFlight { task.cancel() }
+        if now { session.invalidateAndCancel() }
+    }
 
     /// One request. `bodyStream` (with its `length`) streams a file from disk
     /// instead of holding it in memory; `timeout` overrides the 20 s default.
+    /// Cancelling the calling task cancels the request.
     func send(_ method: String, path: String, body: Data? = nil,
               bodyStream: InputStream? = nil, length: Int64 = 0,
               timeout: Double? = nil) async throws -> Reply {
@@ -53,7 +76,34 @@ final class RemoteHTTPTransport: @unchecked Sendable {
             request.httpBody = body
         }
         if let timeout { request.timeoutInterval = timeout }
-        let (data, response) = try await session.data(for: request)
+        let handle = TaskHandle()
+        let (data, response): (Data, URLResponse) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task: URLSessionDataTask? = lock.withLock {
+                    guard !closed else { return nil }
+                    let task = session.dataTask(with: request) { [weak self] data, response, error in
+                        self?.finished(handle.identifier)
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else if let data, let response {
+                            continuation.resume(returning: (data, response))
+                        } else {
+                            continuation.resume(throwing: URLError(.badServerResponse))
+                        }
+                    }
+                    handle.identifier = task.taskIdentifier
+                    tasks[task.taskIdentifier] = task
+                    return task
+                }
+                guard let task else {
+                    continuation.resume(throwing: RemoteLibraryError.stopped)
+                    return
+                }
+                handle.start(task)
+            }
+        } onCancel: {
+            handle.cancel()
+        }
         guard let http = response as? HTTPURLResponse else {
             throw RemoteLibraryError.serverError(status: 0, message: "the response is not HTTP")
         }
@@ -61,11 +111,58 @@ final class RemoteHTTPTransport: @unchecked Sendable {
                      eTag: http.value(forHTTPHeaderField: "ETag").map(Self.normalizedETag))
     }
 
-    /// A long-lived `GET` read as bytes (the event stream).
-    func bytes(path: String) async throws -> (URLSession.AsyncBytes, URLResponse) {
+    /// A long-lived `GET` read as bytes (the event stream), handed to `body`
+    /// for as long as it reads. The session stays valid until `body` returns.
+    func stream<T>(path: String,
+                   _ body: (URLSession.AsyncBytes, URLResponse) async throws -> T) async throws -> T {
         var request = URLRequest(url: try url(path: path))
         request.httpMethod = "GET"
-        return try await session.bytes(for: request)
+        let admitted: Bool = lock.withLock {
+            guard !closed else { return false }
+            streams += 1
+            return true
+        }
+        guard admitted else { throw RemoteLibraryError.stopped }
+        defer {
+            let last: Bool = lock.withLock {
+                streams -= 1
+                return closed && streams == 0
+            }
+            if last { session.invalidateAndCancel() }
+        }
+        let (bytes, response) = try await session.bytes(for: request)
+        return try await body(bytes, response)
+    }
+
+    private func finished(_ identifier: Int?) {
+        guard let identifier else { return }
+        lock.withLock { _ = tasks.removeValue(forKey: identifier) }
+    }
+
+    /// The task behind one `send`, so a cancellation that races its creation
+    /// still reaches it.
+    private final class TaskHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: URLSessionTask?
+        private var cancelled = false
+        var identifier: Int?
+
+        func start(_ task: URLSessionTask) {
+            let cancelNow: Bool = lock.withLock {
+                self.task = task
+                return cancelled
+            }
+            task.resume()
+            if cancelNow { task.cancel() }
+        }
+
+        func cancel() {
+            let task: URLSessionTask? = lock.withLock {
+                cancelled = true
+                return self.task
+            }
+            task?.cancel()
+        }
     }
 
     private func url(path: String) throws -> URL {

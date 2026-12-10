@@ -735,7 +735,10 @@ final class AppState: ObservableObject {
         openSessionID = snapshot.session.id
         openRev = snapshot.session.rev
         let rebuilt = Self.displayPairs(snapshot)
-        if fresh || rebuilt.map(\.stem) != pairs.map(\.stem) {
+        // Compared by URL as well as stem: a Home Server photo's bytes move
+        // (spool → cache) without the photo set changing, and the old path is
+        // gone. The cursor below follows the viewed stem either way.
+        if fresh || rebuilt != pairs {
             pairs = rebuilt
         }
         if let viewed, let i = pairs.firstIndex(where: { $0.stem == viewed }) {

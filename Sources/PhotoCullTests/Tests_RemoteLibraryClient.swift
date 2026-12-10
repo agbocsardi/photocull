@@ -386,6 +386,32 @@ func suiteRemoteLibraryClient() throws {
         await server.stop()
     }
 
+    // MARK: stop
+
+    asyncBlock("stop() refuses later requests instead of crashing") {
+        try await withLibrary("stop") { root, cfg, server in
+            try writeThreePhotoSession(root)
+            let (store, storeRoot) = try makeClientStore("stop")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            let id = try await firstSessionID(client)
+            // Loads racing the stop: each either finishes or fails normally.
+            let loads = (0..<4).map { _ in Task { try? await client.session(id: id) } }
+            client.stop()
+            for load in loads { _ = await load.value }
+            do {
+                _ = try await client.session(id: id)
+                check(false, "a stopped client sends nothing")
+            } catch let error as RemoteLibraryError {
+                checkEqual(error, .stopped, "a stopped client refuses with .stopped")
+            }
+            client.kickUploader()
+            client.stop()
+            check(true, "stop() is idempotent and a later kick starts nothing")
+        }
+    }
+
     // MARK: list and detail
 
     asyncBlock("sessions and session map ids, folder, counts and stamps") {

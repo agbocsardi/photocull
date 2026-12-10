@@ -712,13 +712,14 @@ public final class RemoteClientStore: @unchecked Sendable {
     }
 
     /// Evicts one cache kind down to `maxBytes`: oldest `last_accessed` first,
-    /// stopping as soon as the remaining rows fit. Returns the `rel_path`s the
+    /// stopping as soon as the remaining rows fit, and skipping `keeping`. Returns the `rel_path`s the
     /// caller must unlink, in eviction order.
     ///
     /// Rows are removed from the index first and only then handed back, so a
     /// failed unlink can never leave a row pointing at a file that is gone and a
     /// crash leaves at worst an orphaned file the next eviction cannot see.
-    public func evictLRU(kind: RemoteCacheKind, maxBytes: Int64) throws -> [String] {
+    public func evictLRU(kind: RemoteCacheKind, maxBytes: Int64,
+                         keeping: Set<String> = []) throws -> [String] {
         try locked {
             try db.transaction {
                 let statement = try db.prepare("""
@@ -739,7 +740,9 @@ public final class RemoteClientStore: @unchecked Sendable {
                 }
                 let budget = max(0, maxBytes)
                 var evicted: [String] = []
-                for row in rows where total > budget {
+                // `keeping`: rel_paths a caller is about to hand out; they count
+                // against the budget but are never the ones removed.
+                for row in rows where total > budget && !keeping.contains(row.relPath) {
                     try deleteCacheRow(kind: kind, sessionID: row.sessionID, stem: row.stem)
                     total -= row.size
                     evicted.append(row.relPath)

@@ -56,6 +56,7 @@ extension RemoteLibraryClient {
                 return .transient
             }
         case 400, 409, 410:
+            if reply.status == 410 { sessionGone(sessionID) }
             // The host will never accept these rows (the session is finalizing
             // or gone, or a change is invalid): keeping them would retry for
             // ever, so they are dropped and the caller rolls back.
@@ -151,8 +152,13 @@ extension RemoteLibraryClient {
     /// A connect (or reconnect) is the natural moment to drain the outbox: the
     /// host is obviously reachable, and the bus replays nothing.
     func kickOutboxFlush() {
-        guard !isStopped else { return }
-        Task { [weak self] in await self?.flushAllPending() }
+        withStateLock { () -> Void in
+            guard !stopped, flushTask == nil else { return }
+            flushTask = Task { [weak self] in
+                await self?.flushAllPending()
+                self?.withStateLock { () -> Void in self?.flushTask = nil }
+            }
+        }
     }
 
     /// The `POST /api/sessions/{id}/changes` body: the same `{changes:[…]}` the
