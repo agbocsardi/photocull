@@ -8,7 +8,7 @@ import PhotoCullServer
 // rejects to the macOS Trash (a synthetic seam here), `dump/` exports, an
 // undecided photo kept, a colliding archive name suffixed — while the queue and
 // the session state come from the store: claim first, the shared still-arriving
-// check, the sidecar built from the store, Immich rows staged from the archive
+// check, the state handed to Finalize from the store, Immich rows staged from the archive
 // names the run planned and committed `pending` in the transaction that marks
 // the session `finalized`, a refusal reopened and a failure held `recovering`.
 //
@@ -206,7 +206,8 @@ func suiteMacFinalize() throws {
         try write(inbox(root, "2026-04-02", "DSCF0010.JPG"))
         try write(inbox(root, "2026-04-02", "DSCF0011.JPG"))
         let reports = LockedBox<[String]>([])
-        let client = try LocalLibraryClient(cfg: cfg, mode: .real, log: { line in
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real, immichConfigured: { true },
+                                            log: { line in
             reports.update { $0.append(line) }
         }, trash: testTrash(root))
         let id = try await openAndDecide(client, folder: "2026-04-02", [decide("DSCF0010", .keep)])
@@ -220,6 +221,8 @@ func suiteMacFinalize() throws {
         checkEqual(outcome.result.archived, 2, "both photos are archived")
         check(reports.snapshot().contains { $0.contains("1 undecided photo(s) archived as keep") },
               "the undecided count is reported, not refused")
+        checkEqual(try queueRows(root, id).map(\.archivePath), ["DSCF0010.JPG", "DSCF0011.JPG"],
+                   "the undecided keeper is queued for Immich like the decided one")
     }
 
     // MARK: - Immich rows: staged from the planned names, then pending
@@ -378,6 +381,22 @@ func suiteMacFinalize() throws {
         } catch {
             check(true, "an unrepaired recovering session is refused")
         }
+    }
+
+    // MARK: - a crash mid-finalize is settled when the local client starts
+
+    macFinalizeBlock("startup-recovery") {
+        let (root, cfg) = try library("startup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try write(inbox(root, "2026-04-08", "DSCF0070.JPG"))
+        let first = try LocalLibraryClient(cfg: cfg, mode: .real)
+        let id = try await openAndDecide(first, folder: "2026-04-08", [decide("DSCF0070", .keep)])
+        // The process died after the claim, before anything moved.
+        let store = try LibraryStore(root: root)
+        try store.beginFinalize(sessionID: id)
+        store.close()
+        _ = try LocalLibraryClient(cfg: cfg, mode: .real)
+        checkEqual(try status(root, id), .open, "a standalone Mac start reopens a crashed finalize")
     }
 
     // MARK: - discarding an empty session's row

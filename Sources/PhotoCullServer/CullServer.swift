@@ -121,13 +121,17 @@ extension CullServer {
         if let staticRoot {
             router.add(middleware: StaticFilesMiddleware(root: staticRoot.path, logger: logger))
         }
-        router.add(middleware: BearerTokenMiddleware(token: token))
+        // The token guards the routes themselves, not a path prefix: the
+        // router matches `//api/sessions` to `api/sessions` (it drops empty
+        // path components), so a check on the raw path string could be
+        // walked around. Every route below is registered through this group.
+        let api = router.group().add(middleware: BearerTokenMiddleware(token: token))
         // `upload` is true when this host accepts a client's library at all,
         // i.e. when it registered the v2 `/api/uploads` routes.
-        addRoutes(to: router, backend: backend, upload: upload != nil,
+        addRoutes(to: api, backend: backend, upload: upload != nil,
                   finalize: finalize, events: events, immich: immich)
         if let upload {
-            addUploadRoutes(to: router, upload: upload)
+            addUploadRoutes(to: api, upload: upload)
         }
 
         return Application(
@@ -140,7 +144,7 @@ extension CullServer {
         )
     }
 
-    private static func addRoutes(to router: Router<BasicRequestContext>, backend: any CullBackend,
+    private static func addRoutes(to router: RouterGroup<BasicRequestContext>, backend: any CullBackend,
                                   upload: Bool, finalize: (any SessionFinalizer)?,
                                   events: CullEventBus?, immich: (any ImmichQueueHost)?) {
         router.get("api/health") { _, _ in
@@ -232,7 +236,9 @@ extension CullServer {
     /// `GET /api/events`: one SSE response whose body is this client's own event
     /// stream plus a comment heartbeat. Leaving the loop (a disconnected client,
     /// a shutdown) drops the subscription, so the bus never accumulates dead
-    /// connections.
+    /// connections. The body never ends on its own, so it ends when the server
+    /// starts a graceful shutdown: otherwise `stop()` would wait forever for
+    /// a connected client's response to finish.
     private static func eventStream(_ bus: CullEventBus) -> Response {
         /// Comment frames tell a client (and anything in between) that the
         /// stream is alive while nothing happens.
@@ -267,7 +273,8 @@ extension CullServer {
         headers[.contentType] = "text/event-stream"
         headers[.cacheControl] = "no-store"
         headers[.connection] = "keep-alive"
-        return Response(status: .ok, headers: headers, body: .init(asyncSequence: stream))
+        return Response(status: .ok, headers: headers,
+                        body: .init(asyncSequence: stream.cancelOnGracefulShutdown()))
     }
 
     /// One JPEG response with the shared cache contract: a quoted `ETag`,
@@ -314,7 +321,7 @@ extension CullServer {
     /// (`photocull-serve`). This is the only upload path: the legacy
     /// date-addressed `/api/sync` routes were deleted with the Mac client that
     /// called them.
-    private static func addUploadRoutes(to router: Router<BasicRequestContext>,
+    private static func addUploadRoutes(to router: RouterGroup<BasicRequestContext>,
                                         upload: any UploadReceiver) {
         // Declare or resume a session. Idempotent, so a retried request is safe.
         router.post("api/uploads/sessions") { request, context in
@@ -390,16 +397,13 @@ private func jsonResponse<T: Encodable>(_ value: T,
                     body: .init(byteBuffer: ByteBuffer(bytes: encoded)))
 }
 
-/// The §3 error body. `finalized` is additive and only present when a 409 is
-/// about a date a server-side Finalize already moved (§7/§8).
+/// The §3 error body.
 private struct ErrorBody: Encodable {
     let error: String
-    var finalized: Bool?
 }
 
-private func errorResponse(_ status: HTTPResponse.Status, _ message: String,
-                           finalized: Bool = false) throws -> Response {
-    try jsonResponse(ErrorBody(error: message, finalized: finalized ? true : nil), status: status)
+private func errorResponse(_ status: HTTPResponse.Status, _ message: String) throws -> Response {
+    try jsonResponse(ErrorBody(error: message), status: status)
 }
 
 // MARK: - Request body decoding and validation
@@ -738,14 +742,13 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             return try await next(request, context)
         } catch {
             let described = Self.describe(error, logger: context.logger)
-            return try errorResponse(described.status, described.message, finalized: described.finalized)
+            return try errorResponse(described.status, described.message)
         }
     }
 
     private struct Described {
         let status: HTTPResponse.Status
         let message: String
-        var finalized = false
     }
 
     private static func describe(_ error: any Error, logger: Logger) -> Described {
@@ -756,8 +759,6 @@ private struct JSONErrorMiddleware: RouterMiddleware {
             case let .notFound(message): return Described(status: .notFound, message: message)
             case let .locked(message): return Described(status: .conflict, message: message)
             case let .conflict(message): return Described(status: .conflict, message: message)
-            case let .finalized(message):
-                return Described(status: .conflict, message: message, finalized: true)
             case let .gone(message): return Described(status: .gone, message: message)
             case let .failure(message): return Described(status: .internalServerError, message: message)
             }
@@ -780,16 +781,15 @@ private struct JSONErrorMiddleware: RouterMiddleware {
     }
 }
 
-/// Static PWA files are public; every `/api` path needs the bearer token.
+/// Static PWA files are public; every API route needs the bearer token. Added
+/// to the group every route is registered through, so it runs for exactly the
+/// requests the router matched to a route, however the path was spelled.
 private struct BearerTokenMiddleware: RouterMiddleware {
     typealias Context = BasicRequestContext
     let token: String
 
     func handle(_ request: Request, context: BasicRequestContext,
                 next: (Request, BasicRequestContext) async throws -> Response) async throws -> Response {
-        guard isAPIPath(request.uri.path) else {
-            return try await next(request, context)
-        }
         guard let header = request.headers[.authorization],
               let supplied = Self.bearerToken(header),
               constantTimeEquals(supplied, self.token) else {
@@ -839,9 +839,11 @@ private struct StaticFilesMiddleware: RouterMiddleware {
     }
 }
 
-/// `/api` and everything below it; `/apiconfig.js` is a static file.
+/// `/api` and everything below it; `/apiconfig.js` is a static file. Empty
+/// components are skipped the way the router skips them, so `//api/sessions`
+/// is an API path here too and reaches its (authenticated) route.
 private func isAPIPath(_ path: String) -> Bool {
-    path == "/api" || path.hasPrefix("/api/")
+    path.split(separator: "/", omittingEmptySubsequences: true).first == "api"
 }
 
 // MARK: - Startup handshake

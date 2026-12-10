@@ -72,12 +72,32 @@ public struct LibraryCullBackend: CullBackend {
         var recovering: [String] = []
         var reopened: [String] = []
         for record in pending {
-            // A finalize running in another process holds the session folder's
-            // lock for its whole run: leave its session alone.
-            guard !ServerFinalize.isLocked(cfg: cfg, date: record.folderName) else {
-                log("session \(record.id) (\(record.folderName)): another process is finalizing it; left as is")
+            // A live finalize (in this process or another) takes the session
+            // folder's lock before it claims the row and holds it until the row
+            // is settled, so a held lock means the session is in flight: leave
+            // it alone. Otherwise keep the lock while the row is re-read, the
+            // folder inspected and the row settled, so no finalize can claim or
+            // move anything in between. A folder that is gone cannot be locked;
+            // no finalize can own it either, because one locks it before it
+            // claims and removes it only after its commit.
+            let lock: FinalizeSessionLock?
+            do {
+                lock = try FinalizeSessionLock(cfg: cfg, date: record.folderName)
+            } catch let error as FinalizeSafetyError where error.lockContention {
+                log("session \(record.id) (\(record.folderName)): a finalize is running; left as is")
+                continue
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain
+                && error.code == Int(ENOENT) {
+                lock = nil
+            } catch {
+                log("session \(record.id) (\(record.folderName)): cannot lock its folder to settle an "
+                    + "interrupted finalize: \(error.localizedDescription)")
                 continue
             }
+            defer { lock?.release() }
+            // The list above was read before the lock: a finalize may have
+            // settled the row since.
+            guard (try? store.session(id: record.id))?.status == .finalizing else { continue }
             let interrupted = ServerFinalize.interrupted(cfg: cfg, date: record.folderName)
             do {
                 if interrupted {
@@ -409,13 +429,15 @@ public struct LibraryCullBackend: CullBackend {
     /// Fills `photos.exif_json` from the source the preview was just served from
     /// (§3.1). Only a landed file has bytes to read; a declared-but-arriving one
     /// leaves the column NULL. This is a derived cache, so every failure — an
-    /// unreadable source or bytes image-core cannot parse — is ignored.
+    /// unreadable source or bytes image-core cannot parse — is ignored. A fill
+    /// bumps `rev`, so connected clients hear of it like any other change.
     private func fillExifIfNeeded(_ store: LibraryStore, photo: PhotoRecord,
                                   source: UploadPreview) {
         guard photo.exifJSON == nil, source.landed,
-              let json = PhotoExifCache.json(fileAt: source.url) else { return }
-        try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem, json: json,
-                                source: photo)
+              let json = PhotoExifCache.json(fileAt: source.url),
+              let record = try? store.setPhotoExif(sessionID: photo.sessionID, stem: photo.stem,
+                                                   json: json, source: photo) else { return }
+        events?.publish(.sessionUpdated(id: record.id, rev: record.rev))
     }
 
     /// The complete JPG's URL, or nil when the store has none for this stem.

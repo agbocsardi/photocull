@@ -39,6 +39,7 @@ extension RemoteLibraryClient {
                             touch: Bool = true) -> LibraryImageAsset? {
         guard let entry = try? store.cacheEntry(kind: kind, sessionID: sessionID, stem: stem),
               let url = cacheFileURL(relPath: entry.relPath),
+              (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
               let stamp = try? SyncHash.stamp(fileAt: url.path),
               stamp.size == entry.size, stamp.mtimeNs == entry.mtimeNS else { return nil }
         if touch {
@@ -55,7 +56,7 @@ extension RemoteLibraryClient {
             throw RemoteLibraryError.invalidComponent(relPath)
         }
         let folder = destination.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try store.requireRealDirectory(folder, create: true)
         let temp = folder.appendingPathComponent(
             ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
         try bytes.write(to: temp)
@@ -83,7 +84,8 @@ extension RemoteLibraryClient {
     }
 
     func removeCacheFile(relPath: String) {
-        guard let url = cacheFileURL(relPath: relPath) else { return }
+        guard let url = cacheFileURL(relPath: relPath),
+              (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -179,6 +181,7 @@ extension RemoteLibraryClient {
             return nil
         }
         if let url = cacheFileURL(relPath: entry.relPath), !entry.sha256.isEmpty,
+           (try? store.requireRealDirectory(url.deletingLastPathComponent())) != nil,
            (try? SyncHash.hex(fileAt: url.path)) == entry.sha256,
            let stamp = try? SyncHash.stamp(fileAt: url.path) {
             try? store.recordCacheEntry(kind: kind, sessionID: sessionID, stem: stem,

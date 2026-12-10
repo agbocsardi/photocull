@@ -48,7 +48,7 @@ private func descriptorPath(_ fd: Int32, fallback: String) -> String {
 public struct FinalizeSafetyError: LocalizedError {
     public let message: String
     /// True when the failure is the cooperative session lock being held
-    /// elsewhere; `SessionStore` maps that to `SessionLockedError` (HTTP 409).
+    /// elsewhere; hosts map it to a retryable refusal (HTTP 409).
     public var lockContention = false
     /// True when the opt-in strict-destination policy refused a name that is
     /// already taken. No destination was touched.

@@ -3,7 +3,7 @@ import Foundation
 // LibraryClient.swift — the one seam between the Mac UI and the library it
 // culls (docs/ARCHITECTURE.md §4).
 //
-// `AppState` stops asking `Library`/`Session`/`SessionStore` about files and
+// `AppState` stops asking `Library`/`Session` about files and
 // asks a `LibraryClient` instead. Two implementations are planned:
 //
 //   * `LocalLibraryClient` (PhotoCullHost, this slice): the Mac's own library on

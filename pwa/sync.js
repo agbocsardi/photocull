@@ -246,9 +246,12 @@ export class Sync {
       this.onAuthError();
       return { status: 'auth' };
     }
+    if (err.status === 410) {
+      // v2 (ARCHITECTURE.md §3.1): the session is finalized and takes no edits, ever.
+      return this.dropChunk(date, chunk, err.message, true);
+    }
     if (err.status === 409) {
-      if (err.finalized) return this.dropChunk(date, chunk, err.message, true);
-      // Session locked (e.g. Finalize is running): retry later.
+      // Session locked (finalizing or recovering): retry later.
       this.limited = true;
       this.publish();
       return { status: 'retry' };
@@ -284,7 +287,7 @@ export class Sync {
       return left.status === 'retry' || right.status === 'retry' ? { status: 'retry' } : { status: 'ok' };
     }
     // Single invalid 400 record or 404 (session/stem gone): drop only this chunk.
-    return this.dropChunk(date, chunk, err.message, Boolean(err.finalized));
+    return this.dropChunk(date, chunk, err.message, false);
   }
 
   /**

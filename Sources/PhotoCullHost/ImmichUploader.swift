@@ -58,9 +58,10 @@ import PhotoCullServer
 /// production implementation; the test suite passes a stub, so no suite ever
 /// talks to a real server.
 public protocol ImmichAssetSender: Sendable {
+    /// Returns the asset id Immich reported, or nil when it reported none.
     func upload(fileAt file: URL, deviceAssetId: String,
                 fileCreatedAt: Date, fileModifiedAt: Date,
-                filename: String?) async throws
+                filename: String?) async throws -> String?
 }
 
 extension ImmichClient: ImmichAssetSender {}
@@ -172,7 +173,8 @@ public actor ImmichUploader {
 
     private let store: LibraryStore
     private let sender: any ImmichAssetSender
-    /// `<root>/archive`; a row's `archive_path` is relative to `archive/<date>/`.
+    /// The configured archive folder (`cfg.paths.archive`, `<root>/archive` by
+    /// default); a row's `archive_path` is relative to `<archive>/<date>/`.
     private let archiveRoot: URL
     /// `<root>/.photocull/immich-tmp`: this uploader's disposable renders and the
     /// client's multipart spool, wiped and recreated when it starts.
@@ -192,6 +194,9 @@ public actor ImmichUploader {
     /// The worker's current backoff sleep, cancelled by `kick()` so a fresh
     /// finalize's rows are uploaded at once instead of up to a poll interval later.
     private var sleepTask: Task<Void, Never>?
+    /// A `kick()` that arrived while no sleep was set (a pass running, or the
+    /// loop between its pass and its sleep): the next sleep ends at once.
+    private var kicked = false
     /// True while a pass runs. The actor is reentrant across the upload's
     /// await, so a second pass must not read the same pending row meanwhile.
     private var passRunning = false
@@ -204,6 +209,8 @@ public actor ImmichUploader {
     ///
     /// - Parameters:
     ///   - origin: the Immich origin; refused in DEV unless it is loopback.
+    ///   - archive: the library's configured archive folder (`cfg.paths.archive`);
+    ///     nil means `<root>/archive`.
     ///   - apiKey: the key, only used to build the client and to scrub errors.
     ///   - sender: a stub for tests; nil builds the real `ImmichClient` with
     ///     its multipart spool in `immich-tmp`.
@@ -213,7 +220,7 @@ public actor ImmichUploader {
     ///   - events: the host's live-sync bus, notified after every settle.
     ///
     /// Throws `Refusal.alreadyRunning` when another uploader holds the root.
-    public init(root: URL, origin: URL, apiKey: String = "",
+    public init(root: URL, origin: URL, archive: URL? = nil, apiKey: String = "",
                 sender: (any ImmichAssetSender)? = nil,
                 mode: LibraryMode = LibraryMode.current,
                 clock: @escaping @Sendable () -> Int64 = { LibraryStore.nowMilliseconds() },
@@ -240,7 +247,7 @@ public actor ImmichUploader {
         self.secret = apiKey
         self.rootLock = lock
         self.workDirectory = work
-        self.archiveRoot = root.appendingPathComponent("archive", isDirectory: true)
+        self.archiveRoot = archive ?? root.appendingPathComponent("archive", isDirectory: true)
         self.store = try LibraryStore(root: root)
         self.clock = clock
         self.events = events
@@ -269,7 +276,13 @@ public actor ImmichUploader {
                     try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
                 }
                 await self?.setSleeping(sleep)
-                await sleep.value
+                // The sleep is not a child of this task: cancel it with the
+                // loop, so `stop()` (a SIGTERM) never waits out a poll interval.
+                await withTaskCancellationHandler {
+                    await sleep.value
+                } onCancel: {
+                    sleep.cancel()
+                }
                 await self?.setSleeping(nil)
             }
         }
@@ -279,14 +292,21 @@ public actor ImmichUploader {
     /// finalize committed fresh rows (§5); idempotent and harmless while a pass
     /// is running (the pass that follows picks up whatever it left).
     public func kick() {
-        sleepTask?.cancel()
+        if let sleepTask { sleepTask.cancel() } else { kicked = true }
     }
 
     private func setSleeping(_ task: Task<Void, Never>?) {
         sleepTask = task
+        if let task, kicked {
+            kicked = false
+            task.cancel()
+        }
     }
 
-    deinit { worker?.cancel() }
+    deinit {
+        worker?.cancel()
+        sleepTask?.cancel()
+    }
 
     /// Stops uploading. An in-flight transfer is cancelled and its row stays
     /// pending with the attempt count it had: nothing was claimed, so there is
@@ -302,6 +322,8 @@ public actor ImmichUploader {
 
     /// One pass; returns how long to sleep before the next.
     private func runOnce() async -> Int64 {
+        // This pass reads whatever a kick so far announced.
+        kicked = false
         do {
             _ = try await uploadDue()
         } catch is CancellationError {
@@ -361,8 +383,9 @@ public actor ImmichUploader {
     /// One row: resolve its file, upload it, record what happened.
     private func upload(_ row: ImmichQueueRecord) async throws -> Outcome {
         let label = "archive/\(row.date)/\(row.archivePath)"
-        guard Self.isSafeRelativePath(row.archivePath) else {
-            return try fail(row, "not a path inside the archive: \(row.archivePath)")
+        guard Self.isSafeRelativePath(row.archivePath),
+              Self.isSafeRelativePath(row.date), !row.date.contains("/") else {
+            return try fail(row, "not a path inside the archive: \(label)")
         }
         let archived = archiveRoot.appendingPathComponent(row.date, isDirectory: true)
             .appendingPathComponent(row.archivePath)
@@ -416,10 +439,11 @@ public actor ImmichUploader {
                     + "\(renderFailures[row.id, default: 0]) times (\(reason)); uploading the archived JPG")
             }
         }
+        let assetID: String?
         do {
-            try await sender.upload(fileAt: source, deviceAssetId: row.stem,
-                                    fileCreatedAt: created, fileModifiedAt: modified,
-                                    filename: filename)
+            assetID = try await sender.upload(fileAt: source, deviceAssetId: row.stem,
+                                              fileCreatedAt: created, fileModifiedAt: modified,
+                                              filename: filename)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -429,10 +453,10 @@ public actor ImmichUploader {
             }
             return try retry(row, reason)
         }
-        // Immich v3 answers an upload with `created`/`duplicate` and no asset id;
-        // the column stays ready for the id a later client reports.
+        // Immich answers `created`/`duplicate` with the asset's id: kept for
+        // future RAW+JPG stacking (§5).
         renderFailures[row.id] = nil
-        guard try store.markImmichUploaded(id: row.id, assetID: nil) else {
+        guard try store.markImmichUploaded(id: row.id, assetID: assetID) else {
             log("immich: \(label): uploaded, but the row was already settled")
             return .unsettled
         }
@@ -502,15 +526,16 @@ public actor ImmichUploader {
 
     /// Requeues every failed row — the API's "retry failed uploads" — and
     /// returns how many are pending again. They are due by this actor's own
-    /// clock, like every other queue write it makes, so the worker's next pass
-    /// (at most one poll interval away) uploads them; nothing here starts a pass
-    /// of its own, which would race that loop.
+    /// clock, like every other queue write it makes, and the worker is kicked
+    /// so its next pass uploads them now; nothing here runs a pass of its own,
+    /// which would race that loop.
     @discardableResult
     public func retryFailed() throws -> Int {
         let count = try store.retryFailedImmichRows(now: clock())
         if count > 0 {
             log("immich: requeued \(count) failed upload(s)")
             publishQueueDepth()
+            kick()
         }
         return count
     }

@@ -10,14 +10,14 @@ import PhotoCullServer
 
 // Covers Finalize's side of the unified Immich hand-off (docs/ARCHITECTURE.md
 // §2.4 step 4, §5). The queue of a finalize is staged, under the session-folder
-// lock, from exactly the sidecar Finalize acts on and the pairs it is about to
+// lock, from exactly the state Finalize acts on and the pairs it is about to
 // move, and the transaction that marks the session `finalized` is what makes
 // those rows `pending`. So:
 //   * a keeper with a RAW is archived as its `image-core` edit already, so it
 //     gets a plain JPG row (no `edit_json`) plus its RAW row;
 //   * a JPG-only edited keeper keeps the uncropped original in the archive and
 //     gets `edit_json`, which `ImmichUploader` renders on demand — including an
-//     edit only the sidecar knows, which the store never received;
+//     unstamped legacy edit the one-time import stored with stamp 0;
 //   * `capture_mtime` is an `lstat` of the source at staging time, the value the
 //     retired file hand-off read as Immich's `fileCreatedAt`;
 //   * a reject is trashed, never queued, and a host with no Immich target stages
@@ -211,22 +211,21 @@ func suiteFinalizeImmichQueue() throws {
         checkEqual(edit?.isIdentity, false, "the stored edit is a real edit")
     }
 
-    // MARK: - an edit only the sidecar knows reaches the queue
+    // MARK: - an unstamped legacy edit reaches the queue
 
-    asyncBlock("sidecar-only edit") {
-        let (root, cfg) = try tempLibrary("sidecar-only")
+    asyncBlock("legacy unstamped edit") {
+        let (root, cfg) = try tempLibrary("legacy-edit")
         defer { try? FileManager.default.removeItem(at: root) }
         let folder = "2026-02-10"
         try write(inboxFile(root, folder, "DSCF0008.JPG"), baselineJPEG)
-        let id = try await openSession(cfg, [change("DSCF0008", .decision(.keep))])
-        // A legacy Mac crop: written to `.photocull.json` with no stamp, so the
-        // store has no crop at all for the stem. The rows must still describe
-        // what Finalize is moving — the sidecar it merges and acts on — or the
-        // keeper would be uploaded uncropped.
+        // A legacy Mac crop with no stamp, imported once at stamp 0. The rows
+        // must describe what Finalize moves — the store's state, stamp-0
+        // values included — or the keeper would be uploaded uncropped.
         let folderURL = inboxFolderURL(root, folder)
-        let sidecar = try Session.load(folder: folderURL)
+        let sidecar = Session.fresh()
         sidecar.setCrop("DSCF0008", CropRect(x: 0.05, y: 0.25, w: 0.5, h: 0.5), at: 0)
         try sidecar.save(folder: folderURL)
+        let id = try await openSession(cfg, [change("DSCF0008", .decision(.keep))])
 
         _ = try await CoreFinalizer(cfg: cfg, immichConfigured: true).finalize(sessionID: id)
 
@@ -234,7 +233,7 @@ func suiteFinalizeImmichQueue() throws {
         checkEqual(rows.count, 1, "the JPG-only keeper queues one file")
         let edit = ImmichEdit.decode(rows.first?.editJSON)
         checkClose(edit?.crop?.y ?? -1, 0.25, 0.0001,
-                   "the sidecar-only crop reaches the uploader")
+                   "the unstamped legacy crop reaches the uploader")
         checkClose(edit?.crop?.h ?? -1, 0.5, 0.0001, "… whole")
         checkEqual(try Data(contentsOf: archivedFile(root, folder, "DSCF0008.JPG")), baselineJPEG,
                    "the archive still holds the uncropped original")

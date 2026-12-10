@@ -318,7 +318,7 @@ func suiteCoreFinalizer() throws {
         check(exists(trashed(root, declared.id, "DSCF0210.JPG")), "the rejected JPG is trashed")
     }
 
-    // MARK: - the sidecar is the store's state, and a refusal reopens
+    // MARK: - a refusal reopens and leaves no sidecar behind
 
     asyncBlock("sidecar-from-store") {
         let (root, cfg) = try tempLibrary("sidecar")
@@ -336,8 +336,8 @@ func suiteCoreFinalizer() throws {
             SessionChange(stem: "DSCF0020", value: .crop(crop), at: at),
             SessionChange(stem: "DSCF0020", value: .tilt(-2.5), at: at),
         ])
-        // A taken archive destination is refused in the planning phase: after the
-        // sidecar is written from the store, before any photo moves.
+        // A taken archive destination is refused in the planning phase, before
+        // any photo moves.
         try writeFile(archived(root, date, "DSCF0020.JPG"), Data(repeating: 0x00, count: 4))
 
         do {
@@ -353,17 +353,8 @@ func suiteCoreFinalizer() throws {
         checkEqual(try status(root, id), .open, "a refused finalize reopens the session")
         check(exists(sessionFile(root, date, "DSCF0020.JPG")), "the refused photo stays in the inbox")
 
-        let sidecar = try Session.load(folder: sessionFolder(root, date))
-        checkEqual(sidecar.get("DSCF0020"), .keep, "the sidecar carries the store's decision")
-        checkEqual(sidecar.quarterTurns(for: "DSCF0020"), 1,
-                   "the sidecar carries the store's rotation")
-        checkEqual(sidecar.crop(for: "DSCF0020"), CropRect(x: 0.1, y: 0.2, w: 0.5, h: 0.6),
-                   "the sidecar carries the store's crop")
-        checkClose(sidecar.tilt(for: "DSCF0020"), -2.5, 0.001,
-                   "the sidecar carries the store's tilt")
-        checkEqual(sidecar.stamp("DSCF0020", .decision), at,
-                   "the sidecar carries the store's decision stamp")
-        checkEqual(sidecar.stamp("DSCF0020", .crop), at, "each field keeps its own stamp")
+        check(!exists(sessionFile(root, date, Session.fileName)),
+              "a finalize never writes a .photocull.json, refused or not")
     }
 
     // MARK: - only an open session can be finalized
@@ -451,111 +442,6 @@ func suiteCoreFinalizer() throws {
               "a claims folder means files may have moved")
         check(ServerFinalize.interrupted(cfg: cfg, date: "2026-01-09"),
               "a missing folder after a failure counts as interrupted")
-    }
-
-    // MARK: - the sidecar and the store are merged per field, both ways
-
-    asyncBlock("sidecar-newer") {
-        let (root, cfg) = try tempLibrary("sidecar-newer")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let date = "2026-02-01"
-        try writeFile(sessionFile(root, date, "DSCF0100.JPG"), Data(repeating: 0x51, count: 8))
-        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
-        let id = try await backend.listSessions()[0].id
-        let at = LibraryStore.nowMilliseconds()
-        _ = try await backend.applyChanges(id: id, changes: [
-            SessionChange(stem: "DSCF0100", value: .decision(.keep), at: at),
-        ])
-        // The Mac still writes the sidecar: its later reject must not be
-        // overwritten by the older store state.
-        let mac = Session(version: 1, decisions: [:], lastIndex: 0, crops: [:])
-        mac.set("DSCF0100", .reject, at: at + 1_000)
-        try mac.save(folder: sessionFolder(root, date))
-        // A taken trash name refuses the finalize before any move (the merged
-        // decision is `reject`, so the trash is its destination).
-        try writeFile(trashed(root, date, "DSCF0100.JPG"), Data(repeating: 0x00, count: 4))
-
-        do {
-            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
-            check(false, "a taken archive name is refused")
-        } catch let error as CullBackendError {
-            if case .conflict(let message) = error {
-                check(message.contains("already exists"), "the collision is refused before moving")
-            } else {
-                check(false, "a collision is a 409 conflict (got \(error))")
-            }
-        }
-        checkEqual(try status(root, id), .open, "a refused finalize reopens the session")
-
-        // Nothing is lost in either direction: the Mac's newer reject reached the
-        // store with its own stamp, and the sidecar still holds it.
-        let store = try LibraryStore(root: root)
-        let decision = try store.decisions(sessionID: id).first { $0.stem == "DSCF0100" }
-        store.close()
-        checkEqual(decision?.decision, .reject, "the sidecar's newer reject was merged into the store")
-        checkEqual(decision?.decisionAt, at + 1_000, "and kept the Mac's own stamp")
-        let sidecar = try Session.load(folder: sessionFolder(root, date))
-        checkEqual(sidecar.get("DSCF0100"), .reject, "the sidecar still carries the Mac's reject")
-        checkEqual(sidecar.stamp("DSCF0100", .decision), at + 1_000,
-                   "… with the stamp the Mac gave it")
-
-        // With the collision gone, the merged decision is what moves.
-        try FileManager.default.removeItem(at: trashed(root, date, "DSCF0100.JPG"))
-        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
-        checkEqual(summary.reject, 1, "the Mac's merged reject is what Finalize moves")
-        checkEqual(summary.keep, 0, "… and the phone's older keep is not")
-        check(exists(trashed(root, date, "DSCF0100.JPG")), "the merged reject is trashed")
-        check(!exists(archived(root, date, "DSCF0100.JPG")), "it is not archived")
-    }
-
-    asyncBlock("sidecar-merge-both-ways") {
-        let (root, cfg) = try tempLibrary("sidecar-merge")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let date = "2026-02-02"
-        try writeFile(sessionFile(root, date, "DSCF0110.JPG"), Data(repeating: 0x52, count: 8))
-        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
-        let id = try await backend.listSessions()[0].id
-        let at = LibraryStore.nowMilliseconds()
-        _ = try await backend.applyChanges(id: id, changes: [
-            SessionChange(stem: "DSCF0110", value: .decision(.keep), at: at),
-            SessionChange(stem: "DSCF0110", value: .rotation(1), at: at),
-            SessionChange(stem: "DSCF0110", value: .tilt(1), at: at),
-        ])
-        // One mixed sidecar: a rotation the Mac made later (wins), a decision and
-        // a tilt it wrote earlier (lose), and the Go app's cursor.
-        let mac = Session(version: 1, decisions: [:], lastIndex: 7, crops: [:])
-        mac.set("DSCF0110", .reject, at: at - 500)
-        mac.setQuarter("DSCF0110", 2, at: at + 500)
-        mac.setTilt("DSCF0110", -1.5, at: at - 500)
-        try mac.save(folder: sessionFolder(root, date))
-        try writeFile(archived(root, date, "DSCF0110.JPG"), Data(repeating: 0x00, count: 4))
-
-        do {
-            _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
-            check(false, "the taken archive name is refused")
-        } catch let error as CullBackendError {
-            if case .conflict = error { check(true, "the collision is a 409 conflict") }
-            else { check(false, "a collision is a 409 conflict (got \(error))") }
-        }
-        checkEqual(try status(root, id), .open, "the refusal reopens the session")
-
-        let store = try LibraryStore(root: root)
-        let decision = try store.decisions(sessionID: id).first { $0.stem == "DSCF0110" }
-        store.close()
-        checkEqual(decision?.decision, .keep, "the store's newer decision is not regressed")
-        checkEqual(decision?.decisionAt, at, "… and keeps its stamp")
-        checkEqual(decision?.rotation, 2, "the sidecar's newer rotation was pushed into the store")
-        checkEqual(decision?.rotationAt, at + 500, "… with the Mac's stamp")
-        checkClose(decision?.tilt ?? 0, 1.0, 0.001, "the sidecar's older tilt does not win in the store")
-
-        let sidecar = try Session.load(folder: sessionFolder(root, date))
-        checkEqual(sidecar.get("DSCF0110"), .keep, "the sidecar takes the store's newer decision")
-        checkEqual(sidecar.stamp("DSCF0110", .decision), at, "… with the store's stamp")
-        checkEqual(sidecar.quarterTurns(for: "DSCF0110"), 2, "… and keeps the Mac's newer rotation")
-        checkEqual(sidecar.stamp("DSCF0110", .rotation), at + 500, "… with its stamp")
-        checkClose(sidecar.tilt(for: "DSCF0110"), 1.0, 0.001, "the older sidecar tilt is replaced")
-        checkEqual(sidecar.stamp("DSCF0110", .tilt), at, "no stamp is lowered to make that happen")
-        checkEqual(sidecar.lastIndex, 7, "the sidecar's own cursor survives the merge")
     }
 
     // MARK: - a finalize left `finalizing` is settled at startup
@@ -756,56 +642,62 @@ func suiteCoreFinalizer() throws {
         checkEqual(later.reopened, [id], "once the lock is free it is settled")
     }
 
-    // MARK: - an unstamped legacy sidecar value survives the merge
+    // MARK: - the session lock is taken before the claim
 
-    asyncBlock("legacy-crop") {
-        let (root, cfg) = try tempLibrary("legacy-crop")
+    asyncBlock("lock-before-claim") {
+        let (root, cfg) = try tempLibrary("lock-before-claim")
         defer { try? FileManager.default.removeItem(at: root) }
-        try writeFile(sessionFile(root, "2026-02-06", "DSCF0170.JPG"), Data(repeating: 0x56, count: 8))
+        try writeFile(sessionFile(root, "2026-02-05", "DSCF0160.JPG"), Data(repeating: 0x55, count: 8))
         let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
         let id = try await backend.listSessions()[0].id
-        let at = LibraryStore.nowMilliseconds()
         _ = try await backend.applyChanges(id: id, changes: [
-            SessionChange(stem: "DSCF0170", value: .decision(.keep), at: at),
+            SessionChange(stem: "DSCF0160", value: .decision(.keep), at: LibraryStore.nowMilliseconds()),
         ])
-        // An older Mac build writes a crop with no stamp after the import.
-        let sidecarURL = sessionFile(root, "2026-02-06", Session.fileName)
-        let legacy = try Session.load(folder: sessionFolder(root, "2026-02-06"))
-        legacy.setCrop("DSCF0170", CropRect(x: 0.1, y: 0.1, w: 0.5, h: 0.5), at: 0)
-        try legacy.save(folder: sessionFolder(root, "2026-02-06"))
-        check(exists(sidecarURL), "the legacy sidecar is on disk")
-
-        // A collision makes Finalize refuse after the sidecar is written, so the
-        // written sidecar can be inspected.
-        try writeFile(trashed(root, "2026-02-06", "DSCF0170.JPG"), Data([1]))
-        try writeFile(archived(root, "2026-02-06", "DSCF0170.JPG"), Data([1]))
+        let before = try LibraryStore(root: root)
+        let rev = try before.session(id: id)?.rev
+        before.close()
+        // A `finalizing` row whose folder is unlocked must always be an
+        // abandoned one, so a finalize that cannot take the lock never claims
+        // the row — not even briefly, which would have bumped `rev`.
+        let folder = sessionFolder(root, "2026-02-05")
+        let held = open(folder.path, O_RDONLY | O_DIRECTORY)
+        check(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "the stand-in owner takes the lock")
         do {
             _ = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
-        } catch {}
-        let written = try Session.load(folder: sessionFolder(root, "2026-02-06"))
-        checkEqual(written.crop(for: "DSCF0170"), CropRect(x: 0.1, y: 0.1, w: 0.5, h: 0.5),
-                   "the unstamped crop the store never saw is kept")
-        checkEqual(written.get("DSCF0170"), .keep, "the store's stamped decision is written")
+            check(false, "a locked session is refused")
+        } catch let error as CullBackendError {
+            if case .locked = error { check(true, "a locked session is a retryable 409") }
+            else { check(false, "a locked session is a retryable 409 (got \(error))") }
+        }
+        _ = flock(held, LOCK_UN)
+        close(held)
+        let after = try LibraryStore(root: root)
+        defer { after.close() }
+        checkEqual(try after.session(id: id)?.status, .open, "the session stays open")
+        checkEqual(try after.session(id: id)?.rev, rev, "and was never claimed")
     }
 
-    // MARK: - a Mac save after the merge read is not overwritten
+    // MARK: - an unstamped legacy decision survives the one-time import
 
-    do {
-        let (root, cfg) = try tempLibrary("sidecar-race")
+    asyncBlock("legacy-unstamped") {
+        let (root, cfg) = try tempLibrary("legacy-unstamped")
         defer { try? FileManager.default.removeItem(at: root) }
-        let folder = sessionFolder(root, "2026-02-07")
-        try writeFile(sessionFile(root, "2026-02-07", "DSCF0180.JPG"), Data(repeating: 0x57, count: 8))
-        // What a finalize built from an older read: the store's keep at 100.
-        let built = Session(version: 1, decisions: [:], lastIndex: 0, crops: [:])
-        built.set("DSCF0180", .keep, at: 100)
-        // Meanwhile the Mac saved a newer reject at 200.
-        let mac = Session(version: 1, decisions: [:], lastIndex: 3, crops: [:])
-        mac.set("DSCF0180", .reject, at: 200)
-        try mac.save(folder: folder)
-        try ServerFinalize.writeSidecar(built, cfg: cfg, date: "2026-02-07")
-        let onDisk = try Session.load(folder: folder)
-        checkEqual(onDisk.get("DSCF0180"), .reject, "the Mac's newer reject is kept")
-        checkEqual(onDisk.stamp("DSCF0180", .decision), 200, "with its stamp")
+        let date = "2026-02-06"
+        try writeFile(sessionFile(root, date, "DSCF0170.JPG"), Data(repeating: 0x56, count: 8))
+        try writeFile(sessionFile(root, date, "DSCF0171.JPG"), Data(repeating: 0x57, count: 8))
+        // A Go-app sidecar with no stamps: imported once with stamp 0.
+        try writeFile(sessionFile(root, date, Session.fileName), Data("""
+            {"version":1,"decisions":{"DSCF0170":"reject","DSCF0171":"keep"}}
+            """.utf8))
+        let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
+        let id = try await backend.listSessions()[0].id
+
+        let summary = try await CoreFinalizer(cfg: cfg).finalize(sessionID: id)
+        checkEqual(summary.reject, 1, "the imported unstamped reject is still a reject")
+        checkEqual(summary.date, date, "the summary reports the session's date, not its folder id")
+        check(exists(trashed(root, date, "DSCF0170.JPG")), "the legacy reject is trashed")
+        check(!exists(archived(root, date, "DSCF0170.JPG")), "it is not archived as a keep")
+        check(exists(archived(root, date, "DSCF0171.JPG")), "the legacy keep is archived")
     }
 
     // MARK: - a resumed session's refusal goes back to recovering, rows kept

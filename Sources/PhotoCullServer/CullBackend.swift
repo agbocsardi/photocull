@@ -50,11 +50,6 @@ public enum CullBackendError: Error, Sendable, Equatable {
     /// 409 — the request conflicts with the session's current state: photos are
     /// still undecided, or a destination already holds that name.
     case conflict(String)
-    /// 409 — a legacy date-addressed upload for a date a server-side Finalize
-    /// already moved. Unused by the v2 routes (they answer `410` for a finalized
-    /// session, `docs/ARCHITECTURE.md` §3.2), kept for the error contract's
-    /// `"finalized": true` body.
-    case finalized(String)
     /// 410 — the session is finalized: it exists no more, and a plain 404 would
     /// read like a typo to a client that is still showing it.
     case gone(String)

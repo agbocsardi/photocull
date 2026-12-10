@@ -85,6 +85,11 @@ public struct LocalLibraryClient: LibraryClient {
         self.trash = trash
         self.root = URL(fileURLWithPath: roots.root)
         self.inbox = URL(fileURLWithPath: roots.inbox)
+        // A crash mid-finalize leaves the session `finalizing`: hidden from every
+        // list and refusing every write, forever, unless something settles it
+        // (docs/ARCHITECTURE.md §2.4 step 3). Standalone Local mode has no
+        // `CullServerHost` to do it, so the client does, after the root gate.
+        LibraryCullBackend.recoverInterruptedFinalizes(cfg: cfg, log: log)
     }
 
     /// The client for a host that already runs the embedded server: it shares
@@ -206,9 +211,8 @@ public struct LocalLibraryClient: LibraryClient {
             guard let photo = detail.photos.first(where: { $0.stem == wanted }) else {
                 throw LibraryClientError.unknownPhoto(sessionID: sessionID, stem: stem)
             }
-            let folder = InboxReconcile.inboxFolder(inbox: inbox,
-                                                    folderName: detail.session.folderName)
-            guard let asset = Self.asset(for: photo, variant: variant, folder: folder) else {
+            guard let folder = sessionFolder(detail.session.folderName),
+                  let asset = Self.asset(for: photo, variant: variant, folder: folder) else {
                 throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
                                                           variant: variant)
             }
@@ -218,18 +222,35 @@ public struct LocalLibraryClient: LibraryClient {
 
     /// Where one photo's bytes are: the verified JPG when there is one, else -
     /// for `.display` - the RAW (ImageIO decodes its embedded JPEG). A stem with
-    /// neither is absent, never guessed.
+    /// neither is absent, never guessed. A file that is not a regular one
+    /// (a symlink planted after the row was verified) is absent too.
     private static func asset(for photo: PhotoRecord, variant: LibraryImageVariant,
                               folder: URL) -> LibraryImageAsset? {
         if let name = photo.jpgName, photo.jpgState == .complete {
             let url = folder.appendingPathComponent(name)
+            guard isReal(url, S_IFREG) else { return nil }
             return LibraryImageAsset(url: url, etag: etag(photo.jpgSHA256, url))
         }
         guard variant == .display, let name = photo.rawName, photo.rawState == .complete else {
             return nil
         }
         let url = folder.appendingPathComponent(name)
+        guard isReal(url, S_IFREG) else { return nil }
         return LibraryImageAsset(url: url, etag: etag(photo.rawSHA256, url))
+    }
+
+    /// `inbox/<folderName>` when it is a real directory, else nil. The rows of
+    /// a session whose folder became a symlink (reconcile reports it missing
+    /// but keeps them) must not hand out URLs that resolve somewhere else.
+    private func sessionFolder(_ folderName: String) -> URL? {
+        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: folderName)
+        return Self.isReal(folder, S_IFDIR) ? folder : nil
+    }
+
+    /// Whether `url` itself (lstat, never followed) is of file type `type`.
+    private static func isReal(_ url: URL, _ type: mode_t) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && st.st_mode & S_IFMT == type
     }
 
     // MARK: - Ingest
@@ -301,9 +322,9 @@ public struct LocalLibraryClient: LibraryClient {
     /// 2. `FinalizeStorePolicy.stillArriving` - the server's declared-file check,
     ///    shared with `CoreFinalizer` - runs right after the claim.
     /// 3. The undecided count is reported, never a refusal (the Mac keeps them).
-    /// 4. The sidecar Finalize reads is built **from the store** and written: it
-    ///    is a write-through of the store's state, never a source (the one-time
-    ///    legacy import happened at `openInboxFolder`).
+    /// 4. The `Session` Finalize acts on is read **from the store** and handed
+    ///    to it directly; the folder's legacy `.photocull.json` is neither read
+    ///    nor written (the one-time import happened at `openInboxFolder`).
     /// 5. `Finalize.run` moves the files with the Mac's default hooks plus
     ///    `beforeMoves` - `FinalizeQueue.stage`, from the archive names that run
     ///    planned - and `allMoved` - `FinalizeQueue.commit`, which marks the
@@ -344,10 +365,8 @@ public struct LocalLibraryClient: LibraryClient {
                 guard record.status != .finalized else {
                     throw LibraryStoreError.sessionFinalized(id)
                 }
-                let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: record.folderName)
                 let summary = try FinalizeStorePolicy.summary(
-                    cfg: configuration, date: record.folderName, store: store,
-                    sessionID: id, folder: folder)
+                    cfg: configuration, date: record.folderName, store: store, sessionID: id)
                 return LibraryFinalizeSummary(session: record, stats: summary.stats,
                                               consent: summary.consent)
             }
@@ -414,6 +433,21 @@ public struct LocalLibraryClient: LibraryClient {
               isDirectory.boolValue else {
             throw LibraryClientError.sessionFolderMissing(sessionID: sessionID)
         }
+        // The session lock comes before the claim and is held until the row is
+        // settled (this function's exit), so a `finalizing` row whose folder is
+        // unlocked is always an abandoned one: a client built meanwhile (its
+        // init runs crash recovery) leaves this finalize alone.
+        let lock: FinalizeSessionLock
+        do {
+            lock = try FinalizeSessionLock(cfg: configuration, date: date)
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            throw LibraryClientError.finalizeRefused(
+                sessionID: sessionID, reason: "Another Finalize owns session \(date); try again")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            throw LibraryClientError.sessionFolderMissing(sessionID: sessionID)
+        }
+        defer { lock.release() }
+
         // A `recovering` session resumes only once its interrupted moves really
         // are repaired; it is `finalizing` from there on, so it is not claimed
         // twice.
@@ -443,12 +477,10 @@ public struct LocalLibraryClient: LibraryClient {
             log("\(date): \(counts.undecided) undecided photo(s) archived as keep")
         }
 
-        // What Finalize moves is the store's state, written through as the
-        // sidecar Finalize reads (never merged back).
+        // What Finalize moves is the store's state, handed to it directly.
+        let session: Session
         do {
-            try ServerFinalize.writeSidecar(
-                try FinalizeStorePolicy.sidecar(store: store, sessionID: sessionID, folder: folder),
-                cfg: configuration, date: date)
+            session = try FinalizeStorePolicy.session(store: store, sessionID: sessionID)
         } catch {
             reopen(store, sessionID: sessionID, resumed: resumed)
             throw LibraryClientError.finalizeRefused(
@@ -487,7 +519,8 @@ public struct LocalLibraryClient: LibraryClient {
                     allMoved: {
                         committed = try FinalizeQueue.commit(store: store, sessionID: sessionID)
                     },
-                    log: { message in log("\(date): \(message)") }))
+                    log: { message in log("\(date): \(message)") }),
+                session: session, lock: lock)
             guard let record = committed else {
                 throw LibraryClientError.finalizeRefused(
                     sessionID: sessionID,
@@ -495,7 +528,8 @@ public struct LocalLibraryClient: LibraryClient {
             }
             finalized.append(record)
             // Derived data only: the archive is the keepers' only copy.
-            FinalizeQueue.dropDerivedData(cfg: configuration, date: date)
+            FinalizeQueue.dropDerivedData(cfg: configuration, date: date,
+                                          store: store, sessionID: sessionID)
             events.publish(.sessionFinalized(id: record.id))
             if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
                 events.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
@@ -633,10 +667,11 @@ public struct LocalLibraryClient: LibraryClient {
         guard let detail = try store.detail(sessionID: id) else {
             throw LibraryStoreError.sessionNotFound(id)
         }
-        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: detail.session.folderName)
         var assets: [String: LibraryImageAsset] = [:]
-        for photo in detail.photos {
-            assets[photo.stem] = Self.asset(for: photo, variant: .display, folder: folder)
+        if let folder = sessionFolder(detail.session.folderName) {
+            for photo in detail.photos {
+                assets[photo.stem] = Self.asset(for: photo, variant: .display, folder: folder)
+            }
         }
         return LibrarySessionSnapshot(
             session: detail.session,

@@ -505,4 +505,30 @@ func suiteInboxReconcile() throws {
         check(threw, "a duplicate upsert is refused")
         checkEqual(try fixture.photo("DSCF0090"), nil, "nothing was written")
     }
+
+    // MARK: a symlink in the inbox is never a session folder
+
+    do {
+        let fm = FileManager.default
+        let root = try makeTempDir("reconcile-inbox-symlink")
+        defer { try? fm.removeItem(at: root) }
+        let outside = try makeTempDir("reconcile-inbox-symlink-target")
+        defer { try? fm.removeItem(at: outside) }
+        let inbox = root.appendingPathComponent("inbox")
+        try fm.createDirectory(at: inbox.appendingPathComponent("2026-01-01"),
+                               withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: inbox.appendingPathComponent("2026-01-02"),
+                                  withDestinationURL: outside)
+        checkEqual(InboxReconcile.inboxFolders(inbox: inbox).map(\.lastPathComponent),
+                   ["2026-01-01"], "a symlinked inbox entry is not listed")
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        check((try? store.openInboxFolder("2026-01-02")) == nil,
+              "a symlinked inbox entry is not opened as a session")
+    }
+
+    // MARK: the dev gate does not judge an unresolved `..` suffix by its prefix
+
+    check(!LibraryMode.devContains(LibraryMode.devRoot + "/missing-\(UUID().uuidString)/../../../x"),
+          "a missing component followed by .. is not inside the dev root")
 }

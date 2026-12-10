@@ -94,7 +94,10 @@ func run(_ options: ServeOptions) async throws {
         do {
             uploader = try ImmichUploader(
                 root: URL(fileURLWithPath: library.cfg.paths.inbox).deletingLastPathComponent(),
-                origin: immich.origin, apiKey: immich.apiKey, mode: library.mode,
+                origin: immich.origin,
+                archive: URL(fileURLWithPath: PCConfig.expandHome(library.cfg.paths.archive),
+                             isDirectory: true),
+                apiKey: immich.apiKey, mode: library.mode,
                 events: events, log: log)
         } catch {
             throw StartupError("could not start Immich uploads: \(error)")
@@ -121,6 +124,13 @@ func run(_ options: ServeOptions) async throws {
     // queues nothing.
     let finalizer = CoreFinalizer(cfg: library.cfg, immichConfigured: uploader != nil,
                                   events: events, log: log)
+    // A committed finalize (published once its rows are `pending`) kicks the
+    // uploader, so its keepers go up now rather than after the idle poll.
+    if let uploader {
+        _ = events.observe { event in
+            if case .sessionFinalized = event { Task { await uploader.kick() } }
+        }
+    }
     // Both once, at startup: the retention sweep and the listener.
     TrashRetention.sweep(cfg: library.cfg, days: options.trashRetentionDays, log: log)
     do {

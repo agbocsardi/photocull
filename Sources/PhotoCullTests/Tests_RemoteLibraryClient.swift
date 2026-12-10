@@ -439,7 +439,7 @@ func suiteRemoteLibraryClient() throws {
             checkEqual(summary.counts.undecided, 0, "nothing undecided")
             checkEqual(summary.counts.cropped, 0,
                        "the list body has no crop count, so the summary carries 0")
-            checkEqual(summary.upload.verified, 5, "three JPGs and two RAWs are on the host")
+            checkEqual(summary.upload.verified, 4, "the required files are on the host (a reject's RAW is not counted)")
             checkEqual(summary.upload.required, 4, "a rejected photo's RAW is not required")
 
             let snapshot = try await client.session(id: summary.session.id)

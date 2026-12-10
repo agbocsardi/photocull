@@ -10,20 +10,17 @@ import PhotoCullServer
 // The route is addressed by session id and the store owns the transition
 // (docs/ARCHITECTURE.md §2.4): `open` → `finalizing` before any file moves, so
 // edits and uploads are refused from that instant, then `finalized` once the
-// files are gone. The store is the API's authority for the culling state, while
-// Finalize's own machinery still reads `.photocull.json`, and the Mac keeps
-// writing that sidecar after the one-time import. So the route merges the two
-// per field (last writer wins) before it counts or moves anything: a sidecar
-// field stamped after the store's is pushed into the store first, then only
-// store-newer fields are written back into the sidecar, and no stamp is ever
-// lowered. Nothing either writer recorded is lost, even by a refusal.
+// files are gone. The store is the only source of the culling state: Finalize
+// moves on the `Session` read from `state.db` after the claim, and the folder's
+// legacy `.photocull.json` (imported once, `SidecarImport`) is neither read nor
+// written.
 //
 // A refusal that moved nothing returns the session to `open`; a failure that may
 // have moved files marks it `recovering` (the crash-recovery guard), and a
 // `recovering` session resumes only once that repair is really done.
 //
 // When an Immich target is configured (§5) the finalize stages its keeper rows
-// under the session-folder lock, from the sidecar and pairs it is about to move,
+// under the session-folder lock, from the state and pairs it is about to move,
 // and the transaction that marks the session `finalized` turns them `pending`, so
 // the host's one `ImmichUploader` has durable work the moment the finalize is
 // recorded (§2.4 step 4, `FinalizeQueue`). Nothing about the queue is derived
@@ -86,7 +83,7 @@ public struct CoreFinalizer: SessionFinalizer {
 
         // Same set of sessions every other route serves; anything else is a 404.
         let record = try sessionRecord(store, sessionID: sessionID)
-        // The sidecar/Finalize layout still keys on the folder name, so that is
+        // The Finalize layout still keys on the folder name, so that is
         // the "date" every step below spells (archive/<folder>, trash/<folder>).
         let date = record.folderName
         let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: date)
@@ -99,18 +96,17 @@ public struct CoreFinalizer: SessionFinalizer {
             throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
         }
 
+        // The session lock comes before the claim and is held until the row is
+        // settled (this function's exit): a `finalizing` row whose folder is
+        // unlocked is then always an abandoned one, which is what startup
+        // recovery relies on (`LibraryCullBackend.recoverInterruptedFinalizes`).
+        let lock = try sessionLock(date: date, sessionID: sessionID)
+        defer { lock.release() }
+
         // A `recovering` session resumes only once its interrupted moves really
         // are repaired (`resumeRepairedSession`); it is `finalizing` from there
         // on, so it must not be claimed a second time.
         let resumed = try resumeRepairedSession(store, sessionID: sessionID, date: date)
-
-        // The Mac may have written `.photocull.json` after the store last heard
-        // from it: merge first, so a field the sidecar stamped later is applied
-        // to the store under the store's own LWW rules before anything is
-        // counted or moved (`mergeSidecar`). A resumed session is already
-        // `finalizing` and refuses that push; its newer fields stay in the
-        // sidecar, which is what Finalize moves on.
-        let merged = try mergeSidecar(store, sessionID: sessionID, folder: folder)
 
         // §2.4 step 1: claim the session. Only an `open` one can be finalized, so
         // this is also the guard that keeps a second finalize (and every edit or
@@ -120,40 +116,33 @@ public struct CoreFinalizer: SessionFinalizer {
         // §2.4/§3.2: every file a v2 upload declared must have landed before
         // the session can be archived. A preview lets a photo be decided while
         // its original is still missing or partial, and the readiness check
-        // inside `run` reads the legacy sidecar rather than the store's v2
+        // inside `run` sees only the files on disk, not the store's v2
         // declarations — so finalizing here would archive a subset and leave
         // the upload answered 410 forever: the original would never reach the
         // archive. Runs after the claim and for a resumed session too, before
         // anything moves.
         try refuseStillArriving(store, sessionID: sessionID, resumed: resumed)
 
-        // §2.4: the store's own undecided count — now the merged one — decides
-        // whether there is anything to move. Read after the claim, so no edit
-        // can slip in between. The readiness check inside `run` re-checks the
-        // sidecar that is written just below, which Finalize reads under its
-        // lock, and is the only readiness check a resumed session gets from the
-        // sidecar (its store refused the merge, so the sidecar is the merged
-        // state); the declared-file check above ran for it as well.
-        if merged {
-            do {
-                if let counts = try store.cullCounts()[sessionID], counts.undecided > 0 {
-                    throw CullBackendError.conflict("session \(sessionID) still has \(counts.undecided) "
-                        + "undecided photo(s); decide every photo before finalizing")
-                }
-            } catch let error as CullBackendError {
-                reopen(store, sessionID: sessionID, resumed: resumed)
-                throw error
-            } catch {
-                reopen(store, sessionID: sessionID, resumed: resumed)
-                throw CullBackendError.scrubbedFailure("cannot count session \(sessionID): "
-                    + "\(error.localizedDescription)", cfg: cfg)
+        // §2.4: what Finalize moves is the store's state, read after the claim
+        // so no edit can slip in between. The store's own undecided count
+        // decides whether there is anything to move; the readiness check inside
+        // `run` re-counts this same state against the files under its lock.
+        let session: Session
+        do {
+            session = try FinalizeStorePolicy.session(store: store, sessionID: sessionID)
+            if let counts = try store.cullCounts()[sessionID], counts.undecided > 0 {
+                throw CullBackendError.conflict("session \(sessionID) still has \(counts.undecided) "
+                    + "undecided photo(s); decide every photo before finalizing")
             }
+        } catch let error as CullBackendError {
+            reopen(store, sessionID: sessionID, resumed: resumed)
+            throw error
+        } catch {
+            reopen(store, sessionID: sessionID, resumed: resumed)
+            throw CullBackendError.scrubbedFailure("cannot read session \(sessionID): "
+                + "\(error.localizedDescription)", cfg: cfg)
         }
 
-        // Finalize reads the sidecar, so write the merged state there first
-        // (still only fields whose store stamp is at least the sidecar's, so no
-        // Mac edit is overwritten and no stamp is lowered), through the same
-        // pinned, no-follow folder Finalize will open.
         // The §8 policy runs inside `run`'s `beforeMoves` hook — under the
         // session lock, after every refusal check (locked, undecided,
         // still-arriving, collision) has passed, and before any photo moves.
@@ -170,15 +159,14 @@ public struct CoreFinalizer: SessionFinalizer {
         var finalized: SessionRecord?
         let result: ServerFinalizeResult
         do {
-            try ServerFinalize.writeSidecar(
-                try FinalizeStorePolicy.sidecar(store: store, sessionID: sessionID, folder: folder),
-                cfg: cfg, date: date)
             result = try ServerFinalize.run(
                 cfg: cfg,
                 date: date,
+                session: session,
+                lock: lock,
                 beforeMoves: { preparation in
                     // §2.4 step 4/§5: the queue rows describe exactly the keepers
-                    // this run is about to move — the sidecar it acts on, the
+                    // this run is about to move — the state it acts on, the
                     // files it moves, the names it will give them and their
                     // mtimes read now — and they are staged, invisible to the
                     // uploader, until the commit below.
@@ -242,16 +230,33 @@ public struct CoreFinalizer: SessionFinalizer {
             throw CullBackendError.scrubbedFailure(
                 "finalize \(date) moved every photo but was not recorded", cfg: cfg)
         }
-        FinalizeQueue.dropDerivedData(cfg: cfg, date: date)
+        FinalizeQueue.dropDerivedData(cfg: cfg, date: date, store: store, sessionID: sessionID)
         events?.publish(.sessionFinalized(id: finalized.id))
         if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
             events?.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
         }
-        return SessionSummary(id: finalized.id, date: date,
+        return SessionSummary(id: finalized.id, date: finalized.date,
                               status: finalized.status.rawValue, rev: finalized.rev,
                               total: result.total, keep: result.keep,
                               reject: result.reject, undecided: 0,
                               folder: date)
+    }
+
+    /// The session folder's Finalize lock, mapped onto the route: held elsewhere
+    /// is a retryable 409, a folder gone in the meantime a 404.
+    private func sessionLock(date: String, sessionID: String) throws -> FinalizeSessionLock {
+        do {
+            return try FinalizeSessionLock(cfg: cfg, date: date)
+        } catch let error as FinalizeSafetyError where error.lockContention {
+            throw CullBackendError.locked("another Finalize owns session \(date); retry later")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            throw CullBackendError.notFound("session \(sessionID) has no inbox folder")
+        } catch let error as FinalizeSafetyError {
+            throw CullBackendError.scrubbedFailure(error.message, cfg: cfg)
+        } catch {
+            throw CullBackendError.scrubbedFailure("cannot lock session \(date): \(error.localizedDescription)",
+                                                   cfg: cfg)
+        }
     }
 
     /// `recovering` → `finalizing` for a session a crash left behind, or no-op
@@ -355,72 +360,6 @@ public struct CoreFinalizer: SessionFinalizer {
         } catch {
             log("finalize: could not mark \(sessionID) recovering: \(error.localizedDescription)")
         }
-    }
-
-    /// The store's record and its decision rows, or a 404.
-    private func detail(_ store: LibraryStore, sessionID: String) throws -> LibrarySessionDetail {
-        do {
-            guard let found = try store.detail(sessionID: sessionID) else {
-                throw CullBackendError.notFound("unknown session \(sessionID)")
-            }
-            return found
-        } catch let error as CullBackendError {
-            throw error
-        } catch {
-            throw CullBackendError.scrubbedFailure("cannot read session \(sessionID): "
-                + "\(error.localizedDescription)", cfg: cfg)
-        }
-    }
-
-    /// Pushes every sidecar field stamped after the store's into the store, so
-    /// the merge is the store's own (`applyChanges`: same LWW rules, clamped
-    /// future stamps) and the Mac's later edits are not overwritten by the
-    /// finalize. Fields without a sidecar stamp have no age to claim, so the
-    /// store's value stands; stems the store does not know are ignored, because
-    /// `photos` is truth for which photos a session has (§2.4).
-    /// Returns true when the store accepted the merge, and is therefore the
-    /// merged state; a session that is not writable (a resumed `recovering` one,
-    /// or another finalize's) keeps its newer fields in the sidecar instead.
-    private func mergeSidecar(_ store: LibraryStore, sessionID: String, folder: URL) throws -> Bool {
-        let stored = try detail(store, sessionID: sessionID)
-        guard stored.session.status.acceptsWrites else { return false }
-        // An absent or corrupt sidecar offers nothing to merge: the store is the
-        // whole state. Only a real I/O error refuses the finalize.
-        guard let disk = try? Session.load(folder: folder), !disk.stamps.isEmpty else { return true }
-        var rows: [String: DecisionRecord] = [:]
-        for row in stored.decisions { rows[row.stem] = row }
-        let known = Set(stored.photos.map(\.stem))
-        var changes: [PhotoCullCore.SessionChange] = []
-        for (stem, fields) in disk.stamps where known.contains(stem) {
-            for (field, at) in fields {
-                guard at > FinalizeStorePolicy.storeStamp(rows[stem], field) else { continue }
-                switch field {
-                case .decision:
-                    changes.append(.init(stem: stem, field: .decision,
-                                         value: .decision(disk.get(stem)), at: at))
-                case .rotation:
-                    changes.append(.init(stem: stem, field: .rotation,
-                                         value: .rotation(disk.quarterTurns(for: stem)), at: at))
-                case .crop:
-                    changes.append(.init(stem: stem, field: .crop,
-                                         value: .crop(Session.normalizedCrop(disk.crop(for: stem))),
-                                         at: at))
-                case .tilt:
-                    changes.append(.init(stem: stem, field: .tilt,
-                                         value: .tilt(disk.tilt(for: stem)), at: at))
-                }
-            }
-        }
-        guard !changes.isEmpty else { return true }
-        do {
-            try store.applyChanges(sessionID: sessionID, changes: changes)
-        } catch let error as LibraryStoreError {
-            throw Self.backendError(error, cfg: cfg)
-        } catch {
-            throw CullBackendError.scrubbedFailure("cannot merge the sidecar into session \(sessionID): "
-                + "\(error.localizedDescription)", cfg: cfg)
-        }
-        return true
     }
 
     /// The store's record for `sessionID`, or 404. Whether its inbox folder is

@@ -299,7 +299,7 @@ enum HomeServerWiring {
         if let store {
             database = store
         } else {
-            database = try RemoteClientStore(root: root)
+            database = try RemoteClientStore(root: root, mode: LibraryMode.current)
             store = database
         }
         return try RemoteLibraryClient(
@@ -348,9 +348,9 @@ enum RemoteCullWiring {
         if homeServerMode {
             // The server uploads its own keepers; a Mac uploader would race it
             // for the queue it does not own.
-            MacImmich.update(libraryRoot: nil, target: nil, server: server)
+            MacImmich.update(cfg: nil, target: nil, server: server)
         } else {
-            MacImmich.update(libraryRoot: LibraryMode.uploaderRoot(forInbox: app.cfg.paths.inbox),
+            MacImmich.update(cfg: app.cfg,
                              target: ImmichUploads.shared.target,
                              server: server)
         }
@@ -358,7 +358,7 @@ enum RemoteCullWiring {
         ImmichUploads.shared.targetDidChange = {
             guard !homeServerMode else { return }
             MacImmich.update(
-                libraryRoot: config.map { LibraryMode.uploaderRoot(forInbox: $0.paths.inbox) },
+                cfg: config,
                 target: ImmichUploads.shared.target,
                 server: server)
         }
@@ -376,7 +376,7 @@ enum RemoteCullWiring {
             // Home Server mode: the Mac uploads nothing and serves nothing, so
             // there is no uploader and no listener to repoint.
             guard !homeServerMode else { return }
-            MacImmich.update(libraryRoot: LibraryMode.uploaderRoot(forInbox: applied.paths.inbox),
+            MacImmich.update(cfg: applied,
                              target: ImmichUploads.shared.target,
                              server: server)
             Task { @MainActor in
@@ -405,11 +405,11 @@ enum RemoteCullWiring {
         homeServerMode = on
         guard installed else { return }
         if on {
-            MacImmich.update(libraryRoot: nil, target: nil, server: server)
+            MacImmich.update(cfg: nil, target: nil, server: server)
             Task { await RemoteCull.shared.suspend() }
         } else {
             MacImmich.update(
-                libraryRoot: config.map { LibraryMode.uploaderRoot(forInbox: $0.paths.inbox) },
+                cfg: config,
                 target: ImmichUploads.shared.target, server: server)
             Task { await RemoteCull.shared.resumeIfEnabled() }
         }
@@ -447,25 +447,29 @@ enum MacImmich {
     private static var uploader: ImmichUploader?
     /// What the running or starting uploader serves, so an unchanged target is
     /// not restarted (a restart would drop the root lock and any in-flight transfer).
-    private static var current: (root: URL, origin: URL, apiKey: String)?
+    private static var current: (root: URL, archive: URL, origin: URL, apiKey: String)?
     private static var starting = false
     private static var kickPending = false
     private static var generation: UInt64 = 0
     /// True when an uploader is running or starting for a valid target.
     static var isRunning: Bool { uploader != nil || starting }
 
-    /// Start, replace or stop the uploader for `libraryRoot`, depending on what
-    /// the owner has configured now. One uploader per root: a finalize stages
+    /// Start, replace or stop the uploader for `cfg`'s library root, depending
+    /// on what the owner has configured now; it reads keepers from `cfg`'s
+    /// configured archive folder. One uploader per root: a finalize stages
     /// `immich_queue` rows only when this one is active, and its root lock is
     /// what keeps a Home Server from claiming the same queue.
-    static func update(libraryRoot: URL?, target: (origin: URL, apiKey: String)?,
+    static func update(cfg: PCConfig?, target: (origin: URL, apiKey: String)?,
                        server: CullServerHost) {
-        guard let libraryRoot, let target else {
+        guard let cfg, let target else {
             stop()
             return
         }
+        let libraryRoot = LibraryMode.uploaderRoot(forInbox: cfg.paths.inbox)
+        let archive = URL(fileURLWithPath: PCConfig.expandHome(cfg.paths.archive), isDirectory: true)
         if (uploader != nil || starting), let current,
            current.root.path == libraryRoot.path,
+           current.archive.path == archive.path,
            current.origin == target.origin,
            current.apiKey == target.apiKey {
             return
@@ -474,7 +478,8 @@ enum MacImmich {
         let myGen = generation
         let previous = uploader
         uploader = nil
-        current = (libraryRoot, target.origin, target.apiKey)
+        server.immich.current = nil
+        current = (libraryRoot, archive, target.origin, target.apiKey)
         starting = true
         kickPending = false
         Task { @MainActor in
@@ -484,7 +489,8 @@ enum MacImmich {
             guard myGen == generation else { return }
             do {
                 let made = try ImmichUploader(
-                    root: libraryRoot, origin: target.origin, apiKey: target.apiKey,
+                    root: libraryRoot, origin: target.origin, archive: archive,
+                    apiKey: target.apiKey,
                     mode: LibraryMode.current, events: bus,
                     log: { @Sendable message in RemoteCullWiring.log(message) })
                 guard myGen == generation else {
@@ -497,6 +503,8 @@ enum MacImmich {
                     return
                 }
                 uploader = made
+                // The phone's `/api/immich/*` reach this same uploader (§5).
+                server.immich.current = made
                 starting = false
                 if kickPending {
                     kickPending = false
@@ -526,6 +534,7 @@ enum MacImmich {
         generation &+= 1
         let previous = uploader
         uploader = nil
+        RemoteCullWiring.server.immich.current = nil
         current = nil
         starting = false
         kickPending = false
@@ -536,6 +545,7 @@ enum MacImmich {
         generation &+= 1
         let previous = uploader
         uploader = nil
+        RemoteCullWiring.server.immich.current = nil
         current = nil
         starting = false
         kickPending = false

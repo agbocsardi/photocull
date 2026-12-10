@@ -109,9 +109,9 @@ extension LibraryStore {
                                 now: Int64 = LibraryStore.nowMilliseconds()) throws -> SessionOpenResult {
         try Self.validateInboxFolderName(folderName)
         let folder = inboxURL(inbox).appendingPathComponent(folderName, isDirectory: true)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
+        // lstat, not fileExists: a symlink in the inbox is never a session folder.
+        var st = stat()
+        guard lstat(folder.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else {
             throw LibraryStoreError.invalidValue("not an inbox folder: \(folderName)")
         }
 
@@ -268,10 +268,29 @@ private struct ImportedDecisionRow {
 /// Reads a folder's legacy sidecar and turns it into store rows. Stateless:
 /// the caller owns the transaction and the folder.
 private enum SidecarImport {
+    /// Upper bound on a legacy sidecar: far above any real one, but a planted
+    /// huge file cannot exhaust memory.
+    static let maxBytes = 64 << 20
+
+    /// The folder's `.photocull.json`, read relative to the pinned folder with
+    /// no-follow opens (`Data(contentsOf:)` follows a symlink out of the
+    /// library). Missing or corrupt decodes as empty; anything but a regular
+    /// file (a symlink, a folder) is an error, so the folder is not imported.
+    static func read(folder: URL) throws -> Session {
+        let directory = try FinalizeDirectory(folder)
+        var st = stat()
+        guard fstatat(directory.fd, Session.fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return Session.fresh() }
+            throw finalizePOSIX("stat \(folder.path)/\(Session.fileName)")
+        }
+        let data = try directory.readRegular(Session.fileName, maxBytes: maxBytes)
+        return try Session.decode(data: data, strict: false)
+    }
+
     /// The decision rows `folder` contributes, sorted by stem. A missing or
-    /// corrupt sidecar yields none (`Session.load` treats both as empty).
+    /// corrupt sidecar yields none (decoded as empty, like `Session.load`).
     static func rows(folder: URL, ceiling: Int64) throws -> [ImportedDecisionRow] {
-        let sidecar = try Session.load(folder: folder)
+        let sidecar = try read(folder: folder)
         var stems = Set(sidecar.decisions.keys)
         stems.formUnion(sidecar.crops.keys)
         stems.formUnion(sidecar.tilts.keys)
