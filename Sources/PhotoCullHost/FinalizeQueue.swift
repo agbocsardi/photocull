@@ -36,6 +36,8 @@ import PhotoCullCore
 //     receives one JPG per photo.
 //   * a `reject` goes to the trash and gets no row; a stem whose JPG is gone (a
 //     RAW-only keeper) is archived as its RAW, so that is its row.
+//   * an undecided photo the Mac archives as keep is queued like a keeper:
+//     the rows follow the archive plan, not the server's all-decided policy.
 //
 // Ordered the way §9 promises: by stem, a photo's JPG before its RAW, then by
 // name. The queue carries no order of its own, so insert order is it.
@@ -69,39 +71,41 @@ enum FinalizeQueue {
 
     /// The rows of the keepers this finalize is about to move, one per archived
     /// file, each one as the file it will be.
+    ///
+    /// What is queued is what Finalize planned into `archive/<date>/`
+    /// (`archiveNames`), not a decision re-read here: the Mac archives an
+    /// undecided photo as a keeper, so it must reach Immich like one. A source
+    /// with no planned archive name is trashed and gets no row. A `reject` is
+    /// never queued even where a host archives it (the Mac keeps a rejected
+    /// orphan RAW in the archive): the owner said it is not a keeper.
     static func entries(session: Session,
                         pairs: [(stem: String, jpg: URL, raw: URL?)],
                         orphanRAWs: [(stem: String, raw: URL)],
-                        archiveNames: [String: String] = [:]) throws -> [ImmichQueueEntry] {
-        // The name this run will give `source` in `archive/<date>/`: identical to
-        // the inbox name unless it collided. Without the map (a caller outside
-        // Finalize, such as the tests) the source name is the archived one.
-        func archived(_ source: URL) -> String {
-            archiveNames[source.lastPathComponent] ?? source.lastPathComponent
+                        archiveNames: [String: String]) throws -> [ImmichQueueEntry] {
+        func archived(_ source: URL) -> String? {
+            archiveNames[source.lastPathComponent]
         }
         var entries: [ImmichQueueEntry] = []
-        for pair in pairs {
-            // A reject is trashed, never queued; an undecided photo is refused
-            // before this hook runs, so only `keep` is left.
-            guard session.get(pair.stem) == .keep else { continue }
+        for pair in pairs where session.get(pair.stem) != .reject {
+            guard let jpgName = archived(pair.jpg) else { continue }
             entries.append(ImmichQueueEntry(
-                stem: pair.stem, kind: .jpg, archivePath: archived(pair.jpg),
+                stem: pair.stem, kind: .jpg, archivePath: jpgName,
                 captureMTime: try captureMTime(pair.jpg),
                 // A RAW-bearing keeper is archived as its edit already, so only
                 // a JPG-only keeper carries one.
                 editJSON: pair.raw == nil ? edit(in: session, stem: pair.stem)?.json : nil))
-            if let raw = pair.raw {
+            if let raw = pair.raw, let rawName = archived(raw) {
                 entries.append(ImmichQueueEntry(
-                    stem: pair.stem, kind: .raw, archivePath: archived(raw),
+                    stem: pair.stem, kind: .raw, archivePath: rawName,
                     captureMTime: try captureMTime(raw)))
             }
         }
         // A stem whose JPG is gone is archived as its RAW alone; it is a keeper
-        // file like any other (a rejected one goes to the trash, and the decision
-        // check below is what keeps it out of the queue).
-        for orphan in orphanRAWs where session.get(orphan.stem) == .keep {
+        // file like any other.
+        for orphan in orphanRAWs where session.get(orphan.stem) != .reject {
+            guard let rawName = archived(orphan.raw) else { continue }
             entries.append(ImmichQueueEntry(
-                stem: orphan.stem, kind: .raw, archivePath: archived(orphan.raw),
+                stem: orphan.stem, kind: .raw, archivePath: rawName,
                 captureMTime: try captureMTime(orphan.raw)))
         }
         entries.sort { left, right in
@@ -114,12 +118,15 @@ enum FinalizeQueue {
         return entries
     }
 
-    /// Nothing derived survives a finalized date: its preview cache
-    /// (`.photocull/previews/`) is disposable. The archive is the keepers' only
-    /// copy and is never touched. Best effort: a leftover folder is inert, and a
-    /// host never fails a finalize that already moved the photos for it.
-    static func dropDerivedData(cfg: PCConfig, date: String) {
+    /// Nothing derived survives a finalized date (§2.4): its preview cache
+    /// (`.photocull/previews/`) and this session's upload staging
+    /// (`.photocull/staging/`) are disposable. The archive is the keepers' only
+    /// copy and is never touched. Best effort: a leftover is inert, and a host
+    /// never fails a finalize that already moved the photos for it.
+    static func dropDerivedData(cfg: PCConfig, date: String,
+                                store: LibraryStore, sessionID: String) {
         try? PreviewStore.remove(cfg: cfg, date: date)
+        LibraryUploads.removeStaging(sessionID: sessionID, in: store)
     }
 
     // MARK: - Helpers

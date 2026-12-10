@@ -206,7 +206,8 @@ func suiteMacFinalize() throws {
         try write(inbox(root, "2026-04-02", "DSCF0010.JPG"))
         try write(inbox(root, "2026-04-02", "DSCF0011.JPG"))
         let reports = LockedBox<[String]>([])
-        let client = try LocalLibraryClient(cfg: cfg, mode: .real, log: { line in
+        let client = try LocalLibraryClient(cfg: cfg, mode: .real, immichConfigured: { true },
+                                            log: { line in
             reports.update { $0.append(line) }
         }, trash: testTrash(root))
         let id = try await openAndDecide(client, folder: "2026-04-02", [decide("DSCF0010", .keep)])
@@ -220,6 +221,8 @@ func suiteMacFinalize() throws {
         checkEqual(outcome.result.archived, 2, "both photos are archived")
         check(reports.snapshot().contains { $0.contains("1 undecided photo(s) archived as keep") },
               "the undecided count is reported, not refused")
+        checkEqual(try queueRows(root, id).map(\.archivePath), ["DSCF0010.JPG", "DSCF0011.JPG"],
+                   "the undecided keeper is queued for Immich like the decided one")
     }
 
     // MARK: - Immich rows: staged from the planned names, then pending

@@ -242,7 +242,7 @@ public struct CoreFinalizer: SessionFinalizer {
             throw CullBackendError.scrubbedFailure(
                 "finalize \(date) moved every photo but was not recorded", cfg: cfg)
         }
-        FinalizeQueue.dropDerivedData(cfg: cfg, date: date)
+        FinalizeQueue.dropDerivedData(cfg: cfg, date: date, store: store, sessionID: sessionID)
         events?.publish(.sessionFinalized(id: finalized.id))
         if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
             events?.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))

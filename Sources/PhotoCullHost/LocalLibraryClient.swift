@@ -495,7 +495,8 @@ public struct LocalLibraryClient: LibraryClient {
             }
             finalized.append(record)
             // Derived data only: the archive is the keepers' only copy.
-            FinalizeQueue.dropDerivedData(cfg: configuration, date: date)
+            FinalizeQueue.dropDerivedData(cfg: configuration, date: date,
+                                          store: store, sessionID: sessionID)
             events.publish(.sessionFinalized(id: record.id))
             if let counts = try? store.immichQueueCounts(), counts.pending > 0 {
                 events.publish(.immichUpdated(pending: counts.pending, failed: counts.failed))
