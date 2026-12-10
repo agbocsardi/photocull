@@ -59,12 +59,12 @@ come from the store, in this order:
    into Core and shared by both hosts — runs right after the claim.
 4. The Mac's undecided policy: undecided photos are keep. The store's count is reported,
    never a refusal.
-5. Build the sidecar **from the store** and write it (`ServerFinalize.writeSidecar`).
-   There is no sidecar → store merge and no "merge while open" step: after 3b the Mac no
+5. Read the `Session` **from the store** (`FinalizeStorePolicy.session`) and hand it to
+   Finalize directly; no sidecar is written. There is no sidecar → store merge and no "merge while open" step: after 3b the Mac no
    longer writes `.photocull.json`, and the one-time import already happened at
    `openInboxFolder`.
 6. `Finalize.runMultiPartial` with the Mac's default hooks plus
-   `beforeMoves: FinalizeQueue.stage(store:…)` (under the session lock, from the sidecar
+   `beforeMoves: FinalizeQueue.stage(store:…)` (under the session lock, from the state
    that run acts on) and `allMoved: FinalizeQueue.commit(store:…)` (`finalizing` →
    `finalized` + staged → `pending` in one transaction).
 7. A refusal that moved nothing → `abandonFinalize`; a failure that may have moved files

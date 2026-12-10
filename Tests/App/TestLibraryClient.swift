@@ -256,11 +256,8 @@ struct TestLibraryClient: LibraryClient {
                 guard let record = try store.session(id: id) else {
                     throw LibraryStoreError.sessionNotFound(id)
                 }
-                let folder = InboxReconcile.inboxFolder(inbox: inbox,
-                                                        folderName: record.folderName)
                 let summary = try FinalizeStorePolicy.summary(
-                    cfg: configuration, date: record.folderName, store: store,
-                    sessionID: id, folder: folder)
+                    cfg: configuration, date: record.folderName, store: store, sessionID: id)
                 return LibraryFinalizeSummary(session: record, stats: summary.stats,
                                               consent: summary.consent)
             }
@@ -289,17 +286,15 @@ struct TestLibraryClient: LibraryClient {
             }
             try existing?(preparation)
         }
-        // What the real client does first: claim each session, then write the
-        // sidecar Finalize reads **from the store**, so the moves act on the
+        // What the real client does first: claim each session, then read the
+        // state Finalize acts on **from the store**, so the moves act on the
         // window's decisions rather than on a stale file.
+        var sessions: [String: Session] = [:]
         for (id, date) in zip(request.sessionIDs, dates) {
             _ = try? withStore { store in try store.beginFinalize(sessionID: id) }
             do {
-                try withStore { store in
-                    let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: date)
-                    try ServerFinalize.writeSidecar(
-                        try FinalizeStorePolicy.sidecar(store: store, sessionID: id, folder: folder),
-                        cfg: configuration, date: date)
+                sessions[date] = try withStore { store in
+                    try FinalizeStorePolicy.session(store: store, sessionID: id)
                 }
             } catch {
                 reopen([id])
@@ -310,7 +305,7 @@ struct TestLibraryClient: LibraryClient {
         do {
             let (result, error) = try Finalize.runMultiPartial(
                 cfg: configuration, dates: dates, dump: request.exportJPGs,
-                cropMode: request.cropMode, hooks: runHooks)
+                cropMode: request.cropMode, hooks: runHooks, sessions: sessions)
             if let error {
                 // What the real client does: a run that stopped after some
                 // sessions were already finalized reports them next to the
