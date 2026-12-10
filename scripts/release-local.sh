@@ -7,7 +7,7 @@
 #                                             # publish the DMG with gh
 #
 # With PUBLISH=1 the pushed tag also starts the GitHub workflow; it builds its
-# own DMG and fails at `gh release create` because the release already exists.
+# own DMG and replaces the one uploaded here.
 # Nothing is mounted or installed.
 set -euo pipefail
 
@@ -24,7 +24,7 @@ if [ "${PUBLISH:-0}" = 1 ]; then
 fi
 
 UNIVERSAL=1 scripts/build-image-core.sh
-swift run PhotoCullTests
+swift run --build-system native PhotoCullTests
 UNIVERSAL=1 VERSION="$VERSION" BUILD_NUMBER="$(git rev-list --count HEAD)" scripts/build-dmg.sh
 mv dist/PhotoCull.dmg "$DMG"
 echo "==> $DMG"

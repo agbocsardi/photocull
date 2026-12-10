@@ -33,7 +33,12 @@ jobs:
         run: UNIVERSAL=1 scripts/build-image-core.sh
 
       - name: Test
-        run: swift run PhotoCullTests
+        run: swift run --build-system native PhotoCullTests
+
+      # The runner's disk is too small for the debug build and the two release
+      # builds of the DMG at once: hdiutil failed with "No space left on device".
+      - name: Free disk space
+        run: rm -rf .build/*/debug && df -h .
 
       - name: Build universal DMG
         run: |
@@ -66,6 +71,12 @@ jobs:
 
           Requires macOS 14 or later. Runs on Apple silicon and Intel Macs.
           EOF
-          gh release create "$GITHUB_REF_NAME" "$DMG" \
-            --title "PhotoCull $GITHUB_REF_NAME" \
-            --notes-file notes.md --generate-notes
+          # A tag moved to a fixed commit re-runs this: replace the DMG of the
+          # release that already exists instead of failing to create it again.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$DMG" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$DMG" \
+              --title "PhotoCull $GITHUB_REF_NAME" \
+              --notes-file notes.md --generate-notes
+          fi

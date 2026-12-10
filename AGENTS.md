@@ -35,7 +35,7 @@ AI agents develop this app on the owner's machine. The owner's real photo librar
 - Run `scripts/test.sh` for everyday changes and `scripts/check-all.sh` before a release.
 - For startup, config, `LibraryMode` or fixture changes, add `--with-fixture-startup`
   to `scripts/check-all.sh`. It prepares a disposable candidate but never launches it.
-- The release workflow runs only `swift run PhotoCullTests`.
+- The release workflow runs only `swift run --build-system native PhotoCullTests`.
 
 ## Build disk use
 
