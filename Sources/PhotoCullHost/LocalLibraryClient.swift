@@ -206,9 +206,8 @@ public struct LocalLibraryClient: LibraryClient {
             guard let photo = detail.photos.first(where: { $0.stem == wanted }) else {
                 throw LibraryClientError.unknownPhoto(sessionID: sessionID, stem: stem)
             }
-            let folder = InboxReconcile.inboxFolder(inbox: inbox,
-                                                    folderName: detail.session.folderName)
-            guard let asset = Self.asset(for: photo, variant: variant, folder: folder) else {
+            guard let folder = sessionFolder(detail.session.folderName),
+                  let asset = Self.asset(for: photo, variant: variant, folder: folder) else {
                 throw LibraryClientError.imageUnavailable(sessionID: sessionID, stem: stem,
                                                           variant: variant)
             }
@@ -218,18 +217,35 @@ public struct LocalLibraryClient: LibraryClient {
 
     /// Where one photo's bytes are: the verified JPG when there is one, else -
     /// for `.display` - the RAW (ImageIO decodes its embedded JPEG). A stem with
-    /// neither is absent, never guessed.
+    /// neither is absent, never guessed. A file that is not a regular one
+    /// (a symlink planted after the row was verified) is absent too.
     private static func asset(for photo: PhotoRecord, variant: LibraryImageVariant,
                               folder: URL) -> LibraryImageAsset? {
         if let name = photo.jpgName, photo.jpgState == .complete {
             let url = folder.appendingPathComponent(name)
+            guard isReal(url, S_IFREG) else { return nil }
             return LibraryImageAsset(url: url, etag: etag(photo.jpgSHA256, url))
         }
         guard variant == .display, let name = photo.rawName, photo.rawState == .complete else {
             return nil
         }
         let url = folder.appendingPathComponent(name)
+        guard isReal(url, S_IFREG) else { return nil }
         return LibraryImageAsset(url: url, etag: etag(photo.rawSHA256, url))
+    }
+
+    /// `inbox/<folderName>` when it is a real directory, else nil. The rows of
+    /// a session whose folder became a symlink (reconcile reports it missing
+    /// but keeps them) must not hand out URLs that resolve somewhere else.
+    private func sessionFolder(_ folderName: String) -> URL? {
+        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: folderName)
+        return Self.isReal(folder, S_IFDIR) ? folder : nil
+    }
+
+    /// Whether `url` itself (lstat, never followed) is of file type `type`.
+    private static func isReal(_ url: URL, _ type: mode_t) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && st.st_mode & S_IFMT == type
     }
 
     // MARK: - Ingest
@@ -633,10 +649,11 @@ public struct LocalLibraryClient: LibraryClient {
         guard let detail = try store.detail(sessionID: id) else {
             throw LibraryStoreError.sessionNotFound(id)
         }
-        let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: detail.session.folderName)
         var assets: [String: LibraryImageAsset] = [:]
-        for photo in detail.photos {
-            assets[photo.stem] = Self.asset(for: photo, variant: .display, folder: folder)
+        if let folder = sessionFolder(detail.session.folderName) {
+            for photo in detail.photos {
+                assets[photo.stem] = Self.asset(for: photo, variant: .display, folder: folder)
+            }
         }
         return LibrarySessionSnapshot(
             session: detail.session,

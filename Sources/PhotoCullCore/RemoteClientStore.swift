@@ -218,16 +218,42 @@ public final class RemoteClientStore: @unchecked Sendable {
 
     /// Opens (creating if needed) `client.db` and its folders, and brings the
     /// schema up to `schemaVersion`.
+    ///
+    /// Like `LibraryStore`, the root is judged after realpath before anything
+    /// is written (never into the real library or config), and what lies
+    /// beneath it must be the root's own entries: `spool`, `cache` and its
+    /// subfolders are pinned as real directories and SQLite opens the canonical
+    /// `client.db` with `SQLITE_OPEN_NOFOLLOW`.
     public init(root: URL) throws {
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        for folder in [root.appendingPathComponent("spool", isDirectory: true),
-                       root.appendingPathComponent("cache/previews", isDirectory: true),
-                       root.appendingPathComponent("cache/originals", isDirectory: true)] {
-            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard !LibraryMode.realDataContains(root.path) else {
+            throw RemoteClientStoreError.invalidValue("client root resolves into real data: \(root.path)")
         }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        guard let canonicalRoot = LibraryMode.canonical(root.path) else {
+            throw finalizePOSIX("realpath \(root.path)")
+        }
+        guard !LibraryMode.realDataContains(canonicalRoot) else {
+            throw RemoteClientStoreError.invalidValue("client root resolves into real data: \(root.path)")
+        }
+        // Each mode has its own client root: one that resolves into another
+        // mode's (a symlinked `remote/dev` -> `remote/real`) is refused.
+        for mode in [LibraryMode.dev, .real] {
+            guard let modeRoot = Self.defaultRoot(mode: mode),
+                  root.standardizedFileURL.path != modeRoot.path,
+                  let resolved = LibraryMode.resolvedSpelling(modeRoot.path) else { continue }
+            guard canonicalRoot != resolved, !canonicalRoot.hasPrefix(resolved + "/") else {
+                throw RemoteClientStoreError.invalidValue(
+                    "client root resolves into the \(mode) client root: \(root.path)")
+            }
+        }
+        let pinned = try FinalizeDirectory(URL(fileURLWithPath: canonicalRoot, isDirectory: true))
+        _ = try pinned.ensureChildDirectory("spool")
+        let cache = try pinned.ensureChildDirectory("cache")
+        _ = try cache.ensureChildDirectory(RemoteCacheKind.preview.directoryName)
+        _ = try cache.ensureChildDirectory(RemoteCacheKind.original.directoryName)
         let path = root.appendingPathComponent("client.db", isDirectory: false).path
-        let database = try SQLiteDatabase(path: path)
+        let database = try SQLiteDatabase.openNoFollow(
+            path: (canonicalRoot as NSString).appendingPathComponent("client.db"))
         do {
             try database.configure()
             try Self.migrate(database)

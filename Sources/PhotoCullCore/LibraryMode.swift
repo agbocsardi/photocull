@@ -241,6 +241,21 @@ public enum LibraryMode: Equatable, Sendable {
     /// symlink planted there could otherwise route dev reads/writes — or the
     /// regeneration of a bad dev config — into real data. Dev builds only.
     public static func requireSafeDevRoot() {
+        // Judge overlap before anything is created: `createDirectory` follows a
+        // symlinked ancestor, so a check after it would come too late. Both
+        // sides are spelled from their deepest existing ancestor, so legitimate
+        // aliases (/var vs /private/var, a relocated ~/Library/Caches) resolve
+        // the same way and pass. Re-checked once the folders exist.
+        func requireNoOverlap() {
+            let root = resolvedSpelling(devRoot)
+            precondition(root != nil, "PhotoCull dev root cannot be resolved: \(devRoot)")
+            for real in realDataRoots() {
+                guard let r = resolvedSpelling(real) else { continue }
+                precondition(root! != r && !root!.hasPrefix(r + "/") && !r.hasPrefix(root! + "/"),
+                             "PhotoCull dev root overlaps real data: \(root!)")
+            }
+        }
+        requireNoOverlap()
         let fm = FileManager.default
         for dir in [devRoot, devRoot + "/config"] {
             if !fm.fileExists(atPath: dir) { try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true) }
@@ -263,12 +278,24 @@ public enum LibraryMode: Equatable, Sendable {
         if lstat(devRoot + "/config/config.toml", &st) == 0 {
             precondition(st.st_mode & S_IFMT == S_IFREG, "PhotoCull dev config is not a regular file")
         }
-        let root = canonical(devRoot) ?? devRoot
-        for real in ["Pictures/PhotoCull", ".config/photocull"] {
-            if let r = canonical(NSHomeDirectory() + "/" + real) {
-                precondition(root != r && !root.hasPrefix(r + "/") && !r.hasPrefix(root + "/"),
-                             "PhotoCull dev root overlaps real data: \(root)")
+        requireNoOverlap()
+    }
+
+    /// Where `path` lands once created: realpath of its deepest existing
+    /// ancestor plus the missing suffix, or nil when that suffix contains `.`
+    /// or `..` (it is never resolved, so it cannot be judged).
+    static func resolvedSpelling(_ path: String) -> String? {
+        var candidate = PCConfig.expandHome(path)
+        var suffix: [String] = []
+        while true {
+            if let base = canonical(candidate) {
+                return suffix.reversed().reduce(base) { ($0 as NSString).appendingPathComponent($1) }
             }
+            let name = (candidate as NSString).lastPathComponent
+            let parent = (candidate as NSString).deletingLastPathComponent
+            guard name != "..", name != ".", parent != candidate else { return nil }
+            suffix.append(name)
+            candidate = parent
         }
     }
 
