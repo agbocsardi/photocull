@@ -83,6 +83,29 @@ function readOnly() {
 }
 
 const el = {};
+// Session list sort, a per-device display preference. Dates are `YYYY-MM-DD`
+// (string order is date order) or `undated`, which always sorts last.
+const SORT_KEY = 'photocull.sessionSort';
+const byDate = (dir) => (a, b) => {
+  const ua = a.date === 'undated', ub = b.date === 'undated';
+  if (ua || ub) return ua - ub;
+  return dir * String(a.date).localeCompare(String(b.date));
+};
+const SESSION_SORTS = {
+  newest: byDate(-1),
+  oldest: byDate(1),
+  undecided: (a, b) => num(b.undecided) - num(a.undecided) || SESSION_SORTS.newest(a, b),
+  largest: (a, b) => num(b.total) - num(a.total) || SESSION_SORTS.newest(a, b),
+};
+// Culling progress filter, also per-device. An empty session counts as unstarted.
+const FILTER_KEY = 'photocull.sessionFilter';
+const SESSION_FILTERS = {
+  all: () => true,
+  unstarted: (s) => num(s.undecided) >= num(s.total),
+  started: (s) => num(s.undecided) > 0 && num(s.undecided) < num(s.total),
+  finished: (s) => num(s.total) > 0 && num(s.undecided) === 0,
+};
+
 const views = {};
 const preloads = new Map();
 const cropDrag = { active: false, id: 0, handle: 'none', x0: 0, y0: 0, start: null };
@@ -124,7 +147,7 @@ function cacheElements() {
   const ids = [
     'view-pair', 'view-sessions', 'view-cull',
     'pair-title', 'pair-body', 'pair-form', 'pair-input', 'pair-submit', 'pair-error',
-    'host-name', 'list-sync', 'refresh', 'session-scroll', 'session-list',
+    'host-name', 'list-sync', 'refresh', 'session-sort', 'session-filter', 'session-scroll', 'session-list',
     'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'list-parked', 'list-parked-text', 'list-parked-discard',
     'list-immich', 'list-immich-text', 'list-immich-retry',
@@ -179,6 +202,18 @@ function wireEvents() {
     btn.addEventListener('click', () => setFilter(btn.dataset.filter));
   }
 
+  for (const [select, key, options, fallback] of [
+    [el.sessionSort, SORT_KEY, SESSION_SORTS, 'newest'],
+    [el.sessionFilter, FILTER_KEY, SESSION_FILTERS, 'all'],
+  ]) {
+    let saved = null;
+    try { saved = localStorage.getItem(key); } catch { /* storage blocked */ }
+    select.value = Object.hasOwn(options, saved) ? saved : fallback;
+    select.addEventListener('change', () => {
+      try { localStorage.setItem(key, select.value); } catch { /* per-load only */ }
+      renderSessions();
+    });
+  }
   el.refresh.addEventListener('click', () => {
     loadSessions();
     loadHealth(); // the Immich queue line too
@@ -542,8 +577,11 @@ function renderSessions() {
   renderParked();
   el.sessionList.textContent = '';
   const rows = document.createDocumentFragment();
+  const sort = SESSION_SORTS[el.sessionSort.value] || SESSION_SORTS.newest;
+  const filter = SESSION_FILTERS[el.sessionFilter.value] || SESSION_FILTERS.all;
+  const shown = state.sessions.filter(filter).sort(sort);
 
-  for (const session of state.sessions) {
+  for (const session of shown) {
     const total = num(session.total);
     const keep = num(session.keep);
     const reject = num(session.reject);
@@ -611,7 +649,10 @@ function renderSessions() {
   }
 
   el.sessionList.append(rows);
-  el.sessionEmpty.hidden = state.sessions.length > 0;
+  el.sessionEmpty.hidden = shown.length > 0;
+  el.sessionEmpty.textContent = state.sessions.length
+    ? `No ${el.sessionFilter.selectedOptions[0].textContent.toLowerCase()} sessions.`
+    : 'No sessions in the inbox yet.';
 }
 
 function countSpan(kind, value) {

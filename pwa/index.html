@@ -46,7 +46,21 @@
     </div>
     <div class="head-line sub">
       <span id="list-sync" class="sync-pill">…</span>
-      <button id="refresh" class="mini-btn" type="button">Refresh</button>
+      <span class="head-actions">
+        <select id="session-filter" class="mini-btn" aria-label="Filter sessions">
+          <option value="all">All</option>
+          <option value="unstarted">Unstarted</option>
+          <option value="started">Started</option>
+          <option value="finished">Finished</option>
+        </select>
+        <select id="session-sort" class="mini-btn" aria-label="Sort sessions">
+          <option value="newest">Newest</option>
+          <option value="oldest">Oldest</option>
+          <option value="undecided">Most undecided</option>
+          <option value="largest">Largest</option>
+        </select>
+        <button id="refresh" class="mini-btn" type="button">Refresh</button>
+      </span>
     </div>
   </header>
   <div id="session-scroll" class="scroll">
@@ -67,10 +81,11 @@
     </div>
     <div id="session-list" class="session-list"></div>
     <p id="session-empty" class="notice subtle" hidden>No sessions in the inbox yet.</p>
+    <!-- Out of the way at the end of the list, not a pinned footer. -->
+    <div class="list-foot">
+      <button id="unpair" class="mini-btn danger" type="button">Unpair this device</button>
+    </div>
   </div>
-  <footer class="list-foot">
-    <button id="unpair" class="mini-btn danger" type="button">Unpair this device</button>
-  </footer>
 </section>
 
 <!-- Culling -->

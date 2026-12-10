@@ -261,8 +261,8 @@ button {
 .s-counts .total { margin-left: auto; }
 
 .list-foot {
-  padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
-  border-top: 1px solid var(--line);
+  margin-top: 32px;
+  padding-bottom: env(safe-area-inset-bottom);
   display: flex;
   justify-content: center;
 }
@@ -304,6 +304,8 @@ button {
   color: var(--text-2);
   font-size: 13px;
 }
+.head-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+select.mini-btn { padding: 0 10px; appearance: auto; }
 .mini-btn:active { background: var(--ink-3); }
 .mini-btn.danger { color: var(--reject); border-color: rgba(229, 121, 108, 0.35); }
 
