@@ -29,6 +29,7 @@ const SWIPE_NAV = 64; // px of vertical travel to move to the next photo
 const state = {
   token: null,
   authGen: 0,
+  immichEpoch: 0, // bumped per immich_updated: older health/retry counts are stale
   api: null,
   sync: null,
   events: null, // the live SSE stream (events.js); the rev poll is the fallback
@@ -332,6 +333,7 @@ async function loadHealth() {
   if (!state.api) return;
   const token = state.token;
   const authGen = state.authGen;
+  const immichEpoch = state.immichEpoch;
   try {
     const health = await state.api.health();
     if (authGen !== state.authGen) return;
@@ -340,7 +342,7 @@ async function loadHealth() {
     el.hostName.title = state.hostName;
     // Only photocull-serve advertises the §8 route; the Mac's API omits it.
     state.canFinalize = Boolean(health && health.finalize === true);
-    renderImmich(health && health.immich);
+    if (immichEpoch === state.immichEpoch) renderImmich(health && health.immich);
     updateTopbar();
   } catch (err) {
     if (authGen !== state.authGen) return;
@@ -489,11 +491,12 @@ async function retryImmich() {
   if (!state.api) return;
   const token = state.token;
   const authGen = state.authGen;
+  const immichEpoch = state.immichEpoch;
   el.listImmichRetry.disabled = true;
   try {
     const body = await state.api.retryImmich();
     if (authGen !== state.authGen) return; // unpaired or re-paired meanwhile
-    renderImmich(body);
+    if (immichEpoch === state.immichEpoch) renderImmich(body); // else a newer event already says
   } catch (err) {
     if (authGen !== state.authGen) return;
     if (err instanceof ApiError && err.status === 401) {
@@ -1688,7 +1691,10 @@ function bodyStatus(body) {
  * carries the queue depth itself, so it only updates the failed-upload notice.
  */
 function onLiveEvent(name, data) {
-  if (name === 'immich_updated') return renderImmich(data);
+  if (name === 'immich_updated') {
+    state.immichEpoch += 1;
+    return renderImmich(data);
+  }
   if (name !== 'session_updated' && name !== 'upload_progress' && name !== 'session_finalized') return;
   const id = typeof data.id === 'string' ? data.id : '';
   if (state.view === 'cull' && state.id && id && id !== state.id) return; // nothing on screen changed

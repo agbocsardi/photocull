@@ -141,6 +141,8 @@ final class AppState: ObservableObject {
     @Published private(set) var immichQueue: ImmichQueueSummary?
     /// Guards queue reads: only the newest answer is adopted.
     private var immichEpoch = 0
+    /// A status read for the current epoch has not answered yet.
+    private var immichReadInFlight = false
 
     // MARK: Active session
 
@@ -425,14 +427,21 @@ final class AppState: ObservableObject {
             break
         case let .immichChanged(pending, failed):
             guard immichQueueSource != nil else { break }
+            let known = immichQueue
+            // No failures: no details to fetch.
+            immichQueue = ImmichQueueSummary(pending: Int(pending), failed: Int(failed),
+                                             failures: failed == 0 ? [] : known?.failures ?? [])
             // Every event outdates a read still in flight, even when only the
             // pending count moved: an older answer must not restore old counts.
-            immichEpoch &+= 1
-            let known = immichQueue
-            immichQueue = ImmichQueueSummary(pending: Int(pending), failed: Int(failed),
-                                             failures: known?.failures ?? [])
-            // The failed rows themselves are only listed on a read.
-            if Int(failed) != known?.failed { refreshImmichQueue() }
+            // A read is still needed when the failed rows changed or the
+            // outdated one was fetching them, so start a fresh one (it bumps
+            // the epoch itself); otherwise just invalidate.
+            if failed > 0, Int(failed) != known?.failed || immichReadInFlight {
+                refreshImmichQueue()
+            } else {
+                immichEpoch &+= 1
+                immichReadInFlight = false
+            }
         case .resync:
             reloadLibrary()
             refetchOpenSession()
@@ -446,7 +455,12 @@ final class AppState: ObservableObject {
     func refreshImmichQueue() {
         immichEpoch &+= 1
         let epoch = immichEpoch, generation = clientGeneration
-        guard let source = immichQueueSource else { immichQueue = nil; return }
+        guard let source = immichQueueSource else {
+            immichQueue = nil
+            immichReadInFlight = false
+            return
+        }
+        immichReadInFlight = true
         Task { [weak self] in
             do {
                 let summary = try await source.status()
@@ -454,8 +468,10 @@ final class AppState: ObservableObject {
                 // newer read or queue event came since.
                 guard let self, self.immichEpoch == epoch,
                       self.clientGeneration == generation else { return }
+                self.immichReadInFlight = false
                 self.immichQueue = summary
             } catch {
+                if let self, self.immichEpoch == epoch { self.immichReadInFlight = false }
                 // Unreachable for now: keep the last queue *of this client*
                 // (a swap already cleared the previous client's).
             }
