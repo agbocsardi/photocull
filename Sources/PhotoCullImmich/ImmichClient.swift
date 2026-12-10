@@ -112,21 +112,25 @@ public struct ImmichClient: Sendable {
     /// keeps the file's own name; the hand-offs pass the original JPG's name for
     /// an edited keeper, so the edited bytes stand in for that photo's JPG
     /// instead of arriving as a second copy beside it (§9, §10).
+    ///
+    /// Returns the asset id Immich reports for the created or duplicate asset
+    /// (nil if the server sent none).
+    @discardableResult
     public func upload(fileAt file: URL, deviceAssetId: String,
                        fileCreatedAt: Date, fileModifiedAt: Date,
-                       filename: String? = nil) async throws {
+                       filename: String? = nil) async throws -> String? {
         try Task.checkCancellation()
         // `withSlot` takes a `@Sendable` closure, which keeps `sendUpload` off the
         // limiter's executor: the two spools are disk work and must not
         // serialise behind each other.
-        try await uploads.withSlot {
+        return try await uploads.withSlot {
             try await sendUpload(file, filename: filename,
                                  createdAt: fileCreatedAt, modifiedAt: fileModifiedAt)
         }
     }
 
     private func sendUpload(_ file: URL, filename: String?, createdAt: Date,
-                            modifiedAt: Date) async throws {
+                            modifiedAt: Date) async throws -> String? {
         let boundary = "photocull-\(UUID().uuidString)"
         let (created, modified) = (Self.iso8601(createdAt), Self.iso8601(modifiedAt))
         let body = try ImmichMultipart.spool(fileAt: file, filename: filename, boundary: boundary,
@@ -149,6 +153,7 @@ public struct ImmichClient: Sendable {
         guard result.status == "created" || result.status == "duplicate" else {
             throw ImmichError.unexpectedResponse("unknown upload status \(result.status)")
         }
+        return result.id
     }
 
     // MARK: - HTTP
@@ -246,7 +251,7 @@ public struct ImmichClient: Sendable {
     }
 
     private struct PingResponse: Decodable { let res: String }
-    private struct UploadResponse: Decodable { let status: String }
+    private struct UploadResponse: Decodable { let status: String; let id: String? }
 }
 
 /// One in-flight upload: the handle that lets a calling task's cancellation

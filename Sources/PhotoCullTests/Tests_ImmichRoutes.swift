@@ -97,8 +97,9 @@ private final class StubSender: ImmichAssetSender, @unchecked Sendable {
 
     func upload(fileAt file: URL, deviceAssetId: String,
                 fileCreatedAt: Date, fileModifiedAt: Date,
-                filename: String?) async throws {
+                filename: String?) async throws -> String? {
         if let failure = record(file, deviceAssetId, fileCreatedAt) { throw failure }
+        return nil
     }
 
     /// The lock is taken off the async context: `NSLock` is not async-safe.

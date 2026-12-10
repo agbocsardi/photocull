@@ -176,7 +176,7 @@ private final class StubSender: ImmichAssetSender, @unchecked Sendable {
     }
 
     func upload(fileAt file: URL, deviceAssetId: String, fileCreatedAt: Date,
-                fileModifiedAt: Date, filename: String?) async throws {
+                fileModifiedAt: Date, filename: String?) async throws -> String? {
         onUpload?(deviceAssetId)
         // Read the bytes while the file exists: the uploader deletes its render
         // as soon as the call returns, and a test wants what was sent.
@@ -185,6 +185,7 @@ private final class StubSender: ImmichAssetSender, @unchecked Sendable {
                                fileCreatedAt: fileCreatedAt, fileModifiedAt: fileModifiedAt,
                                filename: filename, bytes: bytes))
         if let error { throw error }
+        return "asset-\(deviceAssetId)"
     }
 
     /// Locks outside the async context: `NSLock` is not async-safe to hold there.
@@ -719,6 +720,8 @@ func suiteImmichUploader() throws {
         checkEqual(probe?.height, 12, "the uploaded image is the cropped height")
         checkEqual(workEntries(root), [], "the render is cleaned up after uploading")
         checkEqual(try row(store, "DSCF0001")?.status, .done, "the row is done")
+        checkEqual(try row(store, "DSCF0001")?.immichAssetID, "asset-DSCF0001",
+                   "the asset id Immich reported is recorded")
 
         // An identity edit is not a render: those bytes are the archived file.
         let plainRoot = try tempLibrary("render-identity")

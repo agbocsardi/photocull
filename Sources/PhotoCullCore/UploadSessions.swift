@@ -494,6 +494,36 @@ public enum LibraryUploads {
         throw UploadError.conflict("the lock of \(name) changed; retry")
     }
 
+    /// Removes a finalized session's leftovers from `.photocull/staging/` — the
+    /// `.part` and `.lock` file of every file it declared (§2.4: a finalized
+    /// date keeps no upload staging). Only those names are touched, through the
+    /// pinned, no-follow staging folder, and `unlinkat` removes a symlink itself,
+    /// never what it points at. A lock another request still holds is left
+    /// alone with its `.part`. Best effort: a leftover is inert.
+    public static func removeStaging(sessionID: String, in store: LibraryStore) {
+        guard let root = try? FinalizeDirectory(store.rootURL),
+              let photocull = try? root.openExistingChildDirectory(".photocull"),
+              let staging = try? photocull.openExistingChildDirectory("staging"),
+              let rows = try? store.photos(sessionID: sessionID) else { return }
+        for row in rows {
+            for slot in UploadSlot.allCases {
+                guard let name = row[slot].name else { continue }
+                let part = partName(sessionID: sessionID, name: name)
+                let lockName = (part as NSString).deletingPathExtension + ".lock"
+                let fd = openat(staging.fd, lockName, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                if fd >= 0 {
+                    defer { close(fd) }
+                    // A writer still holds it: not ours to remove.
+                    guard directoryFlock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+                    _ = unlinkat(staging.fd, part, 0)
+                    _ = unlinkat(staging.fd, lockName, 0)
+                } else {
+                    _ = unlinkat(staging.fd, part, 0)
+                }
+            }
+        }
+    }
+
     /// The staging file shared by every request writing one declared file.
     private static func partName(sessionID: String, name: String) -> String {
         SyncHash.hex(Data("\(sessionID)\u{0}\(name)".utf8)) + ".part"
