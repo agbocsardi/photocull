@@ -200,6 +200,12 @@ public struct ImmichQueueRecord: Sendable, Equatable {
     public var attempts: Int64
     public var nextRetryAt: Int64
     public var lastError: String?
+    /// Unix ms when Immich confirmed the upload (`status = 'done'`). Nil while
+    /// not done or on a pre-v2 row.
+    public var completedAt: Int64? = nil
+    /// Unix ms when `ArchiveRetention` unlinked the archived copy after Immich
+    /// confirmation. Nil while the archived copy is still kept.
+    public var prunedAt: Int64? = nil
 }
 
 /// A session with its photos and decisions, i.e. what `GET /api/sessions/{id}`
@@ -252,7 +258,7 @@ public final class LibraryStore {
     /// `PRAGMA user_version` this build writes and understands. Migrations are
     /// applied in order and each records its own version; a later migration is
     /// one more entry in `migrations`.
-    public static let schemaVersion: Int32 = 1
+    public static let schemaVersion: Int32 = 2
 
     /// `<root>/.photocull/state.db`.
     public static func databasePath(root: URL) -> URL {
@@ -334,6 +340,7 @@ public final class LibraryStore {
     /// later slice appends v2 here and nothing else changes.
     private static let migrations: [(version: Int32, sql: String)] = [
         (1, schemaV1),
+        (2, schemaV2),
     ]
 
     private static func migrate(_ database: SQLiteDatabase) throws {
@@ -427,6 +434,14 @@ public final class LibraryStore {
             last_error      TEXT,
             UNIQUE (session_id, stem, kind)
         );
+        """
+
+    private static let schemaV2 = """
+        -- Post-Immich archive pruning tracks when Immich confirmed each row
+        -- and when its archived copy was unlinked, so rows stay `done` for
+        -- status/audit without being re-probed on every pass.
+        ALTER TABLE immich_queue ADD COLUMN completed_at INTEGER;
+        ALTER TABLE immich_queue ADD COLUMN pruned_at INTEGER;
         """
 
     // MARK: Sessions
@@ -936,7 +951,7 @@ public final class LibraryStore {
         let statement = try db.prepare("""
             SELECT id, session_id, date, stem, kind, archive_path, capture_mtime,
                    edit_json, status, immich_asset_id, attempts, next_retry_at,
-                   last_error
+                   last_error, completed_at, pruned_at
             FROM immich_queue WHERE session_id = :session ORDER BY id
             """)
         try statement.bindText(sessionID, named: ":session")
@@ -1110,7 +1125,8 @@ public final class LibraryStore {
             kind: kind, archivePath: path, captureMTime: statement.int64(at: 6) ?? 0,
             editJSON: statement.text(at: 7), status: status,
             immichAssetID: statement.text(at: 9), attempts: statement.int64(at: 10) ?? 0,
-            nextRetryAt: statement.int64(at: 11) ?? 0, lastError: statement.text(at: 12))
+            nextRetryAt: statement.int64(at: 11) ?? 0, lastError: statement.text(at: 12),
+            completedAt: statement.int64(at: 13), prunedAt: statement.int64(at: 14))
     }
 
     private func bindOptionalText(_ statement: SQLiteStatement, _ value: String?,

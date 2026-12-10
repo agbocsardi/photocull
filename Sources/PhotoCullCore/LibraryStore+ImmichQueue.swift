@@ -267,17 +267,20 @@ extension LibraryStore {
 
     /// `pending` → `done`: Immich holds these bytes (`created` or `duplicate`).
     /// `assetID` is the id Immich assigned, when the upload reported one — the
-    /// column is what a future RAW+JPG `/api/stacks` needs.
+    /// column is what a future RAW+JPG `/api/stacks` and post-Immich archive
+    /// pruning need. `now` is recorded as `completed_at` for archive retention.
     @discardableResult
-    public func markImmichUploaded(id: Int64, assetID: String? = nil) throws -> Bool {
+    public func markImmichUploaded(id: Int64, assetID: String? = nil,
+                                   now: Int64 = LibraryStore.nowMilliseconds()) throws -> Bool {
         try withDatabase { db in
             let update = try db.prepare("""
                 UPDATE immich_queue
                 SET status = 'done', immich_asset_id = :asset, last_error = NULL,
-                    next_retry_at = 0
+                    next_retry_at = 0, completed_at = :now
                 WHERE id = :id AND status = 'pending'
                 """)
             try bindOptional(update, assetID, named: ":asset")
+            try update.bindInt64(now, named: ":now")
             try update.bindInt64(id, named: ":id")
             guard try update.step() == .done else {
                 throw LibraryStoreError.invalidValue("immich update returned a row")
@@ -417,6 +420,58 @@ extension LibraryStore {
         }
     }
 
+    /// Every `done` row whose archived file is eligible to be pruned: Immich
+    /// returned a non-empty asset id, `completed_at <= cutoff`, the file has
+    /// not been pruned yet, and no live (non-finalized) session currently owns
+    /// that folder name.
+    public func prunableImmichRows(olderThan cutoff: Int64, limit: Int = 256)
+        throws -> [ImmichQueueRecord] {
+        try withDatabase { db in
+            let statement = try db.prepare("""
+                SELECT q.id FROM immich_queue q
+                WHERE q.status = 'done'
+                  AND q.immich_asset_id IS NOT NULL
+                  AND q.immich_asset_id <> ''
+                  AND q.completed_at IS NOT NULL
+                  AND q.completed_at <= :cutoff
+                  AND q.pruned_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sessions s
+                      WHERE s.folder_name = q.date AND s.status <> 'finalized'
+                  )
+                ORDER BY q.completed_at, q.id
+                LIMIT :limit
+                """)
+            try statement.bindInt64(cutoff, named: ":cutoff")
+            try statement.bindInt64(Int64(max(0, limit)), named: ":limit")
+            var ids: [Int64] = []
+            while try statement.step() == .row {
+                if let id = statement.int64(at: 0) { ids.append(id) }
+            }
+            return ids.compactMap { try? immichRow(db, id: $0) }
+        }
+    }
+
+    /// Marks a `done` row's archived copy as pruned so later passes skip it.
+    /// Keeps the row `done` and its `immich_asset_id` intact.
+    @discardableResult
+    public func markImmichArchivedFilePruned(id: Int64,
+                                             now: Int64 = LibraryStore.nowMilliseconds()) throws -> Bool {
+        try withDatabase { db in
+            let update = try db.prepare("""
+                UPDATE immich_queue
+                SET pruned_at = :now
+                WHERE id = :id AND status = 'done' AND pruned_at IS NULL
+                """)
+            try update.bindInt64(now, named: ":now")
+            try update.bindInt64(id, named: ":id")
+            guard try update.step() == .done else {
+                throw LibraryStoreError.invalidValue("immich prune update returned a row")
+            }
+            return db.changes == 1
+        }
+    }
+
     // MARK: - Row helpers
 
     /// One queue row by id. The column list and the mapping match
@@ -425,7 +480,7 @@ extension LibraryStore {
         let statement = try db.prepare("""
             SELECT id, session_id, date, stem, kind, archive_path, capture_mtime,
                    edit_json, status, immich_asset_id, attempts, next_retry_at,
-                   last_error
+                   last_error, completed_at, pruned_at
             FROM immich_queue WHERE id = :id
             """)
         try statement.bindInt64(id, named: ":id")
@@ -441,7 +496,8 @@ extension LibraryStore {
             archivePath: path, captureMTime: statement.int64(at: 6) ?? 0,
             editJSON: statement.text(at: 7), status: status,
             immichAssetID: statement.text(at: 9), attempts: statement.int64(at: 10) ?? 0,
-            nextRetryAt: statement.int64(at: 11) ?? 0, lastError: statement.text(at: 12))
+            nextRetryAt: statement.int64(at: 11) ?? 0, lastError: statement.text(at: 12),
+            completedAt: statement.int64(at: 13), prunedAt: statement.int64(at: 14))
     }
 
     private func bindOptional(_ statement: SQLiteStatement, _ value: String?,

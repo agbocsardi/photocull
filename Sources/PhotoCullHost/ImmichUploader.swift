@@ -188,6 +188,11 @@ public actor ImmichUploader {
     private let clock: @Sendable () -> Int64
     /// Live-sync notifications (§3.1): the queue's depth after every settle.
     /// nil in a host with no bus.
+    /// Opt-in post-Immich archive pruning: when non-nil, archived files whose
+    /// `immich_queue` rows are `done` with an `immich_asset_id` are unlinked
+    /// once `completed_at` is at least this many days old (`0` = immediately).
+    /// Nil keeps every archived file forever.
+    private let archiveRetentionDays: Int?
     private let events: CullEventBus?
     private let log: @Sendable (String) -> Void
     private var worker: Task<Void, Never>?
@@ -223,6 +228,7 @@ public actor ImmichUploader {
     public init(root: URL, origin: URL, archive: URL? = nil, apiKey: String = "",
                 sender: (any ImmichAssetSender)? = nil,
                 mode: LibraryMode = LibraryMode.current,
+                archiveRetentionDays: Int? = nil,
                 clock: @escaping @Sendable () -> Int64 = { LibraryStore.nowMilliseconds() },
                 events: CullEventBus? = nil,
                 log: @escaping @Sendable (String) -> Void = { _ in }) throws {
@@ -249,6 +255,7 @@ public actor ImmichUploader {
         self.workDirectory = work
         self.archiveRoot = archive ?? root.appendingPathComponent("archive", isDirectory: true)
         self.store = try LibraryStore(root: root)
+        self.archiveRetentionDays = archiveRetentionDays
         self.clock = clock
         self.events = events
         self.log = scrubLog
@@ -331,6 +338,7 @@ public actor ImmichUploader {
         } catch {
             log("immich: pass failed: \(describe(error))")
         }
+        _ = pruneArchived()
         return nextWaitMilliseconds()
     }
 
@@ -340,6 +348,15 @@ public actor ImmichUploader {
         guard let due = try? store.nextImmichRetryAt() else { return Self.pollIntervalMilliseconds }
         let remaining = due - clock()
         return min(max(remaining, 1_000), Self.pollIntervalMilliseconds)
+    }
+
+    /// Prunes archived copies of confirmed Immich uploads when
+    /// `archiveRetentionDays` is configured. Returns how many rows were pruned.
+    @discardableResult
+    public func pruneArchived() -> Int {
+        guard let days = archiveRetentionDays else { return 0 }
+        return ArchiveRetention.prune(store: store, archiveRoot: archiveRoot,
+                                      days: days, now: clock(), log: log)
     }
 
     // MARK: - One pass
@@ -459,7 +476,7 @@ public actor ImmichUploader {
         // Immich answers `created`/`duplicate` with the asset's id: kept for
         // future RAW+JPG stacking (§5).
         renderFailures[row.id] = nil
-        guard try store.markImmichUploaded(id: row.id, assetID: assetID) else {
+        guard try store.markImmichUploaded(id: row.id, assetID: assetID, now: clock()) else {
             log("immich: \(label): uploaded, but the row was already settled")
             return .unsettled
         }

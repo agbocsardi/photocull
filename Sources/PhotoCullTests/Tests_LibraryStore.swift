@@ -100,7 +100,8 @@ func suiteLibraryStore() throws {
 
         let reopened = try LibraryStore(root: root)
         defer { reopened.close() }
-        checkEqual(try reopened.userVersion(), 1, "reopen does not re-run the migration")
+        checkEqual(try reopened.userVersion(), LibraryStore.schemaVersion,
+                   "reopen does not re-run the migration")
         checkEqual(try reopened.session(id: "s1")?.status, .open, "session survived the reopen")
         checkEqual(try reopened.sessions().count, 1, "no duplicate session rows")
         checkEqual(try reopened.decisions(sessionID: "s1").first?.decision, .keep,
@@ -108,7 +109,8 @@ func suiteLibraryStore() throws {
 
         // Reopening a second time in the same process is equally harmless.
         let third = try LibraryStore(root: root)
-        checkEqual(try third.userVersion(), 1, "third open stays at v1")
+        checkEqual(try third.userVersion(), LibraryStore.schemaVersion,
+                   "third open stays at current schema version")
         third.close()
     }
 

@@ -1044,4 +1044,137 @@ func suiteImmichUploader() throws {
         checkEqual(published, .immichUpdated(pending: 0, failed: 0),
                    "the settle published immich_updated with the drained depth")
     }
+
+    // MARK: post-Immich archive retention (opt-in)
+
+    do {
+        // 1. Default (nil) keeps archived files forever.
+        let root = try tempLibrary("archive-keep")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try writeArchive(root, "DSCF0100.JPG", bytes: baselineJPEG)
+        _ = try queue(root, [entry("DSCF0100", file: "DSCF0100.JPG")])
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: StubSender(), mode: .dev,
+                                          clock: TestClock().read)
+        _ = try awaitAsync("keep") { try await uploader.uploadDue() }
+        let pruned = try awaitAsync("keep-prune") { await uploader.pruneArchived() }
+        checkEqual(pruned, 0, "nil retention prunes nothing")
+        check(FileManager.default.fileExists(atPath: file.path),
+              "archived file stays when retention is nil")
+    }
+
+    do {
+        // 2. Immediate pruning (days: 0) deletes confirmed files and removes the empty folder.
+        let root = try tempLibrary("archive-prune-now")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let jpg = try writeArchive(root, "DSCF0101.JPG", bytes: baselineJPEG)
+        let raw = try writeArchive(root, "DSCF0101.RAF", bytes: Data("raf".utf8))
+        let folder = jpg.deletingLastPathComponent()
+        _ = try queue(root, [
+            entry("DSCF0101", .jpg, file: "DSCF0101.JPG"),
+            entry("DSCF0101", .raw, file: "DSCF0101.RAF"),
+        ])
+        let clock = TestClock()
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: StubSender(), mode: .dev,
+                                          archiveRetentionDays: 0, clock: clock.read)
+        _ = try awaitAsync("prune-now-up") { try await uploader.uploadDue() }
+        let pruned = try awaitAsync("prune-now") { await uploader.pruneArchived() }
+        checkEqual(pruned, 2, "both JPG and RAW pruned immediately when days == 0")
+        check(!FileManager.default.fileExists(atPath: jpg.path), "archived JPG removed")
+        check(!FileManager.default.fileExists(atPath: raw.path), "archived RAW removed")
+        check(!FileManager.default.fileExists(atPath: folder.path),
+              "empty archive session folder removed")
+        let store = try LibraryStore(root: root)
+        defer { store.close() }
+        let rows = try store.immichQueue(sessionID: queueSession)
+        checkEqual(rows.count, 2, "queue rows stay for audit/status")
+        check(rows.allSatisfy { $0.status == .done && $0.immichAssetID != nil && $0.prunedAt == clock.now },
+              "pruned rows remain done with asset id and pruned_at recorded")
+        let again = try awaitAsync("prune-now-again") { await uploader.pruneArchived() }
+        checkEqual(again, 0, "second prune pass is a no-op")
+    }
+
+    do {
+        // 3. Delayed pruning (days: 7) waits until 7 days after completed_at, and keeps
+        //    non-empty session folders intact.
+        let root = try tempLibrary("archive-prune-delay")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let jpg = try writeArchive(root, "DSCF0102.JPG", bytes: baselineJPEG)
+        let extra = try writeArchive(root, "NOTES.TXT", bytes: Data("keep me".utf8))
+        _ = try queue(root, [entry("DSCF0102", file: "DSCF0102.JPG")])
+        let clock = TestClock()
+        let uploader = try ImmichUploader(root: root, origin: immichOrigin,
+                                          sender: StubSender(), mode: .dev,
+                                          archiveRetentionDays: 7, clock: clock.read)
+        _ = try awaitAsync("delay-up") { try await uploader.uploadDue() }
+        clock.advance(6 * 86_400_000)
+        checkEqual(try awaitAsync("delay-6d") { await uploader.pruneArchived() }, 0,
+                   "nothing pruned before retention window elapses")
+        check(FileManager.default.fileExists(atPath: jpg.path), "JPG still kept at 6 days")
+        clock.advance(86_400_000)
+        checkEqual(try awaitAsync("delay-7d") { await uploader.pruneArchived() }, 1,
+                   "JPG pruned once 7 days elapse")
+        check(!FileManager.default.fileExists(atPath: jpg.path), "JPG removed at 7 days")
+        check(FileManager.default.fileExists(atPath: extra.path),
+              "untracked file and its non-empty folder stay untouched")
+    }
+
+    do {
+        // 4. Missing asset id, live session folder, and symlinked file are all refused.
+        let root = try tempLibrary("archive-prune-guards")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let noIDFolder = root.appendingPathComponent("archive/2026-04-01", isDirectory: true)
+        try FileManager.default.createDirectory(at: noIDFolder, withIntermediateDirectories: true)
+        let noIDFile = noIDFolder.appendingPathComponent("NOID.JPG")
+        try baselineJPEG.write(to: noIDFile)
+
+        let liveFolder = root.appendingPathComponent("archive/2026-04-02", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveFolder, withIntermediateDirectories: true)
+        let liveFile = liveFolder.appendingPathComponent("LIVE.JPG")
+        try baselineJPEG.write(to: liveFile)
+
+        let victim = root.appendingPathComponent("outside.jpg")
+        try baselineJPEG.write(to: victim)
+        let symFolder = root.appendingPathComponent("archive/2026-04-03", isDirectory: true)
+        try FileManager.default.createDirectory(at: symFolder, withIntermediateDirectories: true)
+        let symFile = symFolder.appendingPathComponent("SYM.JPG")
+        try FileManager.default.createSymbolicLink(at: symFile, withDestinationURL: victim)
+
+        let store = try LibraryStore(root: root)
+        try store.createSession(id: "s-noid", date: "2026-04-01", folderName: "2026-04-01", now: 1)
+        _ = try store.beginFinalize(sessionID: "s-noid")
+        try store.stageImmichRows(sessionID: "s-noid",
+                                  entries: [entry("NOID", file: "NOID.JPG")])
+        _ = try store.finalize(sessionID: "s-noid", now: 2)
+        let noIDRow = try store.nextDueImmichRow(now: 10)!
+        _ = try store.markImmichUploaded(id: noIDRow.id, assetID: nil, now: 10)
+
+        try store.createSession(id: "s-live-old", date: "2026-04-02", folderName: "2026-04-02", now: 1)
+        _ = try store.beginFinalize(sessionID: "s-live-old")
+        try store.stageImmichRows(sessionID: "s-live-old",
+                                  entries: [entry("LIVE", file: "LIVE.JPG")])
+        _ = try store.finalize(sessionID: "s-live-old", now: 2)
+        let liveRow = try store.nextDueImmichRow(now: 10)!
+        _ = try store.markImmichUploaded(id: liveRow.id, assetID: "asset-live", now: 10)
+        // A new open session now owns folder_name 2026-04-02.
+        try store.createSession(id: "s-live-new", date: "2026-04-02", folderName: "2026-04-02", now: 20)
+
+        try store.createSession(id: "s-sym", date: "2026-04-03", folderName: "2026-04-03", now: 1)
+        _ = try store.beginFinalize(sessionID: "s-sym")
+        try store.stageImmichRows(sessionID: "s-sym",
+                                  entries: [entry("SYM", file: "SYM.JPG")])
+        _ = try store.finalize(sessionID: "s-sym", now: 2)
+        let symRow = try store.nextDueImmichRow(now: 10)!
+        _ = try store.markImmichUploaded(id: symRow.id, assetID: "asset-sym", now: 10)
+
+        let pruned = ArchiveRetention.prune(store: store,
+                                            archiveRoot: root.appendingPathComponent("archive"),
+                                            days: 0, now: 100)
+        store.close()
+        checkEqual(pruned, 0, "none of the guarded rows are pruned")
+        check(FileManager.default.fileExists(atPath: noIDFile.path), "row without asset id kept")
+        check(FileManager.default.fileExists(atPath: liveFile.path), "live session folder kept")
+        check(FileManager.default.fileExists(atPath: victim.path), "symlink target untouched")
+    }
 }

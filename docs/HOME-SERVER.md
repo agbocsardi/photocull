@@ -295,11 +295,9 @@ git pull && docker compose -f deploy/compose.yaml build \
 A startup refusal (missing marker, bad token file) is permanent, so with
 `restart: unless-stopped` the container restarts in a loop; `logs` shows why.
 
-Still pending (later phases of [ARCHITECTURE.md](ARCHITECTURE.md)):
+Still pending:
 
-- Mac cache eviction (sessions the server has verified are marked “safe to
-  wipe”; the Mac keeps every original until eviction ships), RAW+JPG stacking in
-  Immich, and deleting PhotoCull's archived copy once Immich confirmed it.
+- RAW+JPG stacking in Immich (Immich v3 has no automatic stacker; `immich_asset_id` is already recorded on confirmed rows for future `/api/stacks`).
 
 ## 10. Immich hand-off
 
@@ -346,10 +344,17 @@ keeper's row carries the edit to render). Finalize **stages** the rows under its
 own session lock, from exactly the sidecar and the files it is about to move, and
 the transaction that marks the session finalized flips them to `pending`; a
 `staged` row is never uploaded and never counted, so nothing describing a file
-still in transit can reach Immich. The finalize response does not wait for the
-upload. Rejects in `trash/` are never sent. The archive copy is not deleted: it
-stays as the second copy (deleting it after Immich confirms the asset is a later,
-opt-in step).
+still in transit can reach Immich. The finalize response does not wait for the upload. Rejects in `trash/` are
+never sent. By default the archive copy is kept as a second copy; to let Immich
+supersede `archive/` once it has confirmed each asset, add
+`--archive-retention-days N` (`0` prunes as soon as Immich returns an asset id;
+`N > 0` waits `N` days after confirmation). Only `done` rows with a non-empty
+`immich_asset_id` and no live session owning that folder are pruned, symlinks
+are refused, and emptied `archive/<session-folder>/` directories are removed
+with `rmdir`. Note: for a JPG-only edited keeper, `archive/` holds the
+uncropped original while Immich holds the rendered edit, so pruning `archive/`
+drops that uncropped original (RAW+JPG keepers upload both the edited JPG and
+the untouched RAW).
 
 One uploader runs per library root and holds a `flock` on
 `.photocull/immich.lock` for its lifetime, so a second one — in any process —

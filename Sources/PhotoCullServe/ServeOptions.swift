@@ -14,6 +14,11 @@ struct ServeOptions {
     var tokenFile: String?
     var pwa: String?
     var trashRetentionDays = 30
+    /// `--archive-retention-days`: opt-in post-Immich archive pruning
+    /// (docs/HOME-SERVER.md §10). Nil keeps archived keepers forever; `0`
+    /// prunes as soon as Immich confirms; `N > 0` waits `N` days after
+    /// confirmation. Requires `--immich-url` and `--immich-key-file`.
+    var archiveRetentionDays: Int?
     var immichURL: String?
     var immichKeyFile: String?
     /// `--immich-requeue-archive-date`: a one-shot repair that enqueues an
@@ -35,7 +40,7 @@ struct ServeOptions {
     static let usage = """
     usage: photocull-serve [--real --data-root PATH] [--port N] --token-file PATH [--pwa DIR]
                             [--trash-retention-days N]
-                            [--immich-url URL --immich-key-file PATH]
+                            [--immich-url URL --immich-key-file PATH [--archive-retention-days N]]
                             [--real --data-root PATH --immich-requeue-archive-date YYYY-MM-DD]
 
     Serve the PhotoCull HTTP API v2 and the phone web app on 127.0.0.1.
@@ -62,6 +67,11 @@ struct ServeOptions {
                           file holding the Immich API key: a regular file (not a
                           symlink), not accessible by group or others. The key
                           is never logged
+      --archive-retention-days N
+                          delete archived keepers N days after Immich confirms
+                          them (0 prunes immediately after confirmation; omit to
+                          keep archived keepers forever). Requires --immich-url
+                          and --immich-key-file
       --immich-requeue-archive-date YYYY-MM-DD
                           queue every JPG/RAW under archive/<date>/ as pending
                           Immich uploads and exit (a repair for a date the
@@ -110,6 +120,13 @@ struct ServeOptions {
                         + "everything), got \(raw)")
                 }
                 options.trashRetentionDays = days
+            case "--archive-retention-days":
+                let raw = try value(for: argument)
+                guard let days = Int(raw), days >= 0 else {
+                    throw UsageError.message("--archive-retention-days needs a non-negative number of days "
+                        + "(0 prunes immediately after Immich confirms), got \(raw)")
+                }
+                options.archiveRetentionDays = days
             case "--pwa":
                 options.pwa = try value(for: argument)
             case "--immich-url":
@@ -143,6 +160,9 @@ struct ServeOptions {
         // a host that uploads somewhere.
         if (options.immichURL == nil) != (options.immichKeyFile == nil) {
             throw UsageError.message("--immich-url and --immich-key-file go together; give both or neither")
+        }
+        if options.archiveRetentionDays != nil && options.immichURL == nil {
+            throw UsageError.message("--archive-retention-days requires --immich-url and --immich-key-file")
         }
         return options
     }

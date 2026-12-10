@@ -98,11 +98,15 @@ func run(_ options: ServeOptions) async throws {
                 archive: URL(fileURLWithPath: PCConfig.expandHome(library.cfg.paths.archive),
                              isDirectory: true),
                 apiKey: immich.apiKey, mode: library.mode,
+                archiveRetentionDays: options.archiveRetentionDays,
                 events: events, log: log)
         } catch {
             throw StartupError("could not start Immich uploads: \(error)")
         }
         log("immich uploads to \(immich.origin.absoluteString)")
+        if let days = options.archiveRetentionDays {
+            log("archive retention: pruning confirmed keepers \(days == 0 ? "immediately" : "after \(days) day(s)")")
+        }
         LegacyImmichQueue.warnAboutRecords(cfg: library.cfg, mode: library.mode, log: log)
         if let counts = try? await uploader?.immichStatus() {
             log("immich queue: \(counts.pending) pending, \(counts.failed) failed")
