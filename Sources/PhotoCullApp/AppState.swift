@@ -598,6 +598,14 @@ final class AppState: ObservableObject {
     /// has already built the client, so a refused root leaves the window and the
     /// config on disk alone.
     private func swapClient(to next: LibraryClient, cfg applied: PCConfig) {
+        // The retired client's background work (a Home Server uploader, outbox
+        // retry, event stream) ends once the writes queued against it landed.
+        if let retired = client {
+            Task {
+                await flushPendingWrites(timeout: nil)
+                retired.stop()
+            }
+        }
         client = next
         clearActiveSession()
         imageLoader.invalidate()

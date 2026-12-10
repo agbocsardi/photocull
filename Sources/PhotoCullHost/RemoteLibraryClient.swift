@@ -147,6 +147,13 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// Set by `kickUploader()`; cleared when the uploader starts a pass, so a kick
     /// that arrives mid-pass starts another one instead of being lost.
     private var uploadKick = false
+    /// The uploader parked between passes; a kick, its timer, or `stop()`
+    /// resumes it (exactly once: whoever takes it out of here resumes it).
+    private var uploadWaiter: CheckedContinuation<Void, Never>?
+    /// Every live `changes()` reader, so `stop()` can end them.
+    private var readers: [UUID: (task: Task<Void, Never>, relay: ChangeRelay)] = [:]
+    /// Set once by `stop()`: nothing new is started afterwards.
+    private var stopped = false
     /// Whether `checkHealth()` passed since the last connection failure.
     private var healthVerified = false
     /// Whether the SSE reader has had a successful connect yet, so only a
@@ -164,6 +171,11 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     public static let maxReconnectDelay: Double = 30
     /// How long the uploader waits for a kick before trying the spool again.
     public static let uploadInterval: Double = 60
+    /// How stale the host's reject set may get while RAWs are being sent.
+    public static let rejectRecheckInterval: Double = 30
+    /// The request timeout of one file upload: a RAW streams for a while, and
+    /// the host hashes it before it answers.
+    public static let fileUploadTimeout: Double = 300
 
     /// - Parameters:
     ///   - server: the server origin as the owner typed it (See
@@ -212,6 +224,37 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // it is not a session and never will be, so it is reported and left
         // alone rather than deleted under a task that may still be copying.
         sweepLeftoverIngest()
+    }
+
+    // MARK: - Lifecycle
+
+    /// Ends this client for good (the app swapped it out): the uploader, the
+    /// outbox retry and every event reader are cancelled, and the URLSession is
+    /// invalidated — which is also what releases its delegate. Rows already in
+    /// `client.db` stay; the next client picks them up.
+    public func stop() {
+        let (tasks, relays, waiter): ([Task<Void, Never>], [ChangeRelay],
+                                      CheckedContinuation<Void, Never>?) = withStateLock {
+            stopped = true
+            let tasks = [uploaderTask, retryTask].compactMap { $0 } + readers.values.map(\.task)
+            let relays = readers.values.map(\.relay)
+            readers = [:]
+            uploaderTask = nil
+            retryTask = nil
+            let waiter = uploadWaiter
+            uploadWaiter = nil
+            return (tasks, relays, waiter)
+        }
+        for task in tasks { task.cancel() }
+        for relay in relays { relay.finish() }
+        waiter?.resume()
+        session.invalidateAndCancel()
+    }
+
+    private var isStopped: Bool { withStateLock { stopped } }
+
+    deinit {
+        session.invalidateAndCancel()
     }
 
     // MARK: - Health
@@ -702,70 +745,95 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
 
     /// Starts (or nudges) the one background uploader. Kicked by an ingest, by an
     /// SSE connect — the host is obviously reachable — and by the uploader's own
-    /// 60 s timer while spool sessions remain.
+    /// timer while spool sessions remain. A kick wakes a parked uploader at once.
     public func kickUploader() {
-        withStateLock { () -> Void in
+        let waiter: CheckedContinuation<Void, Never>? = withStateLock {
+            guard !stopped else { return nil }
             uploadKick = true
-            guard uploaderTask == nil else { return }
-            uploaderTask = Task { [self] in
-                await runUploader()
-                let restart: Bool = withStateLock { () -> Bool in
-                    uploaderTask = nil
-                    // A kick that landed exactly as the task finished.
-                    return uploadKick
+            if uploaderTask == nil {
+                uploaderTask = Task { [weak self] in
+                    await self?.runUploader()
+                    guard let self else { return }
+                    let restart: Bool = self.withStateLock { () -> Bool in
+                        self.uploaderTask = nil
+                        // A kick that landed exactly as the task finished.
+                        return self.uploadKick && !self.stopped
+                    }
+                    if restart, !Task.isCancelled { self.kickUploader() }
                 }
-                if restart, !Task.isCancelled { kickUploader() }
             }
+            let waiter = uploadWaiter
+            uploadWaiter = nil
+            return waiter
         }
+        waiter?.resume()
     }
 
     private func runUploader() async {
+        // Backoff while the host is unreachable; a kick (an SSE connect, an
+        // ingest) cuts any wait short.
+        var backoff = Self.initialRetryDelay
         while !Task.isCancelled {
+            withStateLock { uploadKick = false }
             let sessions = (try? store.spoolSessions()) ?? []
-            if sessions.isEmpty {
-                let pending: Bool = withStateLock { () -> Bool in
-                    let pending = uploadKick
-                    uploadKick = false
-                    return pending
-                }
-                if !pending { return }
-                continue
+            if sessions.isEmpty { return }
+            let wait: Double
+            if await uploadPass(sessions) {
+                wait = Self.uploadInterval
+                backoff = Self.initialRetryDelay
+            } else {
+                wait = backoff
+                backoff = min(backoff * 2, Self.maxRetryDelay)
             }
-            await uploadPass(sessions)
             if Task.isCancelled { return }
-            await waitForUploadKick()
+            await waitForUploadKick(seconds: wait)
         }
     }
 
-    /// Waits for the next kick or one `uploadInterval`, whichever comes first.
-    /// The flag is polled in short slices rather than signalled: a kick has to
-    /// start a pass at once without a second wake-up mechanism, and ten wake-ups
-    /// a second cost less than the plumbing that would replace them.
-    private func waitForUploadKick() async {
-        var waited = 0.0
-        while waited < Self.uploadInterval {
-            if Task.isCancelled { return }
-            let kicked: Bool = withStateLock { () -> Bool in
-                let pending = uploadKick
-                uploadKick = false
-                return pending
-            }
-            if kicked { return }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            waited += 0.1
+    /// Parks until a kick, `seconds`, or cancellation — whichever comes first.
+    /// No polling: the kick resumes the parked continuation directly.
+    private func waitForUploadKick(seconds: Double) async {
+        let timer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.resumeUploadWaiter()
         }
+        defer { timer.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let now: Bool = withStateLock {
+                    if uploadKick || stopped || Task.isCancelled { return true }
+                    uploadWaiter = continuation
+                    return false
+                }
+                if now { continuation.resume() }
+            }
+        } onCancel: {
+            resumeUploadWaiter()
+        }
+    }
+
+    private func resumeUploadWaiter() {
+        let waiter: CheckedContinuation<Void, Never>? = withStateLock {
+            let waiter = uploadWaiter
+            uploadWaiter = nil
+            return waiter
+        }
+        waiter?.resume()
     }
 
     /// How one session's pass ended: carry on, stop this session, or stop the
     /// whole pass because the host could not be reached at all.
     private enum UploadStep { case go, stopped, offline }
 
-    private func uploadPass(_ sessions: [RemoteSpoolSession]) async {
+    /// One pass over the spool; false when the host could not be reached.
+    private func uploadPass(_ sessions: [RemoteSpoolSession]) async -> Bool {
         // Oldest first: the shoot that has waited longest reaches the host first.
         for session in sessions.reversed() {
-            if Task.isCancelled { return }
-            if case .offline = await uploadSession(session) { return }
+            if Task.isCancelled { return true }
+            if case .offline = await uploadSession(session) { return false }
         }
+        return true
     }
 
     private func uploadSession(_ session: RemoteSpoolSession) async -> UploadStep {
@@ -822,19 +890,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // 5b. RAWs — but only those the host does not hold as rejected, re-read
         // right before the phase because a decision may have moved meanwhile.
         let pendingRAWs = files.contains { $0.kind == .raw && $0.state == .pending }
-        var rejected: Set<String> = []
         if pendingRAWs {
-            do {
-                let detail = try await fetchDetail(id: session.id)
-                remember(detail)
-                rejected = Set(detail.photos.filter { $0.decision == .reject }
-                    .map { $0.stem.uppercased() })
-            } catch {
-                log("upload: \(session.id): the host's rejects could not be read: "
-                    + error.localizedDescription)
-                return Self.isOffline(error) ? .offline : .stopped
-            }
-            switch await uploadFiles(session, kind: .raw, rejected: rejected) {
+            switch await uploadFiles(session, kind: .raw) {
             case .offline: return .offline
             case .stopped: return .stopped
             case .go: break
@@ -959,12 +1016,16 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// Uploads one kind of a session's files, one at a time, oldest row first.
     /// A row already `uploaded` is included: its eviction is what a crash between
     /// the host's verification and the local move or unlink may have lost.
-    private func uploadFiles(_ session: RemoteSpoolSession, kind: RemoteSpoolFileKind,
-                            rejected: Set<String> = []) async -> UploadStep {
+    private func uploadFiles(_ session: RemoteSpoolSession,
+                            kind: RemoteSpoolFileKind) async -> UploadStep {
         guard let all = try? store.spoolFiles(sessionID: session.id) else { return .stopped }
-        var todo = all.filter { $0.kind == kind && $0.state != .evicted }
-        if kind == .raw { todo = todo.filter { !rejected.contains($0.stem) } }
+        let todo = all.filter { $0.kind == kind && $0.state != .evicted }
         guard !todo.isEmpty else { return .go }
+        // RAWs: the reject set is re-read before the phase and again whenever
+        // it is older than `rejectRecheckInterval`, so a photo rejected on the
+        // phone (or offline on this Mac) mid-upload stops its RAW being sent.
+        var rejected: Set<String> = []
+        var rejectsReadAt = Date.distantPast
         let server: [String: UploadFileStatusResponse]
         switch await serverFiles(sessionID: session.id) {
         case let .files(files): server = files
@@ -979,6 +1040,20 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                all.contains(where: { $0.stem == file.stem && $0.kind == .jpg && $0.state == .pending }) {
                 continue
             }
+            if kind == .raw, file.state == .pending {
+                if Date().timeIntervalSince(rejectsReadAt) >= Self.rejectRecheckInterval {
+                    switch await currentRejects(sessionID: session.id) {
+                    case let .success(set):
+                        rejected = set
+                        rejectsReadAt = Date()
+                    case let .failure(error):
+                        log("upload: \(session.id): the host's rejects could not be read: "
+                            + error.localizedDescription)
+                        return Self.isOffline(error) ? .offline : .stopped
+                    }
+                }
+                if rejected.contains(file.stem) { continue }
+            }
             switch await uploadOne(session, file: file, server: server[file.name]) {
             case .offline: return .offline
             case .stopped: return .stopped
@@ -986,6 +1061,19 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
             }
         }
         return .go
+    }
+
+    /// The stems rejected now: the host's decisions with this Mac's unsent
+    /// edits laid over them, so an offline reject counts before it is flushed.
+    private func currentRejects(sessionID: String) async -> Result<Set<String>, any Error> {
+        do {
+            let detail = try await fetchDetail(id: sessionID)
+            remember(detail)
+            let snapshot = overlay(Self.snapshot(from: detail))
+            return .success(Set(snapshot.decisions.filter { $0.decision == .reject }.map(\.stem)))
+        } catch {
+            return .failure(error)
+        }
     }
 
     private func uploadOne(_ session: RemoteSpoolSession, file: RemoteSpoolFile,
@@ -998,19 +1086,23 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         guard spoolFileIntact(file) else { return pause(session, file: file) }
         if server?.state != "complete" {
             guard let url = spoolFileURL(relPath: file.relPath) else { return .stopped }
+            // §4.2: the bytes about to go must still be the ones whose sha256
+            // the manifest declared, not only the same size and mtime.
+            guard (try? SyncHash.hex(fileAt: url.path)) == file.sha256 else {
+                return pause(session, file: file)
+            }
             let offset = server?.received ?? 0
-            let bytes: Data
-            do {
-                bytes = try Self.readRemainder(of: url, from: offset)
-            } catch {
-                log("upload: \(session.id)/\(file.name): \(error.localizedDescription)")
+            guard offset >= 0, offset <= file.size,
+                  let stream = Self.bodyStream(of: url, from: offset) else {
                 return pause(session, file: file)
             }
             let reply: HTTPReply
             do {
                 reply = try await send("PUT", path: "/api/uploads/sessions/"
                     + "\(try Self.component(session.id))/files/\(try Self.component(file.name))"
-                    + "?offset=\(offset)", body: bytes)
+                    + "?offset=\(offset)",
+                    bodyStream: stream, length: file.size - offset,
+                    timeout: Self.fileUploadTimeout)
             } catch {
                 log("upload: \(session.id)/\(file.name): \(error.localizedDescription)")
                 return .offline
@@ -1031,14 +1123,16 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         return finishUploaded(session, file: file) ? .go : .stopped
     }
 
-    /// The bytes of one spool file from `offset` to its end. One request carries
-    /// them: the whole-file variant of `URLSession.upload` would resend what the
-    /// host already has, and a suffix has no file of its own to stream.
-    private static func readRemainder(of url: URL, from offset: Int64) throws -> Data {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        if offset > 0 { try handle.seek(toOffset: UInt64(offset)) }
-        return try handle.readToEnd() ?? Data()
+    /// One spool file from `offset` to its end, streamed from disk: a RAW is
+    /// never held in memory, and the whole-file `URLSession.upload` would
+    /// resend what the host already has.
+    private static func bodyStream(of url: URL, from offset: Int64) -> InputStream? {
+        guard let stream = InputStream(url: url) else { return nil }
+        if offset > 0,
+           !stream.setProperty(NSNumber(value: offset), forKey: .fileCurrentOffsetKey) {
+            return nil
+        }
+        return stream
     }
 
     private enum ServerFiles {
@@ -1246,11 +1340,28 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // The same bounded relay as the local client: a consumer that falls
         // behind gets one `.resync`, never a silent gap.
         let relay = ChangeRelay(limit: LocalLibraryClient.changeBufferLimit)
-        let reader = Task { await self.readEvents(into: relay) }
-        return AsyncStream(unfolding: { await relay.next() }, onCancel: {
+        let key = UUID()
+        let reader: Task<Void, Never> = Task { [weak self] in
+            await self?.readEvents(into: relay)
+        }
+        let started: Bool = withStateLock { () -> Bool in
+            guard !stopped else { return false }
+            readers[key] = (task: reader, relay: relay)
+            return true
+        }
+        if !started {
+            reader.cancel()
+            relay.finish()
+        }
+        return AsyncStream(unfolding: { await relay.next() }, onCancel: { [weak self] in
+            self?.forgetReader(key)
             reader.cancel()
             relay.finish()
         })
+    }
+
+    private func forgetReader(_ key: UUID) {
+        withStateLock { () -> Void in readers[key] = nil }
     }
 
     // MARK: - Detail mapping
@@ -1834,22 +1945,26 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         // the synchronous helper: an `NSLock` taken from an async context is a
         // Swift 6 error, and none of these critical sections ever awaits.
         let alreadyRunning: Bool = withStateLock { () -> Bool in
-            guard retryTask == nil else { return true }
-            retryTask = Task { [self] in
+            guard retryTask == nil, !stopped else { return true }
+            // Weak between attempts: a client nobody holds any more is not
+            // kept alive by its own retry loop.
+            retryTask = Task { [weak self] in
                 var delay = Self.initialRetryDelay
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    if Task.isCancelled { break }
-                    await flushAllPending()
-                    if flushableSessions().isEmpty { break }
+                    guard !Task.isCancelled, let self else { return }
+                    await self.flushAllPending()
+                    if self.flushableSessions().isEmpty { break }
                     delay = min(delay * 2, Self.maxRetryDelay)
                 }
-                let more: Bool = withStateLock { () -> Bool in
-                    retryTask = nil
-                    return !flushableSessions().isEmpty
+                guard let self else { return }
+                let more: Bool = self.withStateLock { () -> Bool in
+                    self.retryTask = nil
+                    return !self.stopped
                 }
+                let pending = more && !self.flushableSessions().isEmpty
                 // A row queued exactly as this task stopped still needs a drain.
-                if more, !Task.isCancelled { scheduleOutboxRetry() }
+                if pending, !Task.isCancelled { self.scheduleOutboxRetry() }
             }
             return false
         }
@@ -1888,7 +2003,8 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// A connect (or reconnect) is the natural moment to drain the outbox: the
     /// host is obviously reachable, and the bus replays nothing.
     private func kickOutboxFlush() {
-        Task { await self.flushAllPending() }
+        guard !isStopped else { return }
+        Task { [weak self] in await self?.flushAllPending() }
     }
 
     /// The `POST /api/sessions/{id}/changes` body: the same `{changes:[…]}` the
@@ -2005,6 +2121,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// yields `.resync` (the bus has no replay) and drains the outbox.
     private func readEvents(into continuation: ChangeRelay) async {
         var delay = Self.initialReconnectDelay
+        // §3.1: while the stream is down, the session list's `rev`s stand in
+        // for it. Nil until the first poll of an outage.
+        var polledRevs: [String: Int64]?
         while !Task.isCancelled {
             let connected: Bool
             do {
@@ -2013,6 +2132,11 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                 if Task.isCancelled { return }
                 log("events: \(error.localizedDescription); reconnecting in \(Int(delay))s")
                 connected = false
+            }
+            if connected {
+                polledRevs = nil
+            } else if !Task.isCancelled {
+                polledRevs = await pollRevs(previous: polledRevs, into: continuation)
             }
             // A host that answered and then dropped starts from the first wait,
             // so a flapping connection is not punished with minutes of silence.
@@ -2025,6 +2149,29 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
                 return
             }
         }
+    }
+
+    /// One `rev` poll while the event stream is down: the first successful
+    /// poll of an outage says `.resync` (what happened before it is unknown),
+    /// later ones name each session whose `rev` moved, and a session that
+    /// appeared or left the list is a `.resync` too. An unreachable host
+    /// keeps the previous baseline.
+    private func pollRevs(previous: [String: Int64]?,
+                          into continuation: ChangeRelay) async -> [String: Int64]? {
+        guard let reply = try? await send("GET", path: "/api/sessions"), reply.status == 200,
+              let body = try? JSONDecoder().decode(SessionsResponse.self, from: reply.body) else {
+            return previous
+        }
+        var revs: [String: Int64] = [:]
+        for summary in body.sessions { revs[summary.id] = summary.rev }
+        guard let previous, Set(previous.keys) == Set(revs.keys) else {
+            continuation.push(.resync)
+            return revs
+        }
+        for (id, rev) in revs.sorted(by: { $0.key < $1.key }) where previous[id] != rev {
+            continuation.push(.sessionChanged(id: id, rev: rev))
+        }
+        return revs
     }
 
     /// Reads one connection until it ends: `true` once the host answered with a
@@ -2159,16 +2306,26 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         var eTag: String?
     }
 
-    private func send(_ method: String, path: String, body: Data? = nil) async throws -> HTTPReply {
+    private func send(_ method: String, path: String, body: Data? = nil,
+                      bodyStream: InputStream? = nil, length: Int64 = 0,
+                      timeout: Double? = nil) async throws -> HTTPReply {
         try await requireHealth()
-        return try await sendUnchecked(method, path: path, body: body)
+        return try await sendUnchecked(method, path: path, body: body, bodyStream: bodyStream,
+                                       length: length, timeout: timeout)
     }
 
-    private func sendUnchecked(_ method: String, path: String,
-                               body: Data? = nil) async throws -> HTTPReply {
+    private func sendUnchecked(_ method: String, path: String, body: Data? = nil,
+                               bodyStream: InputStream? = nil, length: Int64 = 0,
+                               timeout: Double? = nil) async throws -> HTTPReply {
         var request = URLRequest(url: try Self.url(path: path, origin: origin))
         request.httpMethod = method
-        request.httpBody = body
+        if let bodyStream {
+            request.httpBodyStream = bodyStream
+            request.setValue(String(length), forHTTPHeaderField: "Content-Length")
+        } else {
+            request.httpBody = body
+        }
+        if let timeout { request.timeoutInterval = timeout }
         let data: Data
         let response: URLResponse
         do {
