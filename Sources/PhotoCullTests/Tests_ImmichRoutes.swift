@@ -460,8 +460,24 @@ func suiteImmichRoutes() throws {
 
             // MARK: finalize → session_finalized and immich_updated
 
+            // The reviewed revision: only a whole JSON number is a rev, and a
+            // stale one is refused before anything is claimed.
+            for bad in [#"{"confirm":true,"rev":1.5}"#, #"{"confirm":true,"rev":"3"}"#,
+                        #"{"confirm":true,"rev":-1}"#, #"{"confirm":true,"other":1}"#] {
+                let refused = try await client.request(
+                    "POST", "/api/sessions/\(id)/finalize", body: Data(bad.utf8))
+                checkEqual(refused.status, 400, "finalize body \(bad) is a 400")
+            }
+            let current = try JSONSerialization.jsonObject(with: try await client.request(
+                "GET", "/api/sessions/\(id)").body) as? [String: Any]
+            let rev = (current?["rev"] as? NSNumber)?.int64Value ?? 0
+            let stale = try await client.request(
+                "POST", "/api/sessions/\(id)/finalize",
+                body: Data(#"{"confirm":true,"rev":\#(rev - 1)}"#.utf8))
+            checkEqual(stale.status, 409, "a stale reviewed rev is a 409")
             let finalized = try await client.request(
-                "POST", "/api/sessions/\(id)/finalize", body: jsonBody(["confirm": true]))
+                "POST", "/api/sessions/\(id)/finalize",
+                body: Data(#"{"confirm":true,"rev":\#(rev)}"#.utf8))
             checkEqual(finalized.status, 200, "the finalize route answers")
             let finalizedEvent = try stream.read(until: "event: session_finalized", within: 10)
             check(finalizedEvent.contains("event: session_finalized"),

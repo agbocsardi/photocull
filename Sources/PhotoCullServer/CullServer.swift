@@ -476,15 +476,22 @@ private func decodeJSON<T: Decodable>(_ data: Data) throws -> T {
 /// that expects something this route does not do. Returns the expected rev.
 private func confirmFinalize(_ data: Data) throws -> Int64? {
     guard !data.isEmpty else { return nil }
-    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    let rev = object?["rev"] as? NSNumber
-    let allowed = rev == nil ? 1 : 2
-    guard object?.count == allowed, object?["confirm"] as? Bool == true,
-          rev.map({ CFNumberIsFloatType($0) == false && $0.int64Value >= 0 }) ?? true else {
-        throw HTTPError(.badRequest,
-                        message: "finalize body must be {\"confirm\": true[, \"rev\": N]} or no body at all")
+    let refusal = HTTPError(.badRequest,
+                            message: "finalize body must be {\"confirm\": true[, \"rev\": N]} or no body at all")
+    guard let body = try? JSONDecoder().decode(FinalizeBody.self, from: data),
+          body.confirm, (body.rev ?? 0) >= 0,
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          object.count == (body.rev == nil ? 1 : 2) else {
+        throw refusal
     }
-    return rev?.int64Value
+    return body.rev
+}
+
+/// Decoded by `JSONDecoder` so `rev` must be a JSON integer (a fraction or a
+/// string fails to decode as `Int64`) on every platform.
+private struct FinalizeBody: Decodable {
+    var confirm: Bool
+    var rev: Int64?
 }
 
 private func decodingMessage(_ error: DecodingError) -> String {
