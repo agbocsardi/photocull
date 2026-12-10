@@ -288,6 +288,10 @@ public final class LibraryStore {
         _ = try FinalizeDirectory(URL(fileURLWithPath: canonicalRoot, isDirectory: true))
             .ensureChildDirectory(".photocull")
         let path = Self.databasePath(root: root).path
+        // Known gap (waived 2026-12-10): NOFOLLOW refuses a symlink that is already
+        // in the path, but SQLite opens by path (and later its -wal/-shm), so a
+        // folder swapped for a symlink after this check is followed. Only deliberate
+        // tampering on this Mac could do that; closing it needs a descriptor-relative VFS.
         let database = try SQLiteDatabase.openNoFollow(
             path: Self.databasePath(root: URL(fileURLWithPath: canonicalRoot, isDirectory: true)).path)
         do {

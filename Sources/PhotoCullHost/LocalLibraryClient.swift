@@ -242,6 +242,9 @@ public struct LocalLibraryClient: LibraryClient {
     /// `inbox/<folderName>` when it is a real directory, else nil. The rows of
     /// a session whose folder became a symlink (reconcile reports it missing
     /// but keeps them) must not hand out URLs that resolve somewhere else.
+    /// Known gap (waived 2026-12-10): the URL is opened later by path, so a
+    /// folder swapped for a symlink after this check is followed. Only deliberate
+    /// tampering on this Mac could do that; static symlinks are refused.
     private func sessionFolder(_ folderName: String) -> URL? {
         let folder = InboxReconcile.inboxFolder(inbox: inbox, folderName: folderName)
         return Self.isReal(folder, S_IFDIR) ? folder : nil

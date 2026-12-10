@@ -389,6 +389,9 @@ public actor ImmichUploader {
         }
         let archived = archiveRoot.appendingPathComponent(row.date, isDirectory: true)
             .appendingPathComponent(row.archivePath)
+        // Known gap (waived 2026-12-10, predates this code): the probe refuses only
+        // a symlinked file, not a symlinked archive/<date> folder, so a folder that
+        // is (or becomes) a symlink can send a file from outside the archive to Immich.
         let modified: Date
         switch ImmichSourceProbe.inspect(archived) {
         case .readable(let stamp):

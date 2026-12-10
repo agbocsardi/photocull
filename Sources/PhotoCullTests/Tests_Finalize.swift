@@ -39,15 +39,15 @@ func suiteFinalize() throws {
     try writeSidecar(folder,
                      #"{"version":1,"decisions":{"A0001":"keep","B0001":"reject"},"last_index":2}"#)
 
-    // summary counts by decision over pairs
+    // summary counts by decision over every photo, the orphan RAW included
     let stats = try Finalize.summary(cfg: cfg, date: date)
     checkEqual(stats.date, date, "summary date")
     checkEqual(stats.keep, 1, "summary keep count")
     checkEqual(stats.reject, 1, "summary reject count")
-    checkEqual(stats.undecided, 1, "summary undecided count")
+    checkEqual(stats.undecided, 2, "summary undecided count (C and the orphan D)")
     checkEqual(stats.keepRAW, 1, "summary keepRAW count")
     checkEqual(stats.rejectRAW, 0, "summary rejectRAW count (reject has no RAW)")
-    checkEqual(stats.total, 3, "summary total")
+    checkEqual(stats.total, 4, "summary total")
 
     // ── run: dump original via override ──────────────────────────────────
     let dumpOverride = tmp.appendingPathComponent("mydump")

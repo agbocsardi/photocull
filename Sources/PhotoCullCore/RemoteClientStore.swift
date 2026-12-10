@@ -262,6 +262,8 @@ public final class RemoteClientStore: @unchecked Sendable {
         _ = try cache.ensureChildDirectory(RemoteCacheKind.preview.directoryName)
         _ = try cache.ensureChildDirectory(RemoteCacheKind.original.directoryName)
         let path = root.appendingPathComponent("client.db", isDirectory: false).path
+        // Known gap (waived 2026-12-10): same as LibraryStore.init — SQLite opens by
+        // path, so a folder swapped for a symlink after this check is followed.
         let database = try SQLiteDatabase.openNoFollow(
             path: (canonicalRoot as NSString).appendingPathComponent("client.db"))
         do {
@@ -283,6 +285,9 @@ public final class RemoteClientStore: @unchecked Sendable {
     /// `spool/` or `cache/`) as a real, non-symlink directory, creating missing
     /// ones when `create`. Callers run it before writing or unlinking inside a
     /// session folder, so a symlinked session folder cannot redirect them.
+    /// Known gap (waived 2026-12-10): callers then use the path, so a folder
+    /// swapped for a symlink after this check is followed. Only deliberate
+    /// tampering on this Mac could do that; static symlinks are refused.
     public func requireRealDirectory(_ url: URL, create: Bool = false) throws {
         let base = rootURL.path, target = url.path
         guard target.hasPrefix(base + "/") else {

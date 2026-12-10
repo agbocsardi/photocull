@@ -123,9 +123,18 @@ public enum Finalize {
             case .undecided: undecided += 1
             }
         }
+        // A RAW-only photo is a photo too: count it, so the sheet's reject count
+        // covers every file Finalize trashes.
         for raw in orphans {
             let s = stem(of: raw)
-            if decisions[s] == nil { decisions[s] = session.get(s) }
+            guard decisions[s] == nil else { continue }
+            let d = session.get(s)
+            decisions[s] = d
+            switch d {
+            case .keep: keep += 1; keepRAW += 1
+            case .reject: reject += 1; rejectRAW += 1
+            case .undecided: undecided += 1
+            }
         }
         let stats = FinalizeStats(date: date, keep: keep, reject: reject, undecided: undecided,
                                   keepRAW: keepRAW, rejectRAW: rejectRAW)
