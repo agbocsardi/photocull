@@ -133,7 +133,7 @@ func suiteLocalLibraryClient() throws {
         checkEqual(older.counts.keep, 0, "nothing was decided keep")
         checkEqual(older.counts.reject, 1, "the sidecar's reject was imported")
         checkEqual(older.counts.undecided, 1, "the other stem is undecided")
-        checkEqual(older.upload.verified, 4, "two JPGs and two RAWs landed")
+        checkEqual(older.upload.verified, 3, "of the required files, all three landed")
         checkEqual(older.upload.required, 3,
                    "a rejected photo's RAW is not required (the server's rule)")
 

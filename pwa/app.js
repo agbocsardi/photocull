@@ -921,15 +921,15 @@ function exifLine(exif) {
   } else if (make) {
     parts.push(make);
   }
-  const focal = Number(exif.focalLengthMm);
+  const focal = Number(exif.focal_length_mm);
   if (Number.isFinite(focal) && focal > 0) {
     parts.push(`${Number.isInteger(focal) ? focal : Number(focal.toFixed(1))}mm`);
   }
-  const aperture = Number(exif.fNumber);
+  const aperture = Number(exif.f_number);
   if (Number.isFinite(aperture) && aperture > 0) {
     parts.push(`f/${Number.isInteger(aperture) ? aperture : Number(aperture.toFixed(1))}`);
   }
-  const exposure = typeof exif.exposureTime === 'string' ? exif.exposureTime.trim() : '';
+  const exposure = typeof exif.exposure_time === 'string' ? exif.exposure_time.trim() : '';
   if (exposure) parts.push(`${exposure}s`);
   const iso = Number(exif.iso);
   if (Number.isFinite(iso) && iso > 0) parts.push(`ISO ${iso}`);

@@ -729,15 +729,20 @@ public final class LibraryStore {
     }
 
     /// Caches the EXIF summary the API derived from bytes it was already serving
-    /// (docs/ARCHITECTURE.md §3.1). This is a derived cache, not cull state: it
-    /// never bumps `rev`, never overwrites what is stored, and needs no status
-    /// check — it only describes a file that has already landed.
+    /// (docs/ARCHITECTURE.md §3.1). It never overwrites what is stored, but it
+    /// is a change to `photos`, so it bumps `rev` (§2.4) — that is how a
+    /// polling client learns the summary appeared. Only an open session takes
+    /// it; any other leaves the column NULL.
     /// `source` is the row the EXIF was read for: the update applies only while
     /// the row still names the same files with the same size and mtime, so a
     /// summary of bytes a reconcile has since replaced is never cached.
+    /// Returns the session with its new `rev`, or nil when nothing was written.
+    @discardableResult
     public func setPhotoExif(sessionID: String, stem: String, json: String,
-                             source: PhotoRecord) throws {
-        try withDatabase { db in
+                             source: PhotoRecord) throws -> SessionRecord? {
+        try db.transaction {
+            let current = try lockedSession(sessionID)
+            guard current.status.acceptsWrites else { return nil }
             let statement = try db.prepare("""
                 UPDATE photos SET exif_json = :json
                 WHERE session_id = :session AND stem = :stem AND exif_json IS NULL
@@ -756,6 +761,7 @@ public final class LibraryStore {
             guard try statement.step() == .done else {
                 throw LibraryStoreError.invalidValue("photo exif update returned a row")
             }
+            return db.changes > 0 ? try bumpRev(current) : nil
         }
     }
 

@@ -217,21 +217,15 @@ public struct CoreUploadReceiver: UploadReceiver {
             return CoreUploadReceiver.fileStatus(status)
         }
 
-        /// §3.1: `upload_progress` with how many of the session's declared files
-        /// are verified. Best effort — a progress notification that cannot be
-        /// counted costs a notification, never the file that just landed.
+        /// §3.1: `upload_progress` with the same `verified`/`required` counts
+        /// the session list reports. Best effort — a progress notification that
+        /// cannot be counted costs a notification, never the file that just landed.
         private func publishProgress() {
             guard let events, let store = try? LibraryStore(root: rootURL) else { return }
             defer { store.close() }
-            guard let progress = try? LibraryUploads.status(sessionID: sessionID, in: store) else { return }
-            var verified = 0, required = 0
-            for photo in progress.photos {
-                for file in [photo.jpg, photo.raw].compactMap({ $0 }) {
-                    required += 1
-                    if file.state == .complete { verified += 1 }
-                }
-            }
-            events.publish(.uploadProgress(id: sessionID, verified: verified, required: required))
+            guard let progress = try? store.uploadProgress(sessionID: sessionID) else { return }
+            events.publish(.uploadProgress(id: sessionID, verified: progress.verified,
+                                           required: progress.required))
         }
 
         private func mapped<T>(_ body: () throws -> T) throws -> T {

@@ -435,6 +435,9 @@ func suiteUploadRoutes() throws {
             let anonymous = LoopbackClient(port: server.port, token: "wrong-token")
             let noAuth = try await anonymous.request("GET", "/api/uploads/sessions/shoot-2")
             checkEqual(status(noAuth), 401, "the upload routes need the bearer token")
+            // The router drops empty path components; the token check must too.
+            let slashed = try await anonymous.request("GET", "//api/uploads/sessions/shoot-2")
+            checkEqual(status(slashed), 401, "a doubled leading slash still needs the token")
 
             // 500 — a storage step that cannot run, with no host path in the body.
             try FileManager.default.createDirectory(at: root.appendingPathComponent(".photocull"),

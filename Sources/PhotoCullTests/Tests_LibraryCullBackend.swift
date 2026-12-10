@@ -129,7 +129,7 @@ func suiteLibraryCullBackend() throws {
         ])
         let afterReject = try await backend.listSessions()
             .first { $0.id == older.id }
-        checkEqual(afterReject?.verified, 2, "a reject does not unverify files that landed")
+        checkEqual(afterReject?.verified, 1, "a rejected photo's landed RAW no longer counts either")
         checkEqual(afterReject?.required, 1, "a rejected photo's RAW is no longer required")
 
         do {
@@ -323,6 +323,7 @@ func suiteLibraryCullBackend() throws {
         try writeFile(inbox(root, "2026-07-08", "DSCF0051.RAF"), Data(repeating: 0x4B, count: 8))
         let backend = LibraryCullBackend(cfg: cfg, hostName: "test-host")
         let id = try await backend.listSessions()[0].id
+        let revBefore = try await backend.sessionDetail(id: id).rev
 
         let preview = try await backend.preview(id: id, stem: "DSCF0050")
         check(preview.data != nil && !(preview.data ?? Data()).isEmpty, "a JPG yields preview bytes")
@@ -337,6 +338,7 @@ func suiteLibraryCullBackend() throws {
         checkEqual(exifPhoto.jpgState ?? "", "complete", "the JPG slot state is reported")
         checkEqual(exifPhoto.rawState, nil, "a JPG-only stem has no rawState")
         check(exifPhoto.exif != nil, "the preview fills the cached EXIF summary")
+        checkEqual(withExif.rev, revBefore + 1, "the EXIF fill bumps rev once, so pollers see it")
         checkEqual(exifPhoto.exif?.pixelWidth, 32,
                    "the summary is the core's, with the oriented width")
         let rawPhoto = withExif.photos.first { $0.stem == "DSCF0051" }!
