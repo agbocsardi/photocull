@@ -10,7 +10,7 @@
 # Usage: scripts/build-image-core.sh
 # Environment:
 #   UNIVERSAL=1  macOS only: build arm64 + x86_64 and lipo them into one .a
-#                (required for `swift build --arch arm64 --arch x86_64`).
+#                (required for the universal app build in build-app.sh).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

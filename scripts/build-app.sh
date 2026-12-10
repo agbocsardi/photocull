@@ -8,23 +8,31 @@ CONF="${1:-release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-ARCH_FLAGS=()
-if [ "${UNIVERSAL:-0}" = 1 ]; then ARCH_FLAGS=(--arch arm64 --arch x86_64); fi
-
 # image-core's staticlib must exist before SwiftPM links it, and a universal
 # app needs a universal library. A cargo no-op when it is already current.
 echo "==> scripts/build-image-core.sh"
 UNIVERSAL="${UNIVERSAL:-0}" "$ROOT/scripts/build-image-core.sh"
 
-echo "==> swift build -c $CONF --product PhotoCull ${ARCH_FLAGS[*]:-}"
-swift build --build-system native -c "$CONF" --product PhotoCull ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"}
+# Universal builds compile each arch separately and lipo them together.
+# Passing two --arch flags makes SwiftPM silently switch to its other build
+# backend, which stamps the binary with the macOS 14 SDK: macOS then draws the
+# app in the old pre-Liquid Glass style.
+ARCHS=("")
+if [ "${UNIVERSAL:-0}" = 1 ]; then ARCHS=(arm64 x86_64); fi
+BINS=()
+for ARCH in "${ARCHS[@]}"; do
+  FLAGS=(--build-system native -c "$CONF")
+  if [ -n "$ARCH" ]; then FLAGS+=(--arch "$ARCH"); fi
+  echo "==> swift build ${FLAGS[*]} --product PhotoCull"
+  swift build "${FLAGS[@]}" --product PhotoCull
+  BINS+=("$(swift build "${FLAGS[@]}" --show-bin-path)/PhotoCull")
+done
 
-BIN="$(swift build --build-system native -c "$CONF" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --show-bin-path)"
 APP="$ROOT/dist/PhotoCull.app"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN/PhotoCull" "$APP/Contents/MacOS/PhotoCull"
+lipo -create "${BINS[@]}" -output "$APP/Contents/MacOS/PhotoCull"
 cp "$ROOT/resources/Info.plist" "$APP/Contents/Info.plist"
 chmod +x "$APP/Contents/MacOS/PhotoCull"
 if [ -n "${VERSION:-}" ]; then
