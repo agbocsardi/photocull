@@ -1,10 +1,9 @@
 import SwiftUI
 import PhotoCullCore
 
-/// Pane 2 — the photo itself, on an opaque neutral canvas, with a floating
-/// action bar. It carries the same header treatment as the other three panes so
-/// the numbered keyboard map stays coherent.
+/// Keep controls outside the image so every edge remains visible.
 struct ImagePane: View {
+    var focusMode = false
     @EnvironmentObject var app: AppState
     @EnvironmentObject var loader: ImageLoader
     @EnvironmentObject var canvas: CanvasState
@@ -37,13 +36,15 @@ struct ImagePane: View {
             let request = renderRequest
             let cg = displayImage(for: request)
 
-            SectionHeader(text: "Canvas", number: 2,
-                          focused: app.focusedPane == .image,
-                          trailing: { trailing })
+            if app.cropMode {
+                SectionHeader(text: "Crop", number: 2, focused: true) { trailing }
+            } else if app.currentPair != nil, !focusMode {
+                PhotoTools()
+            }
 
             ZStack {
                 // Opaque canvas: content areas should not be translucent.
-                Color(nsColor: .underPageBackgroundColor)
+                Palette.canvas
 
                 if let cg {
                     GeometryReader { geo in
@@ -85,23 +86,22 @@ struct ImagePane: View {
                                     }
                                 )
                             }
-                            if app.cropMode {
-                                VStack {
-                                    Spacer()
-                                    cropBar
-                                }
-                                .frame(width: container.width, height: container.height)
-                            }
                         }
+                        .frame(width: container.width, height: container.height, alignment: .topLeading)
                         .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { point in
+                            guard !app.cropMode else { return }
+                            canvas.toggleDetail(at: point, container: container, fitted: base)
+                        }
                         .gesture(
                             DragGesture(minimumDistance: 2)
                                 .onChanged { value in
-                                    guard !app.cropMode else { return }
+                                    guard !app.cropMode, canvas.zoom > 1 else { return }
                                     let start = canvas.dragStartPan ?? canvas.pan
                                     if canvas.dragStartPan == nil { canvas.dragStartPan = start }
-                                    canvas.pan = CGSize(width: start.width + value.translation.width,
-                                                        height: start.height + value.translation.height)
+                                    canvas.move(to: CGSize(width: start.width + value.translation.width,
+                                                           height: start.height + value.translation.height),
+                                                container: container, fitted: base)
                                 }
                                 .onEnded { _ in
                                     canvas.dragStartPan = nil
@@ -131,23 +131,20 @@ struct ImagePane: View {
                     }
                 } else if app.activeDate == nil {
                     EmptyState(icon: "photo.on.rectangle.angled",
-                               title: "No session selected",
-                               message: "Pick a session in the sidebar to start culling.",
+                               title: app.sessions.isEmpty ? "Bring in your first shoot" : "Choose a session",
+                               message: app.sessions.isEmpty
+                                 ? "Copy photos from a card or folder. Your originals stay where they are."
+                                 : "Choose a date in the sidebar to review its photos.",
                                actionTitle: app.sessions.isEmpty ? "Ingest Photos…" : nil,
                                action: app.sessions.isEmpty ? { app.beginIngest() } : nil)
+                } else if app.currentPair != nil {
+                    EmptyState(icon: "exclamationmark.triangle", title: "Preview unavailable",
+                               message: "Try loading this photo again or move to the next one.",
+                               actionTitle: "Retry", action: { app.loadCurrent() })
                 } else {
                     EmptyState(icon: "photo",
                                title: "No photos",
                                message: "This session has no JPG files.")
-                }
-
-                // Floating action bar, previews only.
-                if cg != nil, !app.cropMode {
-                    VStack {
-                        Spacer()
-                        FloatingActionBar()
-                            .padding(.bottom, Metric.elementGap * 2)
-                    }
                 }
 
                 if app.commandMode {
@@ -155,8 +152,13 @@ struct ImagePane: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Crossfade the real decode in over the thumb placeholder.
-            .animation(Motion.fast, value: loader.isLoading)
+            .clipped()
+
+            if app.cropMode {
+                cropBar
+            } else if app.currentPair != nil {
+                ReviewBar()
+            }
         }
         .background(Surface.chrome)
         .task(id: renderRequest?.key) {
@@ -201,7 +203,7 @@ struct ImagePane: View {
             .offset(x: origin.x, y: origin.y)
     }
 
-    /// Floating crop toolbar while crop mode is open: the mouse path for
+    /// Dedicated crop toolbar while crop mode is open: the mouse path for
     /// crop actions — aspect picker (a), reset (r), cropped preview (p),
     /// tilt slider and reset tilt (t), Cancel (Esc) and Apply (Enter).
     /// Two rows keep it inside the canvas at the app's minimum window width
@@ -210,18 +212,18 @@ struct ImagePane: View {
         VStack(spacing: 6) {
             HStack(spacing: Metric.elementGap) {
                 aspectMenu
-                FloatingButton(symbol: "arrow.uturn.backward", tint: Palette.secondary,
+                PhotoToolButton(symbol: "arrow.uturn.backward", tint: Palette.secondary,
                                tip: "Reset the crop region to the full frame (r)", filled: false) {
                     app.resetCrop()
                 }
-                FloatingButton(symbol: app.showCroppedPreview ? "rectangle.inset.filled" : "rectangle",
+                PhotoToolButton(symbol: app.showCroppedPreview ? "rectangle.inset.filled" : "rectangle",
                                tint: app.showCroppedPreview ? Palette.crop : Palette.secondary,
                                tip: "Show the saved crop instead of the full frame after applying (p)",
                                filled: false) {
                     app.showCroppedPreview.toggle()
                 }
                 Spacer(minLength: Metric.elementGap)
-                FloatingButton(symbol: "xmark", tint: Palette.reject,
+                PhotoToolButton(symbol: "xmark", tint: Palette.reject,
                                tip: "Discard the crop changes and leave crop mode (Esc)", filled: false) {
                     app.cancelCrop()
                 }
@@ -245,22 +247,14 @@ struct ImagePane: View {
                     .font(Typo.number)
                     .monospacedDigit()
                     .frame(width: 60, alignment: .trailing)
-                FloatingButton(symbol: "arrow.counterclockwise", tint: Palette.secondary,
+                PhotoToolButton(symbol: "arrow.counterclockwise", tint: Palette.secondary,
                                tip: "Reset tilt (t)", filled: false) { app.resetTilt() }
             }
         }
-        // Equal insets keep both rows clear of the capsule's rounded ends.
-        .padding(.horizontal, Metric.sectionGap)
-        .padding(.vertical, Metric.radiusButton)
+        .padding(.horizontal, Metric.paneInset)
+        .padding(.vertical, Metric.elementGap)
         .frame(maxWidth: Metric.inspectorWidth * 2)
         .disabled(app.bulkOperation != nil || app.commandMode)
-        .background(Capsule(style: .continuous).fill(Surface.floating))
-        .overlay(Capsule(style: .continuous).strokeBorder(Palette.separator, lineWidth: 0.5))
-        .shadowMedium()
-        // Inset the capsule from the pane edges when the canvas is at the
-        // app's minimum window width (there the 520 cap is not the limit).
-        .padding(.horizontal, Metric.elementGap)
-        .padding(.bottom, Metric.elementGap * 2)
     }
 
     /// Keep the full click target but inset the accent treatment.
@@ -317,10 +311,6 @@ struct ImagePane: View {
     private var trailing: some View {
         HStack(spacing: Metric.elementGap) {
             if app.cropMode {
-                Text("CROP")
-                    .font(Typo.sectionHeader)
-                    .tracking(0.4)
-                    .foregroundStyle(Palette.crop)
                 Text(app.cropAspect.rawValue)
                     .font(Typo.number)
                     .foregroundStyle(Palette.secondary)
@@ -330,13 +320,6 @@ struct ImagePane: View {
                 Text(String(format: "%+.1f°", canvas.cropTilt))
                     .font(Typo.number)
                     .foregroundStyle(canvas.cropTilt != 0 ? Palette.crop : Palette.secondary)
-            } else if app.currentPair != nil {
-                if app.hasCrop { DecisionBadge(text: "CROPPED", color: Palette.crop) }
-                if app.hasTilt { DecisionBadge(text: "TILTED", color: Palette.crop) }
-                if app.isQuarterRotated { DecisionBadge(text: "ROTATED", color: Palette.crop) }
-                Text(String(format: "%.0f%%", canvas.zoom * 100))
-                    .font(Typo.number)
-                    .foregroundStyle(Palette.secondary)
             }
         }
     }
@@ -352,91 +335,53 @@ struct ImagePane: View {
     }
 }
 
-/// Pill-shaped action bar over the photo: icons with tooltips, vibrancy + shadow.
-/// One row when the canvas is wide; `ViewThatFits` wraps it into two rows at
-/// the app's minimum window width (940pt minus sidebar and inspector) so no
-/// action falls off the screen.
-struct FloatingActionBar: View {
+private struct PhotoTools: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var canvas: CanvasState
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            chrome {
-                navRow
-                barDivider
-                editRow
-                barDivider
-                zoomRow
-                barDivider
-                externalRow
-            }
-            chrome {
-                VStack(spacing: 6) {
-                    navRow
-                    HStack(spacing: 2) {
-                        editRow
-                        barDivider
-                        zoomRow
-                        barDivider
-                        externalRow
-                    }
+        HStack(spacing: Metric.elementGap) {
+            PaneBadge(number: 2, focused: app.focusedPane == .image)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(app.activeDate ?? "").font(Typo.headline)
+                    if app.hasTilt { DecisionBadge(text: "Tilted", color: Palette.secondary) }
+                    if app.isQuarterRotated { DecisionBadge(text: "Rotated", color: Palette.secondary) }
+                    Spacer()
+                    editRow
+                    barDivider
+                    zoomRow
+                    barDivider
+                    externalRow
+                }
+                HStack {
+                    editRow
+                    Spacer()
+                    zoomRow
+                    externalRow
+                }
+                HStack {
+                    editRow
+                    Spacer()
+                    Menu {
+                        Button("Zoom In") { canvas.zoomIn() }
+                        Button("Zoom Out") { canvas.zoomOut() }
+                        Button("Fit to Window") { canvas.resetZoom() }
+                        Divider()
+                        Button("Open in Preview") { app.openInPreview() }
+                        if !app.isHomeServer { Button("Reveal in Finder") { app.revealInFinder() } }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).fixedSize()
                 }
             }
         }
-    }
-
-    /// The chrome shared by both layouts: padding, capsule, vibrancy, shadow.
-    private func chrome<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 2) { content() }
-            .padding(.horizontal, Metric.elementGap)
-            .padding(.vertical, 6)
-            .background(Capsule(style: .continuous).fill(Surface.floating))
-            .overlay(Capsule(style: .continuous).strokeBorder(Palette.separator, lineWidth: 0.5))
-            .shadowMedium()
+        .padding(.horizontal, Metric.paneInset)
+        .padding(.vertical, 5)
+        .disabled(app.commandMode || app.bulkOperation != nil)
     }
 
     private var barDivider: some View {
         Divider().frame(height: 16).overlay(Palette.separator)
-    }
-
-    /// Navigation + decision group: previous / next flank keep / reject, then
-    /// next undecided — the ← → J keys as clicks, dimmed at the ends.
-    private var navRow: some View {
-        HStack(spacing: 2) {
-            action("chevron.left", tint: Palette.secondary,
-                   tip: "Previous photo (←)", filled: false, enabled: app.index > 0) {
-                app.nav(.prev)
-            }
-            action(app.currentDecision == .keep ? "checkmark.circle.fill" : "checkmark.circle",
-                   tint: Palette.keep,
-                   tip: app.currentDecision == .keep
-                     ? "Undo keep for this photo (z)"
-                     : "Keep this photo and go to the next (z)",
-                   filled: app.currentDecision == .keep) {
-                app.mark(.keep)
-            }
-            action(app.currentDecision == .reject ? "xmark.circle.fill" : "xmark.circle",
-                   tint: Palette.reject,
-                   tip: app.currentDecision == .reject
-                     ? "Undo reject for this photo (x)"
-                     : "Reject this photo and go to the next (x)",
-                   filled: app.currentDecision == .reject) {
-                app.mark(.reject)
-            }
-            action("chevron.right", tint: Palette.secondary,
-                   tip: "Next photo (→)", filled: false,
-                   enabled: app.index + 1 < app.pairs.count) {
-                app.nav(.next)
-            }
-            action("arrow.forward", tint: Palette.secondary,
-                   tip: "Next undecided photo (⇧J)", filled: false,
-                   enabled: app.pairs.dropFirst(app.index + 1).contains {
-                       app.decision(for: $0.stem) == .undecided
-                   }) {
-                app.nav(.next, skipDecided: true)
-            }
-        }
     }
 
     /// Crop, cropped preview and quarter-turn rotation.
@@ -500,13 +445,13 @@ struct FloatingActionBar: View {
 
     private func action(_ symbol: String, tint: Color, tip: String, filled: Bool,
                         enabled: Bool = true, _ run: @escaping () -> Void) -> some View {
-        FloatingButton(symbol: symbol, tint: tint, tip: tip, filled: filled,
+        PhotoToolButton(symbol: symbol, tint: tint, tip: tip, filled: filled,
                        enabled: enabled && app.bulkOperation == nil && !app.commandMode, run: run)
     }
 }
 
-/// Icon-only control for the floating bar: hover tint, tooltip, press feedback.
-private struct FloatingButton: View {
+/// Icon-only control for the photo toolbar: hover tint, tooltip, press feedback.
+private struct PhotoToolButton: View {
     let symbol: String
     let tint: Color
     let tip: String

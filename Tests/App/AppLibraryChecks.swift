@@ -144,6 +144,44 @@ private func storeRows(_ fixture: Fixture, _ id: String) throws -> [DecisionReco
 
 @MainActor
 private func runAppLibraryChecks() async throws {
+    do {
+        let f = try fixture("review")
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        try addSession(f, "2026-05-01", count: 4)
+        let (app, _) = makeApp(f)
+        await until("review listed") { app.sessions.count == 1 }
+        app.open(date: "2026-05-01")
+        await until("review open") { app.pairs.count == 4 }
+        expect(app.advanceMode == .next, "one step remains the default")
+        app.advanceMode = .stay
+        app.setIndex(1)
+        app.mark(.reject)
+        expect(app.index == 1 && app.currentDecision == .reject, "stay holds the marked shot")
+        var key = KeyEvent(chars: "x", shift: false, command: false, option: false,
+                           control: false, arrow: nil, isEscape: false, isReturn: false,
+                           isTab: false, isSpace: false, isDelete: false, isRepeat: true)
+        expect(app.handle(key) && app.currentDecision == .reject, "held key cannot clear a mark")
+        app.advanceMode = .remaining
+        app.setIndex(3)
+        app.mark(.keep)
+        expect(app.index == 0, "wrap to the first undecided photo")
+        key.chars = "z"
+        expect(app.handle(key) && app.currentDecision == .undecided, "held key cannot mark the next photo")
+        app.mark(.keep)
+        expect(app.index == 2, "skip the pending reject")
+        app.mark(.reject)
+        expect(app.index == 2 && app.nextRemaining() == nil, "stop at completion")
+        app.mark(.reject)
+        expect(app.index == 2 && app.currentDecision == .undecided, "clear without advancing")
+        app.setIndex(3)
+        key.chars = "u"
+        key.isRepeat = false
+        expect(app.handle(key) && app.index == 2, "U finds a skipped photo even with sidebar focus")
+        await until("review edits landed") {
+            app.sessions[0].undecided == 1 && app.sessions[0].keep == 2 && app.sessions[0].reject == 1
+        }
+    }
+
     // MARK: - a decision made here is a stamped batch in the store
 
     do {

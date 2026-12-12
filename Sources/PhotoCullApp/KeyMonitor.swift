@@ -15,6 +15,7 @@ struct KeyEvent {
     var isTab: Bool
     var isSpace: Bool
     var isDelete: Bool
+    var isRepeat = false
 }
 
 /// Installs a local NSEvent monitor and routes key presses to a handler.
@@ -90,7 +91,8 @@ final class KeyMonitor {
             isReturn: event.keyCode == 36 || event.keyCode == 76,
             isTab: event.keyCode == 48,
             isSpace: event.keyCode == 49,
-            isDelete: event.keyCode == 51 || event.keyCode == 117
+            isDelete: event.keyCode == 51 || event.keyCode == 117,
+            isRepeat: event.isARepeat
         )
         return handler(key)
     }

@@ -25,6 +25,30 @@ final class CanvasState: ObservableObject {
         dragStartPan = nil
     }
 
+    func toggleDetail(at point: CGPoint, container: CGSize, fitted: CGSize) {
+        guard zoom == 1 else { resetZoom(); return }
+        zoom = 2
+        move(to: CGSize(width: container.width / 2 - point.x,
+                        height: container.height / 2 - point.y),
+             container: container, fitted: fitted)
+    }
+
+    /// Keep the point under the pointer where possible, stopping at the photo edges.
+    func move(to offset: CGSize, container: CGSize, fitted: CGSize) {
+        let x = max(0, (fitted.width * zoom - container.width) / 2)
+        let y = max(0, (fitted.height * zoom - container.height) / 2)
+        pan = CGSize(width: min(x, max(-x, offset.width)),
+                     height: min(y, max(-y, offset.height)))
+    }
+
     func zoomIn() { zoom = min(zoom * 1.25, 8) }
-    func zoomOut() { zoom = max(zoom / 1.25, 0.1) }
+    func zoomOut() {
+        let previous = zoom
+        zoom = max(zoom / 1.25, 0.1)
+        if zoom <= 1 { pan = .zero }
+        else {
+            let ratio = (zoom - 1) / (previous - 1)
+            pan = CGSize(width: pan.width * ratio, height: pan.height * ratio)
+        }
+    }
 }

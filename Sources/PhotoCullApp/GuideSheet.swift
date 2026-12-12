@@ -103,7 +103,7 @@ struct GuideSheet: View {
                         GuideStep(number: "1", symbol: "square.and.arrow.down", title: "Ingest",
                                   text: "Copy a shoot in from the SD card (or any folder). Photos are grouped into sessions by capture date. Files are only ever copied — the card is never touched.")
                         GuideStep(number: "2", symbol: "eye", title: "Cull",
-                                  text: "Step through the JPGs and mark each one keep or reject. You always cull the JPG; its paired RAW (same filename) follows wherever the JPG goes.")
+                                  text: "Press Z to keep or X to reject. The paired RAW follows the JPG. Use the menu beside Undo to advance one photo, skip decided shots or stay put.")
                         GuideStep(number: "3", symbol: "crop", title: "Crop (optional)",
                                   text: "Straighten and crop keepers. The original files are never modified — the crop is stored in the session and applied only to exported copies.")
                         GuideStep(number: "4", symbol: "shippingbox", title: "Finalize",

@@ -9,7 +9,7 @@ PhotoCull runs on macOS 14 or later, on Apple silicon and Intel Macs. Download t
 ## Your first shoot
 
 1. **Ingest.** Choose your SD card or a folder. PhotoCull copies the photos into the inbox, grouped by capture date. Each date is a session in the sidebar.
-2. **Cull.** Open a session. Use `→` and `←` to browse the JPGs, `z` to keep and `x` to reject. Press the same letter again to undo the mark. The decision covers the matching RAW too.
+2. **Cull.** Open a session. Use `→` and `←` to browse the JPGs, `z` to keep and `x` to reject. By default each mark advances one photo. Use the menu beside Undo to skip decided shots or stay on the same photo. Press `u` to jump to the next undecided shot, wrapping to the start if needed. Use `⌘Z` to undo the last edit, or repeat a mark on the same photo to clear it. Double-click a detail to zoom in and double-click again to fit. Press `⌘L` for focus mode, then press it again to restore the workspace. The decision covers the matching RAW too.
 3. **Adjust if needed.** Press `c` to crop or straighten a photo, then `Return` to apply. You can also rotate it using the photo toolbar.
 4. **Finalize.** Right-click a session and choose **Finalize** to review the counts. When you confirm, keepers move to the archive and rejects move to the Mac Trash, each with their paired RAWs. **Undecided photos count as keepers.** A keeper you cropped, tilted or rotated is archived as that edit, and its uncropped original JPG goes to the Trash — the RAW beside it keeps those pixels. You can also export keeper JPG copies, cropped or original, ready to import into Apple Photos.
 

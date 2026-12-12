@@ -19,6 +19,10 @@ import PhotoCullCore
 /// Semantic colors. These follow the system appearance (light/dark) and the
 /// user's accent color, so the app looks at home in either mode.
 enum Palette {
+    static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return NSColor(white: dark ? 0.065 : 0.88, alpha: 1)
+    })
     static let window        = Color(nsColor: .windowBackgroundColor)
     static let content       = Color(nsColor: .controlBackgroundColor)
     /// One step above `content` — used for raised surfaces.
@@ -92,15 +96,15 @@ enum Metric {
     static let controlHeight: CGFloat   = 28
     static let statusHeight: CGFloat    = 26
     static let sidebarRow: CGFloat      = 34
-    static let filmstripHeight: CGFloat = 160
+    static let filmstripHeight: CGFloat = 116
     static let inspectorWidth: CGFloat  = 260
     static let sidebarMin: CGFloat      = 200
     static let sidebarIdeal: CGFloat    = 232
 
     /// Fit the whole image in this slot. Portraits display upright; landscape
     /// images keep their own ratio. The selection ring uses the fitted size.
-    static let thumbWidth: CGFloat  = 80
-    static let thumbHeight: CGFloat = 88
+    static let thumbWidth: CGFloat  = 100
+    static let thumbHeight: CGFloat = 80
 
     static let inspectorLabelWidth: CGFloat = 64
 
@@ -315,8 +319,7 @@ struct EmptyState: View {
             }
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .buttonStyle(ToolbarButtonStyle())
-                    .help("Choose photos to copy into the inbox (⌘⇧I)")
+                    .buttonStyle(ToolbarButtonStyle(prominent: true))
                     .padding(.top, 2)
             }
         }

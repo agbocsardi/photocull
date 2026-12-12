@@ -1,8 +1,33 @@
 # PhotoCull macOS — UX & Visual Design
 
-Native SwiftUI port of the PhotoCull web app (`templates/cull.html`, `static/style.css`,
-`static/keys.js`). This document is the authoritative UX reference for the app shell; the
-data behaviour it sits on is defined in `docs/CORE-SPEC.md`.
+## Review workspace
+
+The current Mac app uses native SwiftUI controls, system colors and a neutral canvas.
+The four number keys address Sessions, Photo, Info and Filmstrip. Info starts closed.
+Press **⌘L** to hide the side panels, editing tools, filmstrip and footer while
+keeping the review controls. Press it again to restore the previous layout.
+
+- **Sessions** groups shoots by date. All, Active and Done filter the list. A ring
+  shows progress. Hover over the ring to select sessions for batch review.
+- **Photo** keeps tools outside the image. Double-click to magnify a detail,
+  drag to pan, and double-click again to fit. Crop replaces the filmstrip and
+  review controls with the crop tools so all handles remain accessible.
+- **Review** keeps Keep and Reject in fixed positions. Z and X mark one photo
+  per keypress. Repeating the same decision on that photo clears it in place.
+  The menu beside Undo chooses the next photo, the next undecided photo, or
+  no movement. The choice lasts until the app quits.
+- **Filmstrip** shows whole thumbnails with an accent ring for the current
+  photo. Rejected shots dim until selected or hovered. U finds the next
+  undecided shot and wraps once. With photo focus, Shift-J and Shift-K search
+  forward and backward without wrapping.
+
+The [README](../README.md) covers the workflow and the in-app Controls sheet
+lists the current shortcuts.
+
+## Original port design
+
+The following design records the initial web-to-Mac proposal. Its dimensions,
+colors, key map and storage assumptions are historical.
 
 Principles, inherited from the web app and kept on purpose:
 

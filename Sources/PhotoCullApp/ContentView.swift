@@ -7,9 +7,32 @@ import PhotoCullCore
 struct ContentView: View {
     @EnvironmentObject var app: AppState
     @State private var serverStatus: ServerStatus?
+    @State private var openedCropPreview = false
+    @State private var columns: NavigationSplitViewVisibility = .automatic
+    @State private var savedLayout: Layout?
+
+    private struct Layout {
+        let columns: NavigationSplitViewVisibility
+        let inspector: Bool
+        let pane: Pane
+    }
+
+    private func toggleFocusMode() {
+        if let savedLayout {
+            columns = savedLayout.columns
+            app.showInspector = savedLayout.inspector
+            app.focusedPane = savedLayout.pane
+            self.savedLayout = nil
+        } else {
+            savedLayout = Layout(columns: columns, inspector: app.showInspector, pane: app.focusedPane)
+            app.focusedPane = .image
+            columns = .detailOnly
+            app.showInspector = false
+        }
+    }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             SessionsPane()
                 // Mouse parity with the 1–4 focus keys: clicking a pane focuses it.
                 .simultaneousGesture(TapGesture().onEnded { app.focusedPane = .sessions })
@@ -18,15 +41,18 @@ struct ContentView: View {
                                                 max: 340)
         } detail: {
             VStack(spacing: 0) {
-                ImagePane()
+                ImagePane(focusMode: savedLayout != nil)
                     .simultaneousGesture(TapGesture().onEnded { app.focusedPane = .image })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Divider().overlay(Palette.separator)
-                FilmstripPane()
-                    .simultaneousGesture(TapGesture().onEnded { app.focusedPane = .filmstrip })
-                    .frame(height: Metric.filmstripHeight)
-                Divider().overlay(Palette.separator)
-                StatusBar()
+                if !app.pairs.isEmpty, !app.cropMode, savedLayout == nil {
+                    FilmstripPane()
+                        .simultaneousGesture(TapGesture().onEnded { app.focusedPane = .filmstrip })
+                        .frame(height: Metric.filmstripHeight)
+                }
+                if savedLayout == nil || app.cropMode {
+                    Divider().overlay(Palette.separator)
+                    StatusBar()
+                }
             }
             .background(Palette.window)
             .inspector(isPresented: $app.showInspector) {
@@ -38,6 +64,23 @@ struct ContentView: View {
         .navigationTitle(app.activeDate ?? "PhotoCull")
         .background(Palette.window)
         .toolbar { toolbarContent }
+        .onChange(of: app.focusedPane) { _, pane in
+            guard savedLayout != nil, pane != .image else { return }
+            toggleFocusMode()
+            app.focusedPane = pane
+            if pane == .sessions { columns = .all }
+            if pane == .info { app.showInspector = true }
+        }
+        .onChange(of: app.currentPair == nil) { _, empty in
+            if empty && savedLayout != nil { toggleFocusMode() }
+        }
+        // Opening the session is asynchronous. Wait for a photo before entering crop.
+        .onChange(of: app.currentStem, initial: true) { _, stem in
+            guard stem != nil, !openedCropPreview, CommandLine.arguments.contains("--crop") else { return }
+            openedCropPreview = true
+            app.enterCropMode()
+            app.canvas.cropRect = CropRect(x: 0.14, y: 0.08, w: 0.62, h: 0.78)
+        }
         .task(id: app.isHomeServer) { await pollServerStatus() }
         .overlay(alignment: .bottom) { ToastView() }
         .background(CullWindowTag())
@@ -57,11 +100,6 @@ struct ContentView: View {
                 return appRef.handle(key)
             }
             KeyMonitor.shared.start()
-            // `--crop` opens crop mode so the overlay can be inspected in a snapshot.
-            if CommandLine.arguments.contains("--crop") {
-                app.enterCropMode()
-                app.canvas.cropRect = CropRect(x: 0.14, y: 0.08, w: 0.62, h: 0.78)
-            }
             // First launch only: teach the workflow once. Deferred a tick so
             // the window is fully presented before the sheet attaches.
             DispatchQueue.main.async { app.presentFirstLaunchGuide() }
@@ -90,7 +128,7 @@ struct ContentView: View {
                               + "Install PhotoCull in Applications to use your real library.")
                 }
                 if app.activeDate != nil {
-                    Text("[\(app.pairs.isEmpty ? 0 : app.index + 1)/\(app.pairs.count)]")
+                    Text("\(app.pairs.isEmpty ? 0 : app.index + 1) of \(app.pairs.count)")
                         .font(Typo.number)
                         .foregroundStyle(Palette.secondary)
                     if let stem = app.currentStem {
@@ -142,7 +180,22 @@ struct ContentView: View {
             .help("Finalize selected sessions, or all visible sessions (⌘⇧F)")
 
             Button {
-                app.toggleInspector()
+                toggleFocusMode()
+            } label: {
+                Label(savedLayout == nil ? "Focus Mode" : "Exit Focus Mode",
+                      systemImage: savedLayout == nil ? "viewfinder" : "viewfinder.circle.fill")
+            }
+            .keyboardShortcut("l", modifiers: .command)
+            .help(savedLayout == nil ? "Focus on the photo (⌘L)" : "Restore the workspace (⌘L)")
+            .disabled(app.currentPair == nil)
+
+            Button {
+                if savedLayout != nil {
+                    toggleFocusMode()
+                    app.showInspector = true
+                } else {
+                    app.toggleInspector()
+                }
             } label: {
                 Label("Info", systemImage: "sidebar.right")
             }
@@ -192,8 +245,10 @@ struct StatusBar: View {
         // path yields first and truncates from the head.
         HStack(spacing: Metric.elementGap) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: Metric.elementGap) { photoHints; otherHints }
-                photoHints
+                if app.currentPair != nil {
+                    HStack(spacing: Metric.elementGap) { photoHints; otherHints }
+                    photoHints
+                }
                 essentialHints
             }
             Spacer(minLength: Metric.elementGap)
@@ -212,13 +267,10 @@ struct StatusBar: View {
                 hint("p", "preview", "Toggle the cropped preview (p)") { app.showCroppedPreview.toggle() }
                 hint("t", "reset tilt", "Reset the tilt to 0° (t)") { app.resetTilt() }
             } else {
-                hint("z", "keep", "Keep this photo and go to the next (z)") { app.mark(.keep) }
-                hint("x", "reject", "Reject this photo and go to the next (x)") { app.mark(.reject) }
-                hint("c", "crop", "Enter crop mode (c)") { app.enterCropMode() }
-                hint("←", "prev", "Previous photo (← or k)") { app.nav(.prev) }
-                hint("→", "next", "Next photo (→)") { app.nav(.next) }
-                hint("K", "prev undec.", "Previous undecided photo (⇧K)") { app.nav(.prev, skipDecided: true) }
-                hint("J", "next undec.", "Next undecided photo (⇧J)") { app.nav(.next, skipDecided: true) }
+                hint("U", "Next undecided", "Find the next undecided photo, wrapping around") { app.jumpToRemaining() }
+                hint("C", "Crop", "Adjust crop and tilt") { app.enterCropMode() }
+                hint("⌘Z", "Undo", "Undo the last edit") { app.undo() }
+                    .disabled(!app.canUndoEdit)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -231,13 +283,8 @@ struct StatusBar: View {
                 hint("⏎", "apply", "Save the crop and leave crop mode (Enter)") { app.commitCrop() }
                 hint("esc", "cancel", "Discard the crop changes (Esc)") { app.cancelCrop() }
             } else {
-                hint("o", "preview", "Open the current photo in Preview (o)") { app.openInPreview() }
-                hint("1-4", "pane", "Cycle keyboard focus between the four panes (1–4)") {
-                    app.focusedPane = Pane(rawValue: (app.focusedPane.rawValue % 4) + 1) ?? .sessions
-                }
-                hint("tab", "filter", "Cycle the session filter (Tab in the sidebar)") { app.cycleFilter() }
-                hint(":f", "finalize", "Finalize the current session (:f)") { app.beginFinalizeCurrent() }
-                hint("?", "help", "Show the keyboard and mouse help (?)") { app.modal = .help }
+                hint("O", "Preview", "Open in Preview") { app.openInPreview() }
+                hint("?", "Controls", "Show all shortcuts") { app.modal = .help }
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -251,9 +298,7 @@ struct StatusBar: View {
                 hint("⏎", "apply", "Save the crop and leave crop mode (Enter)") { app.commitCrop() }
                 hint("esc", "cancel", "Discard the crop changes (Esc)") { app.cancelCrop() }
             } else {
-                hint("z", "keep", "Keep this photo and go to the next (z)") { app.mark(.keep) }
-                hint("x", "reject", "Reject this photo and go to the next (x)") { app.mark(.reject) }
-                hint("?", "help", "Show the keyboard and mouse help (?)") { app.modal = .help }
+                hint("?", "Controls", "Show all shortcuts") { app.modal = .help }
             }
         }
         .fixedSize(horizontal: true, vertical: false)

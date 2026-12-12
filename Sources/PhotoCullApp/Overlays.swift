@@ -85,7 +85,7 @@ struct ControlsSheet: View {
     private let culling: [(String, String, String)] = [
         ("Keep", "z", "✓ button in the photo bar"),
         ("Reject", "x", "✗ button in the photo bar"),
-        ("Undo / redo", "⌘Z", "⇧⌘Z redoes; no mouse path"),
+        ("Undo / redo", "⌘Z", "Undo arrow below the photo · ⇧⌘Z redoes"),
         ("Crop the photo", "c", "crop button in the photo bar"),
         ("Rotate", "–", "rotate buttons in the bar"),
         ("Open in Preview", "o", "Preview button in the bar"),
@@ -93,7 +93,11 @@ struct ControlsSheet: View {
     ]
     private let navigation: [(String, String, String)] = [
         ("Next / prev photo", "→ / ←", "‹ › buttons in the photo bar (also j / k)"),
-        ("Next / prev undecided", "J / K", "next-undecided button in the bar"),
+        ("Next / prev undecided", "⇧J / ⇧K", "when the photo has focus"),
+        ("Next undecided, wrap", "U", "arrow beside the remaining count"),
+        ("After marking", "–", "choose how to advance beside Undo"),
+        ("Focus mode", "⌘L", "viewfinder in the toolbar"),
+        ("Inspect detail", "–", "double-click to zoom in or fit"),
         ("Jump to a photo", "–", "click a filmstrip thumbnail"),
         ("Focus a pane", "1 – 4", "click the pane"),
         ("Zoom in / out", "+ / −", "zoom buttons in the bar"),
@@ -116,7 +120,7 @@ struct ControlsSheet: View {
         ("Open a session", "⏎", "click it in the sidebar"),
         ("Select for finalize", "Space", "⌘-click a session"),
         ("Session menu", "–", "right-click a session"),
-        ("Cycle the filter", "Tab", "filter chip (Tab when Sessions has focus)"),
+        ("Cycle the filter", "Tab", "All, Active or Done above the sessions"),
         ("Clear selection", "esc", "click the “N ✕” chip in the sidebar"),
         ("Finalize session", ":f", "right-click a session ▸ Finalize…"),
         ("Finalize selected", ":F", "Finalize button in the toolbar"),

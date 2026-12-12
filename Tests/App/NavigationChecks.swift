@@ -84,6 +84,17 @@ private func runNavigationChecks() async throws -> Int {
         check(value(), message); checks += 1
     }
 
+    let canvas = CanvasState()
+    let viewport = CGSize(width: 800, height: 600)
+    let portrait = CGSize(width: 400, height: 600)
+    canvas.toggleDetail(at: CGPoint(x: 290, y: 120), container: viewport, fitted: portrait)
+    expect(canvas.zoom == 2 && canvas.pan == CGSize(width: 0, height: 180),
+           "detail zoom follows the click without exposing blank margins")
+    canvas.move(to: CGSize(width: 90, height: -800), container: viewport, fitted: portrait)
+    expect(canvas.pan == CGSize(width: 0, height: -300), "drag stops at the image edges")
+    canvas.toggleDetail(at: .zero, container: viewport, fitted: portrait)
+    expect(canvas.zoom == 1 && canvas.pan == .zero, "another double click returns to fit")
+
     await until("library listed") { app.sessions.count == 4 }
     app.open(date: "20240101")
     await until("A open") { app.pairs.count == 3 }

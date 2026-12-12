@@ -21,6 +21,8 @@ enum FilmstripScrollBehavior: Equatable {
 struct FilmstripPane: View {
     @EnvironmentObject var app: AppState
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var scrollTarget: FilmstripScrollTarget {
         FilmstripScrollTarget(date: app.activeDate,
                      url: app.currentPair?.jpg,
@@ -30,19 +32,7 @@ struct FilmstripPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SectionHeader(text: "Filmstrip", number: 4,
-                          focused: app.focusedPane == .filmstrip,
-                          trailing: {
-                Text(app.pairs.isEmpty ? "" : "\(app.index + 1) of \(app.pairs.count)")
-                    .font(Typo.number)
-                    .foregroundStyle(Palette.tertiary)
-            })
-
-            if app.pairs.isEmpty {
-                EmptyState(icon: "film",
-                           title: "No photos",
-                           message: "This session has no JPG files.")
-            } else {
+            if !app.pairs.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         // Retain HStack and native scrollTo behavior; virtualized
@@ -58,7 +48,7 @@ struct FilmstripPane: View {
                             }
                         }
                         .padding(.horizontal, Metric.paneInset)
-                        .padding(.bottom, Metric.elementGap)
+                        .padding(.vertical, Metric.elementGap)
                     }
                     .onAppear { scroll(to: scrollTarget, using: proxy, animated: false) }
                     .onChange(of: scrollTarget) { old, new in
@@ -72,7 +62,7 @@ struct FilmstripPane: View {
 
     private func scroll(to target: FilmstripScrollTarget, using proxy: ScrollViewProxy, animated: Bool) {
         guard let url = target.url else { return }
-        if animated {
+        if animated && !reduceMotion {
             withAnimation(Motion.fast) { proxy.scrollTo(url, anchor: .center) }
         } else {
             proxy.scrollTo(url, anchor: .center)
@@ -119,6 +109,7 @@ private struct ThumbCell: View {
                     Image(decorative: cg, scale: 1)
                         .resizable()
                         .scaledToFit()
+                        .opacity(decision == .reject && !isCurrent && !hover.value ? 0.48 : 1)
                 } else if thumbs.isFailed(pair.jpg) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(Typo.iconSmall)
@@ -133,7 +124,7 @@ private struct ThumbCell: View {
             .overlay(alignment: .topTrailing) {
                 if decision != .undecided {
                     Image(systemName: decision == .keep ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: 15))
                         .foregroundStyle(decision.color)
                         .background(Circle().fill(.white).padding(2))
                         .padding(3)
@@ -163,7 +154,7 @@ private struct ThumbCell: View {
                 RoundedRectangle(cornerRadius: Metric.radiusThumb, style: .continuous)
                     .strokeBorder(isCurrent ? Palette.accent
                                             : (hover.value ? Palette.secondary : Palette.separator),
-                                  lineWidth: isCurrent ? 2 : 0.5)
+                                  lineWidth: isCurrent ? 3 : 0.5)
             )
             .shadowSubtle(isCurrent || hover.value)
             .scaleEffect(isCurrent ? 1.0 : (hover.value ? 1.02 : 1.0))
@@ -175,12 +166,16 @@ private struct ThumbCell: View {
 
             Text("\(index + 1)")
                 .font(Typo.number)
-                .foregroundStyle(isCurrent ? Palette.label : Palette.quaternary)
+                .foregroundStyle(isCurrent ? Palette.accent : Palette.secondary)
         }
         .contentShape(Rectangle())
         .onHover { hover.value = $0 }
         .onTapGesture { onSelect() }
-        .help("\(pair.stem).JPG")
+        .help("\(pair.stem).JPG · \(decision.label)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Photo \(index + 1), \(pair.stem), \(decision.label)")
+        .accessibilityAddTraits(isCurrent ? [.isSelected, .isButton] : .isButton)
+        .accessibilityAction { onSelect() }
         // Cell identity is the full photo URL, so session changes start a fresh request.
         .task(id: pair.jpg) { _ = thumbs.thumbnail(for: pair.jpg) }
     }

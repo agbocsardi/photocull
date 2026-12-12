@@ -13,6 +13,19 @@ struct SessionsPane: View {
                           focused: app.focusedPane == .sessions,
                           trailing: { trailing })
 
+            if !app.sessions.isEmpty {
+                Picker("Sessions", selection: Binding(get: { app.filter }, set: app.selectFilter)) {
+                    ForEach(SessionFilter.allCases, id: \.self) { filter in
+                        Text(filter.label).tag(filter)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .padding(.horizontal, Metric.elementGap)
+                .padding(.bottom, Metric.elementGap)
+                .help("Filter sessions (Tab when Sessions has focus)")
+            }
+
             if app.visibleSessions.isEmpty {
                 if app.sessions.isEmpty {
                     NoSessionsState()
@@ -53,13 +66,13 @@ struct SessionsPane: View {
                 .buttonStyle(.plain)
                 .help("Clear selection (Esc)")
             }
-            Button { app.cycleFilter() } label: {
-                Text(app.filter.label)
-                    .font(Typo.caption)
-                    .foregroundStyle(Palette.tertiary)
+            Button { app.beginIngest() } label: {
+                Image(systemName: "plus.circle.fill").font(Typo.iconMedium)
+                    .foregroundStyle(Palette.accent)
             }
             .buttonStyle(.plain)
-            .help("Show next session filter (Tab when Sessions is focused)")
+            .help("Ingest photos from a card or folder (⌘⇧I)")
+            .accessibilityLabel("Ingest photos")
         }
     }
 }
@@ -77,26 +90,11 @@ private struct NoSessionsState: View {
 
     var body: some View {
         VStack(spacing: Metric.elementGap + 2) {
-            Image(systemName: "photo.stack")
-                .font(Typo.iconLarge)
-                .foregroundStyle(Palette.quaternary)
-            Text("No Sessions Yet")
-                .font(Typo.title3)
-                .foregroundStyle(Palette.secondary)
-            Text("Ingest photos from an SD card — each capture date becomes a session you can cull.")
+            Text("Sessions appear here by capture date.")
                 .font(Typo.callout)
-                .foregroundStyle(Palette.tertiary)
+                .foregroundStyle(Palette.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 320)
-            HStack(spacing: 12) {
-                Button("Ingest Photos…") { app.beginIngest() }
-                    .buttonStyle(ToolbarButtonStyle(prominent: true))
-                    .help("Copy photos from an SD card into the inbox (⌘⇧I)")
-                Button("Open Settings…") { openSettings() }
-                    .buttonStyle(ToolbarButtonStyle())
-                    .help("PhotoCull Settings (⌘,) — folders, file types, finalize defaults")
-            }
-            .padding(.top, 2)
+            SettingsLink { Label("Settings…", systemImage: "gearshape") }
             Text(inboxPath)
                 .font(Typo.mono)
                 .foregroundStyle(Palette.tertiary)
@@ -108,12 +106,7 @@ private struct NoSessionsState: View {
         .padding(Metric.sectionGap)
     }
 
-    /// Opens the Settings window. The settings UI is a real SwiftUI `Settings`
-    /// scene; `showSettingsWindow:` is the action SwiftUI's own
-    /// SettingsLink fires on macOS 14.
-    private func openSettings() {
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-    }
+
 }
 
 /// Sessions exist, but the filter hides them all: short message plus a
@@ -135,7 +128,7 @@ private struct FilteredSessionsState: View {
                 .foregroundStyle(Palette.tertiary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
-            Button("Show All") { app.filter = .all }
+            Button("Show All") { app.selectFilter(.all) }
                 .buttonStyle(ToolbarButtonStyle())
                 .help("Clear the session filter (Tab cycles it when Sessions is focused)")
                 .padding(.top, 2)
@@ -160,55 +153,57 @@ private struct SessionRowView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            // Progressive disclosure: the selection control only appears when the
-            // row is hovered, selected, or the sidebar has keyboard focus.
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 12))
-                .foregroundStyle(isSelected ? Palette.accent : Palette.secondary.opacity(0.6))
-                .opacity(showsSelectionControl ? 1 : 0)
-                .onTapGesture { withAnimation(Motion.fast) { app.toggleSelection(row.date) } }
-                .help(isSelected ? "Remove from multi-session selection" : "Select for multi-session finalize")
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(row.date)
-                        .font(isActive ? Typo.headline : Typo.body)
-                        .foregroundStyle(isActive ? Palette.label : Palette.secondary)
-                    Spacer(minLength: 0)
-                    DecisionBadge(text: row.status.rawValue, color: row.status.color, compact: true)
+            Button {
+                app.toggleSelection(row.date)
+            } label: {
+                ZStack {
+                    if showsSelectionControl {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(Typo.title2)
+                            .foregroundStyle(isSelected ? Palette.accent : Palette.secondary)
+                    } else if row.status == .complete {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.keep)
+                    } else {
+                        Circle().stroke(Palette.quaternary, lineWidth: 3)
+                        Circle().trim(from: 0, to: row.progress)
+                            .stroke(Palette.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
                 }
+                .frame(width: 16, height: 16)
+                .padding(3).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help(isSelected ? "Remove from multi-session selection" : "Select for multi-session finalize")
+            .accessibilityLabel(isSelected ? "Deselect \(row.date)" : "Select \(row.date) for finalize")
 
-                HStack(spacing: 8) {
-                    Text("\(undecided)/\(row.total)")
-                        .font(Typo.number)
-                        .foregroundStyle(Palette.secondary)
-                        .help("Undecided / total photos")
-                    if row.keep > 0 {
-                        Text("\(row.keep)")
-                            .font(Typo.number).foregroundStyle(Palette.keep)
-                            .help("Kept photos")
-                    }
-                    if row.reject > 0 {
-                        Text("\(row.reject)")
-                            .font(Typo.number).foregroundStyle(Palette.reject)
-                            .help("Rejected photos")
-                    }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 4) {
+                    Text(displayDate).font(Typo.headline)
+                    Spacer(minLength: 0)
                     if row.cropped > 0 {
-                        Image(systemName: "crop")
-                            .font(.system(size: 9))
-                            .foregroundStyle(Palette.crop)
+                        Image(systemName: "crop").font(Typo.iconTiny)
                             .help("\(row.cropped) cropped")
                     }
-                    Spacer(minLength: 0)
+                    Text("\(row.total)").font(Typo.number)
+                        .foregroundStyle(Palette.secondary)
+                        .help("Total photos")
                 }
-
-                ProgressLine(value: row.progress,
-                             tint: row.status == .complete ? Palette.keep : Palette.accent)
-                    .opacity(row.status == .unstarted ? 0.4 : 1)
+                HStack(spacing: 6) {
+                    if row.total == 0 { Text("Empty") }
+                    else if row.status == .complete { Text("Done") }
+                    else { Text("\(undecided) left") }
+                    Spacer(minLength: 0)
+                    if row.keep > 0 { count(row.keep, symbol: "checkmark", tint: Palette.keep) }
+                    if row.reject > 0 { count(row.reject, symbol: "xmark", tint: Palette.reject) }
+                }
+                .font(Typo.number).foregroundStyle(Palette.secondary)
             }
+            .lineLimit(1)
         }
-        .padding(.horizontal, Metric.paneInset - 4)
-        .padding(.vertical, 4)
+        .padding(.horizontal, Metric.elementGap)
+        .padding(.vertical, 10)
         .frame(minHeight: Metric.sidebarRow)
         .background(
             RoundedRectangle(cornerRadius: Metric.radiusButton, style: .continuous)
@@ -234,6 +229,28 @@ private struct SessionRowView: View {
         }
     }
 
+    private static let dateParser: DateFormatter = {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy-MM-dd"
+        return parser
+    }()
+
+    private var displayDate: String {
+        guard let date = Self.dateParser.date(from: row.date),
+              Self.dateParser.string(from: date) == row.date else { return row.date }
+        return date.formatted(.dateTime.day().month(.abbreviated).year())
+    }
+
+    private func count(_ value: Int, symbol: String, tint: Color) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: symbol).font(Typo.iconTiny.bold()).foregroundStyle(tint)
+            Text("\(value)")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(symbol == "checkmark" ? "\(value) kept" : "\(value) rejected")
+    }
+
     /// Mouse parity with the keyboard: a plain click opens the session (Enter),
     /// ⌘-click toggles it in the multi-finalize selection (Space) — the native
     /// macOS multi-select idiom.
@@ -249,7 +266,7 @@ private struct SessionRowView: View {
     }
 
     private var showsSelectionControl: Bool {
-        isSelected || hover.value || (isCursor && app.focusedPane == .sessions)
+        isSelected || hover.value || !app.selectedDates.isEmpty
     }
 
     private var fill: Color {

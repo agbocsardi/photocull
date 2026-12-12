@@ -14,6 +14,12 @@ enum Pane: Int, CaseIterable {
     }
 }
 
+enum AdvanceMode: String, CaseIterable {
+    case next = "Next photo"
+    case remaining = "Next undecided"
+    case stay = "Stay on photo"
+}
+
 enum SessionFilter: Int, CaseIterable {
     case all, active, done
     var label: String {
@@ -208,7 +214,9 @@ final class AppState: ObservableObject {
             }
         }
     }
-    @Published var showInspector = true
+    @Published var showInspector = false
+    @Published var advanceMode: AdvanceMode = .next
+    var canUndoEdit: Bool { !undoStack.isEmpty }
     @Published var appearance: AppAppearance = .system {
         didSet { applyAppearance() }
     }
@@ -1215,7 +1223,24 @@ final class AppState: ObservableObject {
         setIndex(target)
     }
 
-    /// Toggle-to-clear, otherwise set and auto-advance — matches the webapp.
+    /// Search once around the session without returning to the same photo.
+    /// Use optimistic decisions so rapid marks never revisit a pending write.
+    func nextRemaining() -> Int? {
+        guard pairs.count > 1 else { return nil }
+        for offset in 1..<pairs.count {
+            let candidate = (index + offset) % pairs.count
+            if decision(for: pairs[candidate].stem) == .undecided { return candidate }
+        }
+        return nil
+    }
+
+    func jumpToRemaining() {
+        guard bulkOperation == nil, !cropMode, !pairs.isEmpty else { return }
+        if let next = nextRemaining() { setIndex(next) }
+        else { toastMessage(currentDecision == .undecided ? "Last undecided photo" : "All photos reviewed") }
+    }
+
+    /// Clearing a mark always stays on the current photo.
     func mark(_ wanted: Decision) {
         guard bulkOperation == nil, let pair = currentPair else { return }
         let stem = pair.stem
@@ -1226,7 +1251,12 @@ final class AppState: ObservableObject {
         } else {
             run("deciding \(stem)", change: { $0.set(stem, wanted) },
                 revert: { $0.set(stem, current) })
-            if index < pairs.count - 1 { setIndex(index + 1) }
+            switch advanceMode {
+            case .next: nav(.next)
+            case .remaining:
+                if let next = nextRemaining() { setIndex(next) }
+            case .stay: break
+            }
         }
     }
 
@@ -1422,8 +1452,12 @@ final class AppState: ObservableObject {
     }
 
     func cycleFilter() {
+        selectFilter(SessionFilter(rawValue: (filter.rawValue + 1) % SessionFilter.allCases.count) ?? .all)
+    }
+
+    func selectFilter(_ choice: SessionFilter) {
         guard bulkOperation == nil else { return }
-        filter = SessionFilter(rawValue: (filter.rawValue + 1) % SessionFilter.allCases.count) ?? .all
+        filter = choice
         if let cursor = cursorDate, !visibleSessions.contains(where: { $0.date == cursor }) {
             cursorDate = visibleSessions.first?.date
         }
@@ -2176,7 +2210,10 @@ final class AppState: ObservableObject {
         // Command entry
         if key.chars == ":" { enterCommandMode(); return true }
 
+        // A held decision key must never mark a burst of unseen photos.
+        if key.isRepeat && (key.chars == "z" || key.chars == "x") { return true }
         switch key.chars {
+        case "u": jumpToRemaining(); return true
         case "z": mark(.keep); return true
         case "x": mark(.reject); return true
         case "o": openInPreview(); return true
@@ -2203,6 +2240,7 @@ final class AppState: ObservableObject {
             return true
         }
         if let pane = Int(key.chars), let p = Pane(rawValue: pane) {
+            if p == .info { showInspector = true }
             focusedPane = p
             return true
         }
