@@ -1,0 +1,12 @@
+{
+  "fill": { "automatic-gradient": "extended-srgb:0.065,0.208,0.177,1.000" },
+  "groups": [{
+    "layers": [{
+      "image-name": "Iris.svg",
+      "name": "Pinwheel",
+      "position": { "scale": 0.88, "translation-in-points": [0,0] }
+    }],
+    "name": "Aperture"
+  }],
+  "supported-platforms": { "squares": "shared" }
+}

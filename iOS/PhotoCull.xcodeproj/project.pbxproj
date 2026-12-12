@@ -1,0 +1,474 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		10D777974407A423934DFDE9 /* Studio.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADD88A3B1A6812D4179A62DF /* Studio.swift */; };
+		17857817871F634ED410643A /* Review.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0146182B0F67C2A16CF5528F /* Review.swift */; };
+		25E7D0A68F43A7253A6AE127 /* PhotoCullTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EFFEE094E7375497BAFB28BC /* PhotoCullTests.swift */; };
+		2DB426B2D651743B0010E5AC /* Compare.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E9D400C0A055E21D08CE3F9 /* Compare.swift */; };
+		37DCA4502C76C185019A08DD /* PhotoCullApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0B222A02229DC84099627A1 /* PhotoCullApp.swift */; };
+		54DF28B0EFD6E369B2FC49FE /* Rounds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11F9E66939780AA77A69D724 /* Rounds.swift */; };
+		5701C86E97BF3C196C651CB9 /* ServerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B379EEC8AE0A97417B803C57 /* ServerViews.swift */; };
+		728E4FEF1752D5D8BAAF3D7D /* DTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51271B56BB7B72681B25B70D /* DTO.swift */; };
+		992D48C5F66C68151F67FE86 /* Server.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58D110C9E21E278E98DBB16A /* Server.swift */; };
+		A10469BCC4AF37B8F3605B3E /* Photos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C8C258B856A94F3E1E09AE5 /* Photos.swift */; };
+		A7C3637526DFD620C5D0FFDA /* Stage.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDFDAB93C71CF108F6C12BD3 /* Stage.swift */; };
+		BFA8E758FD3526C01D33CF56 /* Launchpad.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F1455D9CD63AA510B317569 /* Launchpad.swift */; };
+		C582F3BDA826ACC31EFF8732 /* Adjust.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1126A41819FE707DD48CC635 /* Adjust.swift */; };
+		DA260A04B1126AC7772A7DD3 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = FFB40FD45F67521039734DB7 /* AppIcon.icon */; };
+		E7887D243C4ED39642D71C4E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 51BAF4CFBAB6BE454A308245 /* Assets.xcassets */; };
+		F5904533928C4A7063CFAB7A /* PhotoEdits.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46C5AE993FC68D127A424D9 /* PhotoEdits.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		260CCB944D3D2EA175FCBB85 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 530F24A5346822C06E0B20F4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BA36A22D29D9F66BE350F270;
+			remoteInfo = PhotoCull;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		0146182B0F67C2A16CF5528F /* Review.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Review.swift; sourceTree = "<group>"; };
+		1126A41819FE707DD48CC635 /* Adjust.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Adjust.swift; sourceTree = "<group>"; };
+		11F9E66939780AA77A69D724 /* Rounds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rounds.swift; sourceTree = "<group>"; };
+		3CF34A919F87340A2F520DC3 /* PhotoCull.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PhotoCull.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4C4CC566E97C125C36B4BE5C /* PhotoCullTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PhotoCullTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		4E9D400C0A055E21D08CE3F9 /* Compare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Compare.swift; sourceTree = "<group>"; };
+		51271B56BB7B72681B25B70D /* DTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DTO.swift; path = ../Sources/PhotoCullServer/DTO.swift; sourceTree = "<group>"; };
+		51BAF4CFBAB6BE454A308245 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		58D110C9E21E278E98DBB16A /* Server.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Server.swift; sourceTree = "<group>"; };
+		7F1455D9CD63AA510B317569 /* Launchpad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Launchpad.swift; sourceTree = "<group>"; };
+		8C8C258B856A94F3E1E09AE5 /* Photos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Photos.swift; sourceTree = "<group>"; };
+		ADD88A3B1A6812D4179A62DF /* Studio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Studio.swift; sourceTree = "<group>"; };
+		B379EEC8AE0A97417B803C57 /* ServerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerViews.swift; sourceTree = "<group>"; };
+		CDFDAB93C71CF108F6C12BD3 /* Stage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stage.swift; sourceTree = "<group>"; };
+		E0B222A02229DC84099627A1 /* PhotoCullApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoCullApp.swift; sourceTree = "<group>"; };
+		EFFEE094E7375497BAFB28BC /* PhotoCullTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoCullTests.swift; sourceTree = "<group>"; };
+		F46C5AE993FC68D127A424D9 /* PhotoEdits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoEdits.swift; sourceTree = "<group>"; };
+		FFB40FD45F67521039734DB7 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		4BD7AE95C6D188C4388E79B1 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				EFFEE094E7375497BAFB28BC /* PhotoCullTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		59DB8F0D656F48B66D9109AA /* App */ = {
+			isa = PBXGroup;
+			children = (
+				1126A41819FE707DD48CC635 /* Adjust.swift */,
+				FFB40FD45F67521039734DB7 /* AppIcon.icon */,
+				51BAF4CFBAB6BE454A308245 /* Assets.xcassets */,
+				4E9D400C0A055E21D08CE3F9 /* Compare.swift */,
+				7F1455D9CD63AA510B317569 /* Launchpad.swift */,
+				E0B222A02229DC84099627A1 /* PhotoCullApp.swift */,
+				F46C5AE993FC68D127A424D9 /* PhotoEdits.swift */,
+				8C8C258B856A94F3E1E09AE5 /* Photos.swift */,
+				0146182B0F67C2A16CF5528F /* Review.swift */,
+				11F9E66939780AA77A69D724 /* Rounds.swift */,
+				58D110C9E21E278E98DBB16A /* Server.swift */,
+				B379EEC8AE0A97417B803C57 /* ServerViews.swift */,
+				CDFDAB93C71CF108F6C12BD3 /* Stage.swift */,
+				ADD88A3B1A6812D4179A62DF /* Studio.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		5A7F92EEEE26A23ED35507E9 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				51271B56BB7B72681B25B70D /* DTO.swift */,
+			);
+			name = Shared;
+			sourceTree = "<group>";
+		};
+		654879EDED65D3B5A9366229 = {
+			isa = PBXGroup;
+			children = (
+				59DB8F0D656F48B66D9109AA /* App */,
+				5A7F92EEEE26A23ED35507E9 /* Shared */,
+				4BD7AE95C6D188C4388E79B1 /* Tests */,
+				BD70A5AFBFCBB6E1DB46DC12 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		BD70A5AFBFCBB6E1DB46DC12 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				3CF34A919F87340A2F520DC3 /* PhotoCull.app */,
+				4C4CC566E97C125C36B4BE5C /* PhotoCullTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BA36A22D29D9F66BE350F270 /* PhotoCull */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0779E2BCF2397FC1FECACA00 /* Build configuration list for PBXNativeTarget "PhotoCull" */;
+			buildPhases = (
+				6ABDED3C63DF8B92DE936D95 /* Sources */,
+				7CB827F8D370B4A0A4C670EA /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PhotoCull;
+			packageProductDependencies = (
+			);
+			productName = PhotoCull;
+			productReference = 3CF34A919F87340A2F520DC3 /* PhotoCull.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D7717956338E6B1C43266B98 /* PhotoCullTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6A125BB0E299AE9C7A37B3C5 /* Build configuration list for PBXNativeTarget "PhotoCullTests" */;
+			buildPhases = (
+				96491F60ED37F0690932A4A5 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				3D2D66D1831C560936ED249F /* PBXTargetDependency */,
+			);
+			name = PhotoCullTests;
+			packageProductDependencies = (
+			);
+			productName = PhotoCullTests;
+			productReference = 4C4CC566E97C125C36B4BE5C /* PhotoCullTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		530F24A5346822C06E0B20F4 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = E5EFB870BC6E78A114D76912 /* Build configuration list for PBXProject "PhotoCull" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 654879EDED65D3B5A9366229;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = BD70A5AFBFCBB6E1DB46DC12 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				BA36A22D29D9F66BE350F270 /* PhotoCull */,
+				D7717956338E6B1C43266B98 /* PhotoCullTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		7CB827F8D370B4A0A4C670EA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DA260A04B1126AC7772A7DD3 /* AppIcon.icon in Resources */,
+				E7887D243C4ED39642D71C4E /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6ABDED3C63DF8B92DE936D95 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C582F3BDA826ACC31EFF8732 /* Adjust.swift in Sources */,
+				2DB426B2D651743B0010E5AC /* Compare.swift in Sources */,
+				728E4FEF1752D5D8BAAF3D7D /* DTO.swift in Sources */,
+				BFA8E758FD3526C01D33CF56 /* Launchpad.swift in Sources */,
+				37DCA4502C76C185019A08DD /* PhotoCullApp.swift in Sources */,
+				F5904533928C4A7063CFAB7A /* PhotoEdits.swift in Sources */,
+				A10469BCC4AF37B8F3605B3E /* Photos.swift in Sources */,
+				17857817871F634ED410643A /* Review.swift in Sources */,
+				54DF28B0EFD6E369B2FC49FE /* Rounds.swift in Sources */,
+				992D48C5F66C68151F67FE86 /* Server.swift in Sources */,
+				5701C86E97BF3C196C651CB9 /* ServerViews.swift in Sources */,
+				A7C3637526DFD620C5D0FFDA /* Stage.swift in Sources */,
+				10D777974407A423934DFDE9 /* Studio.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		96491F60ED37F0690932A4A5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				25E7D0A68F43A7253A6AE127 /* PhotoCullTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		3D2D66D1831C560936ED249F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BA36A22D29D9F66BE350F270 /* PhotoCull */;
+			targetProxy = 260CCB944D3D2EA175FCBB85 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		11B2E9D514764B34795592C4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 1;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your chosen PhotoCull server to review remote sessions.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Review on this device, add picks to albums and delete only photos you confirm. PhotoCull never uploads your library.";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.photocull.mobile;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		2F57F98E09C3C266519B1521 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		36458898B1B8192097263E5C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.photocull.mobile.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PhotoCull.app/PhotoCull";
+			};
+			name = Release;
+		};
+		7430595A3F4D40654150CF7F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CURRENT_PROJECT_VERSION = 1;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your chosen PhotoCull server to review remote sessions.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Review on this device, add picks to albums and delete only photos you confirm. PhotoCull never uploads your library.";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.photocull.mobile;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		877C945A5E7188B1302CB1FD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = local.photocull.mobile.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PhotoCull.app/PhotoCull";
+			};
+			name = Debug;
+		};
+		CA7B475A0ACCDB169286E811 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0779E2BCF2397FC1FECACA00 /* Build configuration list for PBXNativeTarget "PhotoCull" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7430595A3F4D40654150CF7F /* Debug */,
+				11B2E9D514764B34795592C4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6A125BB0E299AE9C7A37B3C5 /* Build configuration list for PBXNativeTarget "PhotoCullTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				877C945A5E7188B1302CB1FD /* Debug */,
+				36458898B1B8192097263E5C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E5EFB870BC6E78A114D76912 /* Build configuration list for PBXProject "PhotoCull" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CA7B475A0ACCDB169286E811 /* Debug */,
+				2F57F98E09C3C266519B1521 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 530F24A5346822C06E0B20F4 /* Project object */;
+}
