@@ -1,0 +1,251 @@
+import SwiftUI
+
+@main
+struct PhotoCullApp: App {
+    @State private var studio = Studio()
+    @Environment(\.scenePhase) private var phase
+
+    var body: some Scene {
+        WindowGroup {
+            Root().environment(studio)
+                .tint(.pine)
+                .preferredColorScheme(studio.round?.current == nil ? .light : .dark)
+                .task(id: phase) {
+                    guard phase == .active else { return }
+                    await studio.reloadLibrary()
+                    while !Task.isCancelled {
+                        await studio.tick()
+                        do { try await Task.sleep(for: .seconds(5)) } catch { break }
+                    }
+                }
+        }
+    }
+}
+
+struct Root: View {
+    @Environment(Studio.self) private var studio
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        @Bindable var studio = studio
+        ZStack {
+            Color.paper.ignoresSafeArea()
+            if let round = studio.round {
+                Stage(round: round).id(round.id).transition(.opacity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        switch studio.screen {
+                        case .welcome: Welcome()
+                        case .library, .shoot: Launchpad()
+                        case .sessions: SessionList()
+                        }
+                    }
+                    .frame(maxWidth: 550)
+                    .padding(.horizontal, 22).padding(.top, 12).padding(.bottom, 32)
+                    .frame(maxWidth: .infinity)
+                }
+                .id(studio.screen)
+            }
+        }
+        .disabled(studio.finalizing)
+        .overlay {
+            if studio.finalizing {
+                ProgressView("Finalizing on server…").padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+            }
+        }
+        .foregroundStyle(Color.ink)
+        .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: studio.round?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: studio.screen)
+        .sheet(item: $studio.panel) { panel in
+            NavigationStack {
+                Group {
+                    switch panel {
+                    case .pairing: PairView()
+                    case .filters: Filters()
+                    case .review: Review(mark: .reject)
+                    case .keepers: Review(mark: .keep)
+                    case .libraryAccess: Access()
+                    case .serverSettings: ServerSettings()
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close", systemImage: "xmark") { studio.panel = nil }
+                    }
+                }
+            }
+            .tint(.pine)
+            .modifier(Notice())
+        }
+        .modifier(Notice(root: true))
+    }
+}
+
+struct Notice: ViewModifier {
+    @Environment(Studio.self) private var studio
+    var root = false
+    func body(content: Content) -> some View {
+        content.alert("PhotoCull", isPresented: Binding(
+            get: { studio.notice != nil && (!root || studio.panel == nil) },
+            set: { if !$0 { studio.notice = nil } }
+        )) { Button("OK") { studio.notice = nil } } message: { Text(studio.notice ?? "") }
+    }
+}
+
+extension Color {
+    static let paper = Color(red: 0.985, green: 0.975, blue: 0.947)
+    static let ink = Color(red: 0.075, green: 0.18, blue: 0.165)
+    static let pine = Color(red: 0.025, green: 0.345, blue: 0.305)
+    static let mintPaper = Color(red: 0.84, green: 0.93, blue: 0.87)
+    static let ember = Color(red: 0.75, green: 0.26, blue: 0.12)
+    static let dim = Color(red: 0.31, green: 0.38, blue: 0.35)
+}
+
+extension Font {
+    static func book(_ size: CGFloat) -> Font {
+        .system(size: size, weight: .semibold, design: .serif)
+    }
+}
+
+struct CircleButton: View {
+    let title: String
+    let icon: String
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.body.weight(.medium))
+                .frame(width: 44, height: 44).background(.primary.opacity(0.065), in: Circle())
+        }.accessibilityLabel(title)
+    }
+}
+
+struct Primary: View {
+    let label: String
+    var icon = "arrow.right"
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Text(label)
+                Image(systemName: icon)
+            }
+            .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 17)
+            .foregroundStyle(.white).background(Color.pine, in: Capsule())
+        }.buttonStyle(.plain)
+    }
+}
+
+struct Coast: View {
+    let title: String
+    var dusk = false
+    var action: (() -> Void)?
+
+    var body: some View {
+        Image(uiImage: UIImage(named: dusk ? "Dusk" : "Coast") ?? UIImage()).resizable().aspectRatio(1.5, contentMode: .fit)
+            .accessibilityHidden(true)
+            .overlay(alignment: .topLeading) {
+                GeometryReader { geo in
+                    Text(title).font(.book(geo.size.width * 0.092)).tracking(-0.9)
+                        .lineSpacing(-3).foregroundStyle(Color.ink)
+                        .padding(geo.size.width * 0.065)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let action {
+                    Button(action: action) {
+                        HStack(spacing: 10) {
+                            Text("Start round")
+                            Image(systemName: "arrow.right")
+                        }
+                        .font(.headline).padding(.horizontal, 20).padding(.vertical, 14)
+                        .foregroundStyle(Color.ink).background(Color.paper, in: Capsule())
+                        .shadow(color: .black.opacity(0.1), radius: 5, y: 3)
+                    }.padding(18)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 28))
+    }
+}
+
+struct Row: View {
+    let title: String
+    let tip: String
+    let icon: String
+    var tint: Color = .pine
+    var strong = false
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon).font(.title2.weight(.medium))
+                    .frame(width: 48, height: 48).foregroundStyle(strong ? Color.white : tint)
+                    .background(strong ? .white.opacity(0.15) : tint.opacity(0.11), in: Circle())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    Text(tip).font(.subheadline).foregroundStyle(strong ? .white.opacity(0.85) : Color.dim)
+                }.multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.footnote.bold()).opacity(0.7)
+            }
+            .padding(16).foregroundStyle(strong ? .white : Color.ink)
+            .background(strong ? Color.pine : .white, in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.ink.opacity(0.07)))
+        }
+    }
+}
+
+struct Welcome: View {
+    @AppStorage("showHomeServer") private var showHomeServer = false
+    @Environment(Studio.self) private var studio
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "camera.aperture").font(.system(size: 28, weight: .bold)).foregroundStyle(Color.pine).accessibilityHidden(true)
+            Text("PhotoCull").font(.book(27)).tracking(-0.9)
+            Spacer()
+            CircleButton(title: "Settings", icon: "gearshape") { studio.panel = .serverSettings }
+        }.padding(.vertical, 4)
+        Coast(title: "A few photos\nat a time.")
+        VStack(alignment: .leading, spacing: 12) {
+            if showHomeServer { Text("Choose a library").font(.book(24)).tracking(-0.5).padding(.bottom, 3) }
+            Row(title: "Apple Photos", tip: "Review photos on this device", icon: "photo.on.rectangle.angled",
+                strong: true) { Task { await studio.openLibrary() } }
+            if showHomeServer {
+                Row(title: studio.server == nil ? "Connect to server" : studio.serverName,
+                    tip: studio.pending > 0 ? "\(studio.pending) changes pending" : "Mac or home server",
+                    icon: "externaldrive.connected.to.line.below") { Task { await studio.list() } }
+            }
+        }
+        Button { studio.sample() } label: {
+            HStack(spacing: 19) {
+                ZStack {
+                    ForEach([2, 3, 0], id: \.self) { i in
+                        Thumbnail(frame: Frame(id: "sample-\(i)", sample: i))
+                            .frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
+                            .padding(3).background(.white, in: RoundedRectangle(cornerRadius: 7))
+                            .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
+                            .rotationEffect(.degrees(i == 2 ? -14 : i == 3 ? 5 : 12))
+                            .offset(x: i == 2 ? -13 : i == 3 ? 0 : 13)
+                    }
+                }.frame(width: 68)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Try a practice round").font(.subheadline.bold()).foregroundStyle(Color.pine)
+                    Text("6 samples · No access needed").font(.caption).foregroundStyle(Color.dim)
+                }
+            }.multilineTextAlignment(.leading).frame(maxWidth: .infinity).padding(.vertical, 10)
+        }
+    }
+}
+
+struct Thumbnail: View {
+    let frame: Frame
+    @State private var image: UIImage?
+    var body: some View {
+        Color.ink.opacity(0.07).overlay {
+            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else { Image(systemName: "photo").foregroundStyle(.secondary) }
+        }.task(id: frame) { image = try? await Preview.load(frame, server: nil, small: true) }
+    }
+}

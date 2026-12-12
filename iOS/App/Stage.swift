@@ -1,0 +1,314 @@
+import SwiftUI
+
+struct Stage: View {
+    @Environment(Studio.self) private var studio
+    @Environment(\.verticalSizeClass) private var height
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let round: Round
+    @State private var current: UIImage?
+    @State private var loaded: Frame?
+    @State private var source: UIImage?
+    @State private var next: (Frame, UIImage, UIImage)?
+    @State private var showOriginal = false
+    @State private var saving = false
+    @State private var confirmCopy = false
+    @State private var failed = false
+    @State private var retry = 0
+    @State private var offset: CGFloat = 0
+    @State private var zoom: CGFloat = 1
+    @State private var baseZoom: CGFloat = 1
+    @State private var pan = CGSize.zero
+    @State private var basePan = CGSize.zero
+    @State private var exiting = false
+    @State private var comparing = false
+    @State private var editing: Frame?
+
+    private var frame: Frame? { round.current.map(studio.live) }
+    private var ready: Bool { current != nil && loaded == frame && !exiting }
+    private var compact: Bool { height == .compact }
+
+    var body: some View {
+        if let frame {
+            VStack(spacing: compact ? 6 : 16) {
+                header
+                if compact {
+                    HStack { viewport(frame); controls.frame(width: 230) }
+                } else {
+                    viewport(frame)
+                    controls
+                }
+            }
+            .padding(.horizontal, 14).padding(.bottom, compact ? 0 : 14)
+            .foregroundStyle(.white)
+            .background(Color(red: 0.06, green: 0.095, blue: 0.09).ignoresSafeArea())
+            .environment(\.colorScheme, .dark)
+            .task(id: Load(frame: frame, retry: retry)) { await load(frame) }
+            .fullScreenCover(isPresented: $comparing) {
+                if let current, let next { Compare(current: current, next: next.1) }
+                else { Button("Back to round") { comparing = false } }
+            }
+            .fullScreenCover(item: $editing) { photo in
+                if let source { Adjust(frame: photo, image: source).environment(studio) }
+            }
+            .disabled(saving)
+            .overlay { if saving { ProgressView("Saving copy…").padding().background(.regularMaterial, in: Capsule()) } }
+            .confirmationDialog("Save an edited JPEG to Apple Photos?", isPresented: $confirmCopy,
+                                titleVisibility: .visible) {
+                Button("Save edited copy") {
+                    saving = true
+                    Task {
+                        do {
+                            try await Photos.saveCopy(of: frame)
+                            studio.notice = "Saved a new photo. The original is unchanged."
+                        } catch { studio.notice = error.localizedDescription }
+                        saving = false
+                    }
+                }
+            } message: { Text("This creates a separate still image. Your original stays unchanged.") }
+            .sensoryFeedback(.selection, trigger: round.cursor)
+        } else {
+            Finish(round: round)
+        }
+    }
+
+    private struct Load: Equatable { let frame: Frame; let retry: Int }
+
+    private func load(_ frame: Frame) async {
+        resetZoom()
+        failed = false
+        showOriginal = false
+        do {
+            let original: UIImage
+            let image: UIImage
+            if let next, next.0 == frame {
+                original = next.2
+                image = next.1
+            } else {
+                if let source, loaded?.id == frame.id, loaded?.remote?.preview == frame.remote?.preview {
+                    original = source
+                } else {
+                    original = try await Preview.source(frame, server: studio.server, small: false)
+                }
+                image = await Preview.display(original, edits: frame.edits)
+            }
+            try Task.checkCancellation()
+            next = nil
+            loaded = frame
+            source = original
+            current = image
+            if round.frames.indices.contains(round.cursor + 1) {
+                let following = studio.live(round.frames[round.cursor + 1])
+                if let raw = try? await Preview.source(following, server: studio.server, small: false) {
+                    let preview = await Preview.display(raw, edits: following.edits)
+                    if !Task.isCancelled { next = (following, preview, raw) }
+                }
+            }
+        } catch {
+            if !Task.isCancelled { failed = true }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 16) {
+            CircleButton(title: "Stop round", icon: "xmark") { studio.round = nil }
+            VStack(spacing: 8) {
+                Text("\(round.cursor + 1) of \(round.frames.count)").font(.subheadline.bold()).monospacedDigit()
+                HStack(spacing: 3) {
+                    ForEach(round.frames.indices, id: \.self) { i in
+                        Capsule().fill(i < round.cursor ? Color.mint : i == round.cursor ? .white : .white.opacity(0.18))
+                            .frame(height: 4)
+                    }
+                }
+            }
+            if round.cursor + 1 < round.frames.count {
+                CircleButton(title: "Compare with next photo", icon: "rectangle.split.2x1") { comparing = true }
+                    .disabled(next == nil || !ready).opacity(next == nil || !ready ? 0.35 : 1)
+            }
+            CircleButton(title: "Undo last choice", icon: "arrow.uturn.backward") { studio.undo() }
+                .disabled(round.cursor == 0 || exiting).opacity(round.cursor == 0 ? 0.35 : 1)
+        }
+    }
+
+    private func viewport(_ frame: Frame) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                if let current, loaded == frame {
+                    Image(uiImage: showOriginal ? (source ?? current) : current).resizable().scaledToFit()
+                        .scaleEffect(zoom).offset(pan)
+                        .accessibilityLabel(frame.caption)
+                        .rotationEffect(.degrees(reduceMotion ? 0 : offset / 30)).offset(x: offset)
+                    if abs(offset) > 20 {
+                        Label(offset > 0 ? "Keep" : round.isRemote ? "Reject" : "Set aside", systemImage: offset > 0 ? "checkmark" : "xmark")
+                            .font(.title2.bold()).padding().background(offset > 0 ? Color.pine : .ember, in: Capsule())
+                            .opacity(min(1, abs(offset) / 75))
+                    }
+                } else if failed {
+                    VStack(spacing: 16) {
+                        Image(systemName: "photo.badge.exclamationmark").font(.largeTitle)
+                        Text("Preview unavailable")
+                        Button("Try again") { retry += 1 }.font(.headline).foregroundStyle(.mint)
+                    }
+                } else { ProgressView().tint(.white) }
+            }
+            .frame(width: geo.size.width, height: geo.size.height).clipped().contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 12).onChanged { value in
+                guard ready else { return }
+                if zoom > 1 {
+                    let x = geo.size.width * (zoom - 1) / 2
+                    let y = geo.size.height * (zoom - 1) / 2
+                    pan = CGSize(width: min(x, max(-x, basePan.width + value.translation.width)),
+                                 height: min(y, max(-y, basePan.height + value.translation.height)))
+                } else if studio.canEdit { offset = value.translation.width }
+            }.onEnded { value in
+                if zoom > 1 { basePan = pan; return }
+                if abs(offset) > min(100, geo.size.width * 0.25), abs(offset) > abs(value.translation.height) {
+                    commit(offset > 0 ? .keep : .reject)
+                } else { withAnimation(.snappy) { offset = 0 } }
+            })
+            .simultaneousGesture(MagnifyGesture().onChanged { gesture in
+                zoom = min(5, max(1, baseZoom * gesture.magnification))
+                offset = 0
+            }.onEnded { _ in
+                baseZoom = zoom
+                if zoom <= 1 { resetZoom() }
+            })
+            .onTapGesture(count: 2) {
+                withAnimation(.snappy) {
+                    if zoom == 1 { zoom = 2.5; baseZoom = zoom } else { resetZoom() }
+                }
+            }
+        }
+    }
+
+    private func resetZoom() {
+        zoom = 1; baseZoom = 1; pan = .zero; basePan = .zero
+    }
+
+    private var controls: some View {
+        VStack(spacing: compact ? 6 : 12) {
+            if let frame {
+                VStack(spacing: 5) {
+                    Text(frame.caption).font(.subheadline.weight(.medium)).lineLimit(2).multilineTextAlignment(.center)
+                    if frame.remote != nil {
+                        Text(studio.syncMessage ?? (studio.pending > 0 ? "\(studio.pending) pending" : "Synced"))
+                            .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
+                    }
+                    if studio.mark(of: frame) != .fresh {
+                        Text(round.isRemote ? studio.mark(of: frame).serverName : studio.mark(of: frame).rawValue).font(.caption.bold()).foregroundStyle(.mint)
+                    }
+                }
+            }
+            HStack(spacing: compact ? 8 : 24) {
+                choice(.reject, round.isRemote ? "Reject" : "Set aside", "xmark", .init(red: 1, green: 0.73, blue: 0.63))
+                choice(.later, round.isRemote ? "Skip" : "Later", "arrow.right", .white.opacity(0.85))
+                choice(.keep, "Keep", "checkmark", .mintPaper)
+            }
+            if let frame, studio.canEdit {
+                HStack(spacing: 18) {
+                    Button { editing = frame } label: {
+                        Label("Crop & tilt", systemImage: "crop").frame(minHeight: 44)
+                    }
+                    Button {
+                        var edits = frame.edits
+                        edits.rotation = (edits.rotation + 1) % 4
+                        studio.adjust(edits, for: frame)
+                    } label: {
+                        Label("Rotate", systemImage: "rotate.right").frame(minHeight: 44)
+                    }
+                    if !frame.edits.isEmpty || (round.isRemote && studio.mark(of: frame) != .fresh) {
+                        Menu {
+                            if !frame.edits.isEmpty {
+                                Button(showOriginal ? "Show edits" : "Show original") {
+                                    resetZoom()
+                                    showOriginal.toggle()
+                                }
+                                if !round.isSample && !round.isRemote {
+                                    Button("Save edited copy…") { confirmCopy = true }
+                                }
+                                Button("Reset edits") { studio.adjust(PhotoEdits(), for: frame) }
+                            }
+                            if let photo = frame.remote, photo.decision != .undecided {
+                                Button("Clear mark") { studio.edit([.decision(.undecided)], stem: photo.stem) }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+                        }.accessibilityLabel("Photo options")
+                    }
+                }.font(.subheadline.weight(.medium)).foregroundStyle(frame.edits.isEmpty ? .white : Color.mint)
+                    .disabled(!ready)
+                if !compact && !round.isRemote {
+                    Text(showOriginal ? "Showing original" : zoom > 1 ? "Double tap to fit" :
+                            "Swipe left to set aside, right to keep")
+                        .foregroundStyle(.white.opacity(0.7)).font(.footnote)
+                }
+            } else { Text("Read only").font(.footnote) }
+        }
+    }
+
+    private func choice(_ mark: Mark, _ title: String, _ symbol: String, _ color: Color) -> some View {
+        let enabled = mark == .later ? !exiting : studio.canEdit && ready
+        let size: CGFloat = compact || mark == .later ? 52 : 70
+        return Button { commit(mark) } label: {
+            VStack(spacing: 9) {
+                Image(systemName: symbol).font(.system(size: mark == .later ? 19 : 26, weight: .semibold))
+                    .foregroundStyle(mark == .later ? .white : Color.ink)
+                    .frame(width: size, height: size)
+                    .background(mark == .later ? .white.opacity(0.13) : color, in: Circle())
+                    .frame(height: compact ? 52 : 70)
+                Text(title).font(.footnote.weight(.semibold))
+            }.frame(minWidth: 62).opacity(enabled ? 1 : 0.4)
+        }.disabled(!enabled).accessibilityLabel(title).accessibilityRemoveTraits(.isSelected)
+    }
+
+    private func commit(_ mark: Mark) {
+        guard !exiting, mark == .later || ready && studio.canEdit else { offset = 0; return }
+        exiting = true
+        let cursor = round.cursor
+        withAnimation(.easeOut(duration: reduceMotion ? 0 : 0.16), completionCriteria: .logicallyComplete) {
+            offset = reduceMotion || mark == .later ? 0 : mark == .keep ? 1300 : -1300
+        } completion: {
+            if studio.round?.id == round.id, studio.round?.cursor == cursor { studio.choose(mark) }
+            offset = 0
+            exiting = false
+        }
+    }
+}
+
+struct Finish: View {
+    @Environment(Studio.self) private var studio
+    let round: Round
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                Coast(title: "A good place\nto pause.", dusk: true).multilineTextAlignment(.leading)
+                Text(round.title).font(.headline)
+                HStack {
+                    tally(.keep, "Kept")
+                    tally(.later, round.isRemote ? "Skipped" : "Later")
+                    tally(.reject, round.isRemote ? "Rejected" : "Set aside")
+                }
+                if round.isRemote {
+                    SyncLine()
+                    Text(studio.supportsFinalize ? "Return to the session to review and finalize when you’re ready." : "Finish the session on your Mac.")
+                } else {
+                    Text(round.isSample ? "That was practice. Your library hasn’t changed." :
+                         "Nothing has been deleted. You can revisit these choices whenever you like.")
+                }
+                Primary(label: round.isSample ? "Choose a library" : "Done", icon: "checkmark") { studio.round = nil }
+                if !round.isSample && !round.isRemote && !studio.setAside.isEmpty {
+                    Button("Review set aside") { studio.round = nil; studio.panel = .review }.font(.headline)
+                }
+                Button { studio.undo() } label: { Label("Undo last choice", systemImage: "arrow.uturn.backward") }
+            }
+            .multilineTextAlignment(.center).foregroundStyle(Color.pine)
+            .frame(maxWidth: 520).padding(24).frame(maxWidth: .infinity)
+        }
+    }
+
+    private func tally(_ mark: Mark, _ title: String) -> some View {
+        VStack {
+            Text("\(round.history.filter { $0.choice == mark }.count)").font(.book(32))
+            Text(title).font(.subheadline)
+        }.frame(maxWidth: .infinity)
+    }
+}

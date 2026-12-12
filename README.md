@@ -2,6 +2,10 @@
 
 PhotoCull is a native Mac app for photographers who shoot RAW+JPG and want to choose their keepers before importing into Apple Photos or Lightroom.
 
+## iPhone and iPad
+
+The [native iOS app](iOS/README.md) reviews Apple Photos or connects to a PhotoCull host. Try a six-photo practice round without granting library access. The Xcode project targets iOS 17 and later.
+
 ## Install
 
 PhotoCull runs on macOS 14 or later, on Apple silicon and Intel Macs. Download the DMG from [Releases](https://github.com/agbocsardi/photocull/releases), open it, and drag **PhotoCull** into **Applications**. Launch it from there, not from the disk image. The app is unsigned: if macOS blocks the first launch, go to **System Settings → Privacy & Security** and choose **Open Anyway** once.
