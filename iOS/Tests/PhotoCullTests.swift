@@ -233,6 +233,71 @@ final class SyncTests: XCTestCase {
             XCTFail("Expected lock")
         } catch CullError.server(let code) { XCTAssertEqual(code, 409) }
     }
+
+    func testSessionFilteringSortingSearchAndGroupingParity() {
+        let sessions = [
+            SessionSummary(id: "u", date: "undated", status: "open", rev: 1, total: 8, keep: 0, reject: 0, undecided: 8),
+            SessionSummary(id: "d", date: "2026-03-10", status: "open", rev: 2, total: 5, keep: 3, reject: 2, undecided: 0, folder: "2026-03-10"),
+            SessionSummary(id: "p", date: "2026-03-15", status: "open", rev: 3, total: 20, keep: 5, reject: 3, undecided: 12, folder: "Carpathians"),
+            SessionSummary(id: "n", date: "2026-03-20", status: "open", rev: 4, total: 4, keep: 0, reject: 0, undecided: 4),
+            SessionSummary(id: "a", date: "2026-03-18", status: "open", rev: 5, total: 10, keep: 0, reject: 0, undecided: 10, verified: 3, required: 10),
+            SessionSummary(id: "e", date: "2026-03-01", status: "open", rev: 6, total: 0, keep: 0, reject: 0, undecided: 0),
+            SessionSummary(id: "r", date: "2026-03-12", status: "recovering", rev: 7, total: 6, keep: 6, reject: 0, undecided: 0)
+        ]
+
+        // Newest puts undated last
+        XCTAssertEqual(SessionQuery(filter: .all, sort: .newest).apply(to: sessions).map(\.id),
+                       ["n", "a", "p", "r", "d", "e", "u"])
+        // Oldest also puts undated last
+        XCTAssertEqual(SessionQuery(filter: .all, sort: .oldest).apply(to: sessions).map(\.id),
+                       ["e", "d", "r", "p", "a", "n", "u"])
+        // Most undecided & Largest
+        XCTAssertEqual(SessionQuery(filter: .all, sort: .mostUndecided).apply(to: sessions).prefix(3).map(\.id),
+                       ["p", "a", "u"])
+        XCTAssertEqual(SessionQuery(filter: .all, sort: .largest).apply(to: sessions).prefix(3).map(\.id),
+                       ["p", "a", "u"])
+
+        // Filter parity with macOS (All / Active / Done) + finer active states
+        XCTAssertEqual(Set(SessionQuery(filter: .done).apply(to: sessions).map(\.id)), ["d"])
+        XCTAssertEqual(Set(SessionQuery(filter: .active).apply(to: sessions).map(\.id)), ["u", "p", "n", "a", "e", "r"])
+        XCTAssertEqual(Set(SessionQuery(filter: .inProgress).apply(to: sessions).map(\.id)), ["p"])
+        XCTAssertEqual(Set(SessionQuery(filter: .unstarted).apply(to: sessions).map(\.id)), ["u", "n", "a", "e"])
+
+        // Search matches folder name, raw ISO date, and trims whitespace
+        XCTAssertEqual(SessionQuery(search: "  carpath ").apply(to: sessions).map(\.id), ["p"])
+        XCTAssertEqual(SessionQuery(search: "2026-03-10").apply(to: sessions).map(\.id), ["d"])
+
+        // Status grouping order
+        let sections = SessionQuery(groupByStatus: true).sections(from: sessions)
+        XCTAssertEqual(sections.map(\.group), [.readOnly, .arriving, .inProgress, .unstarted, .done])
+        XCTAssertEqual(sections.first(where: { $0.group == .readOnly })?.items.map(\.id), ["r"])
+        XCTAssertEqual(sections.first(where: { $0.group == .arriving })?.items.map(\.id), ["a"])
+        XCTAssertEqual(sections.first(where: { $0.group == .done })?.items.map(\.id), ["d"])
+
+        // Clear empty filter messages
+        XCTAssertEqual(SessionQuery(filter: .done).emptyFilterMessage, "No sessions match “Done”.")
+        XCTAssertEqual(SessionQuery(search: "autumn").emptyFilterMessage, "No sessions match “autumn”.")
+        XCTAssertEqual(SessionQuery(filter: .active, search: "autumn").emptyFilterMessage, "No active sessions match “autumn”.")
+    }
+
+    func testPreviewCacheReusesAndClears() async throws {
+        PreviewCache.shared.clear()
+        let base = Frame(id: "sample-0", sample: 0)
+        var rotated = base
+        rotated.setEdits(PhotoEdits(rotation: 1))
+
+        let pair = try await Preview.loadPair(base, server: nil)
+        XCTAssertNotNil(PreviewCache.shared.cachedPair(for: base))
+        XCTAssertNil(PreviewCache.shared.cachedDisplay(for: rotated, small: false))
+
+        let editedPair = try await Preview.loadPair(rotated, server: nil)
+        XCTAssertEqual(editedPair.display.size.width, pair.source.size.height, accuracy: 1)
+        XCTAssertNotNil(PreviewCache.shared.cachedPair(for: rotated))
+
+        PreviewCache.shared.clear()
+        XCTAssertNil(PreviewCache.shared.cachedPair(for: base))
+        XCTAssertNil(PreviewCache.shared.cachedPair(for: rotated))
+    }
 }
 
 private final class FakeHost: URLProtocol {

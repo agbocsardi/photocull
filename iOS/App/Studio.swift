@@ -33,6 +33,38 @@ struct Notebook: Codable {
     }
 }
 
+private actor NotebookWriter {
+    private var latest: Notebook?
+    private var writing = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func enqueue(_ snapshot: Notebook, onError: @escaping @Sendable (Error) -> Void) {
+        latest = snapshot
+        guard !writing else { return }
+        writing = true
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.drain(onError: onError)
+        }
+    }
+
+    func flush() async {
+        guard writing || latest != nil else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func drain(onError: @escaping @Sendable (Error) -> Void) {
+        while let next = latest {
+            latest = nil
+            do { try next.write() }
+            catch { onError(error) }
+        }
+        writing = false
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+}
+
 @Observable @MainActor
 final class Studio {
     var screen: Screen = .welcome
@@ -45,7 +77,9 @@ final class Studio {
     var limited = false
     var recipe = Recipe()
     var sessions: [SessionSummary] = []
-    var detail: SessionDetail?
+    var detail: SessionDetail? {
+        didSet { rebuildDetailIndex() }
+    }
     var server: Server?
     var serverName = ""
     var supportsFinalize = false
@@ -60,6 +94,8 @@ final class Studio {
     private var inventoryID = UUID()
     private var remoteID = UUID()
     private var flushTask: Task<Void, Never>?
+    private let writer = NotebookWriter()
+    @ObservationIgnored private var detailIndexByStem: [String: Int] = [:]
 
     var pending: Int { notes.outbox.changes.count }
     var isRemote: Bool { screen == .shoot }
@@ -67,9 +103,25 @@ final class Studio {
     var canFinalize: Bool {
         supportsFinalize && canEdit && detail?.readyToFinalize == true && pending == 0 && syncMessage == nil
     }
+    var hasKept: Bool { frames.contains { notes.marks[$0.id] == .keep } }
+    var hasSetAside: Bool { frames.contains { notes.marks[$0.id] == .reject } }
+    var hasLater: Bool { frames.contains { notes.marks[$0.id] == .later } }
     var kept: [Frame] { frames.filter { notes.marks[$0.id] == .keep } }
     var setAside: [Frame] { frames.filter { notes.marks[$0.id] == .reject } }
     var later: [Frame] { frames.filter { notes.marks[$0.id] == .later } }
+
+    private func rebuildDetailIndex() {
+        guard let photos = detail?.photos else {
+            detailIndexByStem.removeAll(keepingCapacity: true)
+            return
+        }
+        var map: [String: Int] = [:]
+        map.reserveCapacity(photos.count)
+        for (i, photo) in photos.enumerated() {
+            map[photo.stem] = i
+        }
+        detailIndexByStem = map
+    }
 
     init() {
         do {
@@ -85,13 +137,22 @@ final class Studio {
     @discardableResult
     private func persist(_ update: (inout Notebook) -> Void) -> Bool {
         guard storageReady else { notice = "Couldn’t open saved decisions. Please reopen the app."; return false }
-        do {
-            var next = notes
-            update(&next)
-            try next.write()
-            notes = next
-            return true
-        } catch { notice = error.localizedDescription; return false }
+        var next = notes
+        update(&next)
+        notes = next
+        let writer = self.writer
+        Task {
+            await writer.enqueue(next) { [weak self] error in
+                Task { @MainActor [weak self] in
+                    self?.notice = error.localizedDescription
+                }
+            }
+        }
+        return true
+    }
+
+    func flushPersistence() async {
+        await writer.flush()
     }
 
     func goHome() {
@@ -105,6 +166,7 @@ final class Studio {
         recent.removeAll()
         frames = []
         albums = []
+        PreviewCache.shared.clear()
         if let observer { PHPhotoLibrary.shared().unregisterChangeObserver(observer) }
         observer = nil
     }
@@ -142,6 +204,7 @@ final class Studio {
         if let round, !round.isSample, !round.isRemote {
             let allowed = Set(frames.map(\.id))
             if !round.frames.allSatisfy({ allowed.contains($0.id) }) {
+                PreviewCache.shared.clear()
                 self.round = nil
                 notice = "Some photos are no longer available. Your decisions have been saved."
             }
@@ -185,7 +248,8 @@ final class Studio {
     }
 
     func live(_ frame: Frame) -> Frame {
-        if frame.remote != nil, let photo = detail?.photos.first(where: { $0.stem == frame.id }) {
+        if frame.remote != nil, let index = detailIndexByStem[frame.id],
+           let photo = detail?.photos[index], photo.stem == frame.id {
             return photo.frame
         }
         return frame
@@ -260,8 +324,9 @@ final class Studio {
             throw CullError.message("Sync or discard pending changes before switching servers.")
         }
         let candidate = Server(pairing: pairing)
-        let health = try await candidate.connect()
-        let list = try await candidate.sessions()
+        async let healthTask = candidate.connect()
+        async let listTask = candidate.sessions()
+        let (health, list) = try await (healthTask, listTask)
         try Task.checkCancellation()
         guard panel == .pairing else { return }
         try Keychain.save(pairing)
@@ -287,6 +352,7 @@ final class Studio {
             server = nil
             sessions = []
             syncMessage = nil
+            PreviewCache.shared.clear()
             goHome()
         } catch { notice = error.localizedDescription }
     }
@@ -301,8 +367,9 @@ final class Studio {
         busy = true
         defer { if request == remoteID { busy = false } }
         do {
-            let health = try await server.connect()
-            let list = try await server.sessions()
+            async let healthTask = server.connect()
+            async let listTask = server.sessions()
+            let (health, list) = try await (healthTask, listTask)
             guard request == remoteID else { return }
             supportsFinalize = health.finalize == true
             serverName = health.name
@@ -334,13 +401,22 @@ final class Studio {
 
     @discardableResult
     func edit(_ changes: [SessionChange.Value], stem: String) -> Bool {
-        guard let detail, let server, canEdit, detail.photos.contains(where: { $0.stem == stem }),
+        guard var current = detail, let server, canEdit, let index = detailIndexByStem[stem],
+              current.photos.indices.contains(index), current.photos[index].stem == stem,
               pending == 0 || notes.destination == server.pairing.origin else { return false }
         guard persist({ book in
             book.destination = server.pairing.origin
-            for change in changes { book.outbox.enqueue(change, session: detail.id, stem: stem) }
+            for change in changes { book.outbox.enqueue(change, session: current.id, stem: stem) }
         }) else { return false }
-        self.detail = notes.outbox.overlay(detail)
+        for change in changes {
+            switch change {
+            case .decision(let mark): current.photos[index].decision = mark
+            case .rotation(let turns): current.photos[index].rotation = turns
+            case .crop(let crop): current.photos[index].crop = crop
+            case .tilt(let degrees): current.photos[index].tilt = degrees
+            }
+        }
+        self.detail = current
         flushTask?.cancel()
         flushTask = Task {
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }

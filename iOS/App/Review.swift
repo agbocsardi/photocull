@@ -117,13 +117,18 @@ struct LargePhoto: View {
     @State private var image: UIImage?
     @State private var failed = false
     var body: some View {
+        let shown = image ?? PreviewCache.shared.cachedDisplay(for: frame, small: false)
         Group {
-            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            if let shown { Image(uiImage: shown).resizable().scaledToFit() }
             else if failed { Text("Photo unavailable") }
             else { ProgressView() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: frame.id) {
+            if let cached = PreviewCache.shared.cachedDisplay(for: frame, small: false) {
+                image = cached
+                return
+            }
             image = try? await Preview.load(frame, server: nil, small: false)
             failed = image == nil
         }

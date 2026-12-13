@@ -247,11 +247,20 @@ private struct SessionRowView: View {
         parser.dateFormat = "yyyy-MM-dd"
         return parser
     }()
+    private static var formattedDates: [String: String] = [:]
 
     private var displayDate: String {
-        guard let date = Self.dateParser.date(from: row.date),
-              Self.dateParser.string(from: date) == row.date else { return row.date }
-        return date.formatted(.dateTime.day().month(.abbreviated).year())
+        if let cached = Self.formattedDates[row.date] { return cached }
+        let formatted: String
+        if let date = Self.dateParser.date(from: row.date),
+           Self.dateParser.string(from: date) == row.date {
+            formatted = date.formatted(.dateTime.day().month(.abbreviated).year())
+        } else {
+            formatted = row.date
+        }
+        if Self.formattedDates.count > 512 { Self.formattedDates.removeAll(keepingCapacity: true) }
+        Self.formattedDates[row.date] = formatted
+        return formatted
     }
 
     private func count(_ value: Int, symbol: String, tint: Color) -> some View {

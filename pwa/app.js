@@ -97,17 +97,43 @@ const SESSION_SORTS = {
   undecided: (a, b) => num(b.undecided) - num(a.undecided) || SESSION_SORTS.newest(a, b),
   largest: (a, b) => num(b.total) - num(a.total) || SESSION_SORTS.newest(a, b),
 };
-// Culling progress filter, also per-device. An empty session counts as unstarted.
+// Culling progress filter, also per-device. Matches macOS All/Active/Done plus
+// finer Unstarted / In progress buckets.
 const FILTER_KEY = 'photocull.sessionFilter';
+const GROUP_KEY = 'photocull.sessionGroup';
+function sessionStatusName(s) {
+  return typeof s.status === 'string' && s.status ? s.status : 'open';
+}
+function isSessionDone(s) {
+  return sessionStatusName(s) === 'open' && num(s.total) > 0 && num(s.undecided) === 0;
+}
+function sessionGroupKey(s) {
+  if (sessionStatusName(s) !== 'open') return 'read-only';
+  const verified = s.verified == null ? null : num(s.verified);
+  const required = s.required == null ? null : num(s.required);
+  if (verified !== null && required !== null && required > 0 && verified < required) return 'arriving';
+  if (isSessionDone(s)) return 'done';
+  if (num(s.undecided) > 0 && num(s.undecided) < num(s.total)) return 'in-progress';
+  return 'unstarted';
+}
+const SESSION_GROUPS = [
+  ['read-only', 'Read only'],
+  ['arriving', 'Arriving'],
+  ['in-progress', 'In progress'],
+  ['unstarted', 'Ready to start'],
+  ['done', 'Done'],
+];
 const SESSION_FILTERS = {
   all: () => true,
-  unstarted: (s) => num(s.undecided) >= num(s.total),
-  started: (s) => num(s.undecided) > 0 && num(s.undecided) < num(s.total),
-  finished: (s) => num(s.total) > 0 && num(s.undecided) === 0,
+  active: (s) => !isSessionDone(s),
+  unstarted: (s) => sessionStatusName(s) === 'open' && !isSessionDone(s) && num(s.undecided) >= num(s.total),
+  started: (s) => sessionStatusName(s) === 'open' && num(s.undecided) > 0 && num(s.undecided) < num(s.total),
+  finished: (s) => isSessionDone(s),
 };
 
 const views = {};
 const preloads = new Map();
+const preloadFetches = new Map();
 const cropDrag = { active: false, id: 0, handle: 'none', x0: 0, y0: 0, start: null };
 
 // ---------------------------------------------------------------- bootstrap
@@ -147,7 +173,8 @@ function cacheElements() {
   const ids = [
     'view-pair', 'view-sessions', 'view-cull',
     'pair-title', 'pair-body', 'pair-form', 'pair-input', 'pair-submit', 'pair-error',
-    'host-name', 'list-sync', 'refresh', 'session-sort', 'session-filter', 'session-scroll', 'session-list',
+    'host-name', 'list-sync', 'refresh', 'session-sort', 'session-filter', 'session-group',
+    'session-search', 'session-search-clear', 'session-scroll', 'session-list',
     'session-empty', 'session-empty-message', 'session-show-all', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'list-parked', 'list-parked-text', 'list-parked-discard',
     'list-immich', 'list-immich-text', 'list-immich-retry',
@@ -214,8 +241,40 @@ function wireEvents() {
       renderSessions();
     });
   }
+  let savedGroup = false;
+  try { savedGroup = localStorage.getItem(GROUP_KEY) === '1'; } catch { /* storage blocked */ }
+  el.sessionGroup.setAttribute('aria-pressed', String(savedGroup));
+  el.sessionGroup.addEventListener('click', () => {
+    const next = el.sessionGroup.getAttribute('aria-pressed') !== 'true';
+    el.sessionGroup.setAttribute('aria-pressed', String(next));
+    try { localStorage.setItem(GROUP_KEY, next ? '1' : '0'); } catch { /* per-load only */ }
+    renderSessions();
+  });
+  const syncSearchClear = () => {
+    el.sessionSearchClear.hidden = el.sessionSearch.value.length === 0;
+  };
+  el.sessionSearch.addEventListener('input', () => {
+    syncSearchClear();
+    renderSessions();
+  });
+  el.sessionSearch.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && el.sessionSearch.value) {
+      event.preventDefault();
+      el.sessionSearch.value = '';
+      syncSearchClear();
+      renderSessions();
+    }
+  });
+  el.sessionSearchClear.addEventListener('click', () => {
+    el.sessionSearch.value = '';
+    syncSearchClear();
+    renderSessions();
+    el.sessionSearch.focus();
+  });
   el.sessionShowAll.addEventListener('click', () => {
     el.sessionFilter.value = 'all';
+    el.sessionSearch.value = '';
+    syncSearchClear();
     el.sessionFilter.dispatchEvent(new Event('change'));
     el.sessionFilter.focus();
   });
@@ -424,6 +483,7 @@ async function unpair({ revoked = false, expectedToken = null } = {}) {
     if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
   }
   preloads.clear();
+  preloadFetches.clear();
   // Another tab may already have stored a new pairing: then the worker keeps
   // its token and previews, which belong to that pairing.
   let cleared = true;
@@ -598,10 +658,22 @@ function renderSessions() {
   el.sessionList.textContent = '';
   const rows = document.createDocumentFragment();
   const sort = SESSION_SORTS[el.sessionSort.value] || SESSION_SORTS.newest;
-  const filter = SESSION_FILTERS[el.sessionFilter.value] || SESSION_FILTERS.all;
-  const shown = state.sessions.filter(filter).sort(sort);
+  const filterKey = el.sessionFilter.value;
+  const filter = SESSION_FILTERS[filterKey] || SESSION_FILTERS.all;
+  const needle = el.sessionSearch.value.trim();
+  const needleLower = needle.toLowerCase();
+  const grouped = el.sessionGroup.getAttribute('aria-pressed') === 'true';
+  const shown = state.sessions
+    .filter((session) => {
+      if (!filter(session)) return false;
+      if (!needleLower) return true;
+      const date = String(session.date || '').toLowerCase();
+      const folder = String(session.folder || '').toLowerCase();
+      return date.includes(needleLower) || folder.includes(needleLower);
+    })
+    .sort(sort);
 
-  for (const session of shown) {
+  const buildRow = (session) => {
     const total = num(session.total);
     const keep = num(session.keep);
     const reject = num(session.reject);
@@ -616,7 +688,7 @@ function renderSessions() {
     top.className = 's-top';
     const date = document.createElement('span');
     date.className = 's-date';
-    date.textContent = session.date;
+    date.textContent = session.folder || session.date;
     const badge = document.createElement('span');
     badge.className = `s-status st-${status.replace(/\s+/g, '-')}`;
     badge.textContent = status || '—';
@@ -665,15 +737,50 @@ function renderSessions() {
 
     row.append(top, bar, counts);
     row.addEventListener('click', () => go(`#/s/${encodeURIComponent(session.id)}`, 'cull'));
-    rows.append(row);
+    return row;
+  };
+
+  if (grouped) {
+    const buckets = new Map();
+    for (const session of shown) {
+      const key = sessionGroupKey(session);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(session);
+    }
+    for (const [key, label] of SESSION_GROUPS) {
+      const groupItems = buckets.get(key);
+      if (!groupItems || !groupItems.length) continue;
+      const heading = document.createElement('h2');
+      heading.className = 'session-group-head';
+      const title = document.createElement('span');
+      title.textContent = label;
+      const count = document.createElement('span');
+      count.className = 'mono';
+      count.textContent = String(groupItems.length);
+      heading.append(title, count);
+      rows.append(heading);
+      for (const session of groupItems) rows.append(buildRow(session));
+    }
+  } else {
+    for (const session of shown) rows.append(buildRow(session));
   }
 
   el.sessionList.append(rows);
   el.sessionEmpty.hidden = !el.listError.hidden || shown.length > 0;
   el.sessionShowAll.hidden = !state.sessions.length || el.sessionEmpty.hidden;
-  el.sessionEmptyMessage.textContent = state.sessions.length
-    ? `No ${el.sessionFilter.selectedOptions[0].textContent.toLowerCase()} sessions.`
-    : 'No sessions yet. Add photos to the inbox on your Mac, then tap Refresh.';
+  if (!state.sessions.length) {
+    el.sessionEmptyMessage.textContent =
+      'No sessions yet. Add photos to the inbox on your Mac, then tap Refresh.';
+  } else {
+    const filterLabel = el.sessionFilter.selectedOptions[0]?.textContent || 'Filtered';
+    if (filterKey !== 'all' && needle) {
+      el.sessionEmptyMessage.textContent = `No ${filterLabel.toLowerCase()} sessions match “${needle}”.`;
+    } else if (needle) {
+      el.sessionEmptyMessage.textContent = `No sessions match “${needle}”.`;
+    } else {
+      el.sessionEmptyMessage.textContent = `No sessions match “${filterLabel}”.`;
+    }
+  }
 }
 
 function countSpan(kind, value) {
@@ -1134,47 +1241,73 @@ function cachedObjectUrl(url) {
   return entry && entry.objectUrl ? entry.objectUrl : null;
 }
 
-async function fetchPreviewObjectUrl(url, attempt = 0) {
+async function fetchPreviewObjectUrl(url, attempt = 0, { background = false } = {}) {
   const token = state.token;
   const authGen = state.authGen;
   if (!token || !url) return;
-  try {
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-      credentials: 'same-origin',
-    });
-    if (authGen !== state.authGen) return;
-    if (response.status === 401) {
-      unpair({ revoked: true, expectedToken: token });
-      return;
+  if (cachedObjectUrl(url)) return;
+  const inFlight = preloadFetches.get(url);
+  if (inFlight) {
+    if (!background) {
+      await inFlight;
+      const ready = cachedObjectUrl(url);
+      if (ready && authGen === state.authGen && el.stageImg.dataset.src === url) {
+        state.previewFailedUrl = null;
+        el.stageImg.src = ready;
+      }
     }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const objectUrl = URL.createObjectURL(await response.blob());
-    rememberObjectUrl(url, objectUrl);
-    if (el.stageImg.dataset.src === url) {
-      state.previewFailedUrl = null;
-      el.stageImg.src = objectUrl;
-    }
-  } catch {
-    if (authGen !== state.authGen) return;
-    if (attempt < 1) return fetchPreviewObjectUrl(url, attempt + 1);
-    if (el.stageImg.dataset.src === url) {
-      state.previewFailedUrl = url;
-      setStageMessage('Preview unavailable.');
-    }
+    return;
   }
+  const job = (async () => {
+    try {
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'same-origin',
+      });
+      if (authGen !== state.authGen) return;
+      if (response.status === 401) {
+        unpair({ revoked: true, expectedToken: token });
+        return;
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const objectUrl = URL.createObjectURL(await response.blob());
+      const decoded = new Image();
+      decoded.decoding = 'async';
+      decoded.src = objectUrl;
+      if (decoded.decode) decoded.decode().catch(() => {});
+      rememberObjectUrl(url, objectUrl, decoded);
+      if (el.stageImg.dataset.src === url) {
+        state.previewFailedUrl = null;
+        el.stageImg.src = objectUrl;
+      }
+    } catch {
+      if (authGen !== state.authGen) return;
+      if (!background && attempt < 1) {
+        preloadFetches.delete(url);
+        return fetchPreviewObjectUrl(url, attempt + 1);
+      }
+      if (!background && el.stageImg.dataset.src === url) {
+        state.previewFailedUrl = url;
+        setStageMessage('Preview unavailable.');
+      }
+    } finally {
+      if (preloadFetches.get(url) === job) preloadFetches.delete(url);
+    }
+  })();
+  preloadFetches.set(url, job);
+  return job;
 }
 
-function rememberObjectUrl(url, objectUrl) {
+function rememberObjectUrl(url, objectUrl, image = null) {
   const entry = preloads.get(url) || {};
-  if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
-  preloads.set(url, { ...entry, objectUrl });
+  if (entry.objectUrl && entry.objectUrl !== objectUrl) URL.revokeObjectURL(entry.objectUrl);
+  preloads.set(url, { ...entry, objectUrl, ...(image ? { image } : {}) });
   trimPreloads();
 }
 
 /** The preload map is the cap for both preloaded images and page-fetched blobs. */
 function trimPreloads() {
-  while (preloads.size > 12) {
+  while (preloads.size > 16) {
     const url = preloads.keys().next().value;
     const entry = preloads.get(url);
     if (url === el.stageImg.dataset.src && preloads.size > 1) {
@@ -1527,19 +1660,25 @@ function preloadAround(list) {
   if (index < 0) return;
 
   const controlled = Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);
-  for (const offset of [1, 2, 3, -1]) {
+  const offsets = controlled ? [1, 2, 3, -1, -2] : [1, 2, -1];
+  for (const offset of offsets) {
     const photo = list[index + offset];
     if (!photo || !photo.preview) continue;
     const url = photo.preview;
     const entry = preloads.get(url);
-    if (entry && (entry.image || entry.objectUrl)) continue;
-    // Without a worker an <img> would get a 401; the active photo's fetch()
-    // path fills the cache instead.
-    const src = (entry && entry.objectUrl) || (controlled ? url : null);
-    if (!src) continue;
+    if (entry && (entry.image || entry.objectUrl)) {
+      // Refresh LRU position so nearby photos stay hot while stepping.
+      preloads.delete(url);
+      preloads.set(url, entry);
+      continue;
+    }
+    if (!controlled) {
+      fetchPreviewObjectUrl(url, 0, { background: true });
+      continue;
+    }
     const image = new Image();
     image.decoding = 'async';
-    image.src = src;
+    image.src = url;
     if (image.decode) image.decode().catch(() => {});
     preloads.set(url, { image });
   }

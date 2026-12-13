@@ -24,19 +24,40 @@ struct Stage: View {
     @State private var editing: Frame?
 
     private var frame: Frame? { round.current.map(studio.live) }
-    private var ready: Bool { current != nil && loaded == frame && !exiting }
+    private var resolvedCurrent: (source: UIImage, display: UIImage)? {
+        guard let frame else { return nil }
+        if let current, loaded == frame { return (source ?? current, current) }
+        return PreviewCache.shared.cachedPair(for: frame)
+    }
+    private var ready: Bool { resolvedCurrent != nil && !exiting }
     private var compact: Bool { height == .compact }
     private var progress: Double { round.frames.isEmpty ? 0 : Double(round.cursor) / Double(round.frames.count) }
+    private var nextDisplay: UIImage? {
+        guard round.frames.indices.contains(round.cursor + 1) else { return nil }
+        let following = studio.live(round.frames[round.cursor + 1])
+        if let next, next.0 == following { return next.1 }
+        return PreviewCache.shared.cachedPair(for: following)?.display
+    }
 
     var body: some View {
         if let frame {
+            let shown = resolvedCurrent
+            let compareNext = nextDisplay
             VStack(spacing: compact ? 6 : 16) {
-                header
+                StageHeader(
+                    cursor: round.cursor,
+                    total: round.frames.count,
+                    canCompare: compareNext != nil && ready,
+                    canUndo: round.cursor > 0 && !exiting,
+                    onStop: { studio.round = nil },
+                    onCompare: { comparing = true },
+                    onUndo: { studio.undo() }
+                )
                 if compact {
-                    HStack { viewport(frame); controls.frame(width: 230) }
+                    HStack { viewport(frame, shown: shown); controls(for: frame).frame(width: 230) }
                 } else {
-                    viewport(frame)
-                    controls
+                    viewport(frame, shown: shown)
+                    controls(for: frame)
                 }
             }
             .padding(.horizontal, 14).padding(.bottom, compact ? 0 : 14)
@@ -50,11 +71,14 @@ struct Stage: View {
             .environment(\.colorScheme, .dark)
             .task(id: Load(frame: frame, retry: retry)) { await load(frame) }
             .fullScreenCover(isPresented: $comparing) {
-                if let current, let next { Compare(current: current, next: next.1) }
-                else { Button("Back to round") { comparing = false } }
+                if let currentImage = shown?.display, let nextImage = compareNext {
+                    Compare(current: currentImage, next: nextImage)
+                } else {
+                    Button("Back to round") { comparing = false }
+                }
             }
             .fullScreenCover(item: $editing) { photo in
-                if let source { Adjust(frame: photo, image: source).environment(studio) }
+                if let editSource = shown?.source { Adjust(frame: photo, image: editSource).environment(studio) }
             }
             .disabled(saving)
             .overlay { if saving { ProgressView("Saving copy…").padding().background(.regularMaterial, in: Capsule()) } }
@@ -84,62 +108,60 @@ struct Stage: View {
         failed = false
         showOriginal = false
         do {
-            let original: UIImage
-            let image: UIImage
+            let pair: (source: UIImage, display: UIImage)
             if let next, next.0 == frame {
-                original = next.2
-                image = next.1
+                pair = (next.2, next.1)
+            } else if let cached = PreviewCache.shared.cachedPair(for: frame) {
+                pair = cached
+            } else if let source, loaded?.id == frame.id, loaded?.remote?.preview == frame.remote?.preview {
+                let rendered = await PreviewCache.shared.display(for: frame, source: source, small: false)
+                pair = (source, rendered)
             } else {
-                if let source, loaded?.id == frame.id, loaded?.remote?.preview == frame.remote?.preview {
-                    original = source
-                } else {
-                    original = try await Preview.source(frame, server: studio.server, small: false)
-                }
-                image = await Preview.display(original, edits: frame.edits)
+                pair = try await Preview.loadPair(frame, server: studio.server)
             }
             try Task.checkCancellation()
-            next = nil
             loaded = frame
-            source = original
-            current = image
-            if round.frames.indices.contains(round.cursor + 1) {
-                let following = studio.live(round.frames[round.cursor + 1])
-                if let raw = try? await Preview.source(following, server: studio.server, small: false) {
-                    let preview = await Preview.display(raw, edits: following.edits)
-                    if !Task.isCancelled { next = (following, preview, raw) }
-                }
-            }
+            source = pair.source
+            current = pair.display
+            await prefetchAhead()
         } catch {
             if !Task.isCancelled { failed = true }
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 16) {
-            CircleButton(title: "Stop round", icon: "xmark") { studio.round = nil }
-            VStack(spacing: 8) {
-                Text("\(round.cursor + 1) of \(round.frames.count)").font(.subheadline.bold()).monospacedDigit()
-                HStack(spacing: 3) {
-                    ForEach(round.frames.indices, id: \.self) { i in
-                        Capsule().fill(i < round.cursor ? Color.keepMark : i == round.cursor ? Color.warmStep : .white.opacity(0.18))
-                            .frame(height: 4)
-                    }
+    private func prefetchAhead() async {
+        let upcoming: [Frame] = (1...3).compactMap { offset in
+            let idx = round.cursor + offset
+            guard round.frames.indices.contains(idx) else { return nil }
+            return studio.live(round.frames[idx])
+        }
+        guard let first = upcoming.first else {
+            next = nil
+            return
+        }
+        let server = studio.server
+        if let cached = PreviewCache.shared.cachedPair(for: first) {
+            next = (first, cached.display, cached.source)
+        } else if let pair = try? await Preview.loadPair(first, server: server, priority: .utility),
+                  !Task.isCancelled {
+            next = (first, pair.display, pair.source)
+        }
+        guard !Task.isCancelled, upcoming.count > 1 else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for frame in upcoming.dropFirst() {
+                if PreviewCache.shared.cachedPair(for: frame) != nil { continue }
+                group.addTask(priority: .utility) {
+                    _ = try? await Preview.loadPair(frame, server: server, priority: .utility)
                 }
             }
-            if round.cursor + 1 < round.frames.count {
-                CircleButton(title: "Compare with next photo", icon: "rectangle.split.2x1") { comparing = true }
-                    .disabled(next == nil || !ready).opacity(next == nil || !ready ? 0.35 : 1)
-            }
-            CircleButton(title: "Undo last choice", icon: "arrow.uturn.backward") { studio.undo() }
-                .disabled(round.cursor == 0 || exiting).opacity(round.cursor == 0 ? 0.35 : 1)
         }
     }
 
-    private func viewport(_ frame: Frame) -> some View {
+    private func viewport(_ frame: Frame, shown: (source: UIImage, display: UIImage)?) -> some View {
         GeometryReader { geo in
             ZStack {
-                if let current, loaded == frame {
-                    Image(uiImage: showOriginal ? (source ?? current) : current).resizable().scaledToFit()
+                if let shown {
+                    Image(uiImage: showOriginal ? shown.source : shown.display).resizable().scaledToFit()
                         .scaleEffect(zoom).offset(pan)
                         .accessibilityLabel(frame.caption)
                         .rotationEffect(.degrees(reduceMotion ? 0 : offset / 30)).offset(x: offset)
@@ -190,18 +212,17 @@ struct Stage: View {
         zoom = 1; baseZoom = 1; pan = .zero; basePan = .zero
     }
 
-    private var controls: some View {
+    private func controls(for frame: Frame) -> some View {
         VStack(spacing: compact ? 6 : 12) {
-            if let frame {
-                VStack(spacing: 5) {
-                    Text(frame.caption).font(.subheadline.weight(.medium)).lineLimit(2).multilineTextAlignment(.center)
-                    if frame.remote != nil {
-                        Text(studio.syncMessage ?? (studio.pending > 0 ? "\(studio.pending) pending" : "Synced"))
-                            .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
-                    }
-                    if studio.mark(of: frame) != .fresh {
-                        Text(round.isRemote ? studio.mark(of: frame).serverName : studio.mark(of: frame).rawValue).font(.caption.bold()).foregroundStyle(Color.keepMark)
-                    }
+            VStack(spacing: 5) {
+                Text(frame.caption).font(.subheadline.weight(.medium)).lineLimit(2).multilineTextAlignment(.center)
+                if frame.remote != nil {
+                    Text(studio.syncMessage ?? (studio.pending > 0 ? "\(studio.pending) pending" : "Synced"))
+                        .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
+                }
+                let mark = studio.mark(of: frame)
+                if mark != .fresh {
+                    Text(round.isRemote ? mark.serverName : mark.rawValue).font(.caption.bold()).foregroundStyle(Color.keepMark)
                 }
             }
             HStack(spacing: compact ? 8 : 24) {
@@ -209,7 +230,7 @@ struct Stage: View {
                 choice(.later, round.isRemote ? "Skip" : "Later", "arrow.right", .white.opacity(0.85))
                 choice(.keep, "Keep", "checkmark", .keepMark)
             }
-            if let frame, studio.canEdit {
+            if studio.canEdit {
                 HStack(spacing: 2) {
                     Button { editing = frame } label: {
                         Label("Crop & tilt", systemImage: "crop")
@@ -283,14 +304,55 @@ struct Stage: View {
 
     private func commit(_ mark: Mark) {
         guard !exiting, mark == .later || ready && studio.canEdit else { offset = 0; return }
+        if reduceMotion || mark == .later {
+            offset = 0
+            studio.choose(mark)
+            return
+        }
         exiting = true
         let cursor = round.cursor
-        withAnimation(.easeOut(duration: reduceMotion ? 0 : 0.16), completionCriteria: .logicallyComplete) {
-            offset = reduceMotion || mark == .later ? 0 : mark == .keep ? 1300 : -1300
+        withAnimation(.easeOut(duration: 0.12), completionCriteria: .logicallyComplete) {
+            offset = mark == .keep ? 1300 : -1300
         } completion: {
             if studio.round?.id == round.id, studio.round?.cursor == cursor { studio.choose(mark) }
             offset = 0
             exiting = false
+        }
+    }
+}
+
+private struct StageHeader: View, Equatable {
+    let cursor: Int
+    let total: Int
+    let canCompare: Bool
+    let canUndo: Bool
+    let onStop: () -> Void
+    let onCompare: () -> Void
+    let onUndo: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.cursor == rhs.cursor && lhs.total == rhs.total &&
+        lhs.canCompare == rhs.canCompare && lhs.canUndo == rhs.canUndo
+    }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            CircleButton(title: "Stop round", icon: "xmark", action: onStop)
+            VStack(spacing: 8) {
+                Text("\(cursor + 1) of \(total)").font(.subheadline.bold()).monospacedDigit()
+                HStack(spacing: 3) {
+                    ForEach(0..<total, id: \.self) { i in
+                        Capsule().fill(i < cursor ? Color.keepMark : i == cursor ? Color.warmStep : .white.opacity(0.18))
+                            .frame(height: 4)
+                    }
+                }
+            }
+            if cursor + 1 < total {
+                CircleButton(title: "Compare with next photo", icon: "rectangle.split.2x1", action: onCompare)
+                    .disabled(!canCompare).opacity(canCompare ? 1 : 0.35)
+            }
+            CircleButton(title: "Undo last choice", icon: "arrow.uturn.backward", action: onUndo)
+                .disabled(!canUndo).opacity(cursor == 0 ? 0.35 : 1)
         }
     }
 }
@@ -326,7 +388,7 @@ struct Finish: View {
                          "Nothing was deleted. You can change these anytime.")
                 }
                 Primary(label: round.isSample ? "Back to Picnick" : "Done", icon: "checkmark") { studio.round = nil }
-                if !round.isSample && !round.isRemote && !studio.setAside.isEmpty {
+                if !round.isSample && !round.isRemote && studio.hasSetAside {
                     Button { studio.round = nil; studio.panel = .review } label: {
                         Text("Review set aside").font(.headline).frame(minHeight: 44)
                     }

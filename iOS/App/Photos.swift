@@ -28,46 +28,50 @@ enum Photos {
     }
 
     static func inventory() async -> ([Frame], [Album]) {
-        let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        let result = PHAsset.fetchAssets(with: .image, options: options)
-        var frames: [Frame] = []
-        frames.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in
-            var kinds: Set<Kind> = []
-            let types = asset.mediaSubtypes
-            if types.contains(.photoScreenshot) { kinds.insert(.screenshot) }
-            if types.contains(.photoLive) { kinds.insert(.live) }
-            if types.contains(.photoPanorama) { kinds.insert(.panorama) }
-            if types.contains(.photoDepthEffect) { kinds.insert(.depth) }
-            if types.contains(.photoHDR) { kinds.insert(.hdr) }
-            if let date = asset.creationDate, let previous = frames.last?.date,
-               previous.timeIntervalSince(date) <= 5 {
-                frames[frames.count - 1].kinds.insert(.fast)
-                kinds.insert(.fast)
-            }
-            frames.append(Frame(id: asset.localIdentifier, date: asset.creationDate,
-                                width: asset.pixelWidth, height: asset.pixelHeight,
-                                favorite: asset.isFavorite, located: asset.location != nil, kinds: kinds))
-        }
-        var albums: [Album] = []
-        PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
-            .enumerateObjects { collection, _, _ in
-                if let title = collection.localizedTitle {
-                    albums.append(Album(id: collection.localIdentifier, name: title, editable: collection.canPerform(.addContent)))
+        await Task.detached(priority: .userInitiated) {
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let result = PHAsset.fetchAssets(with: .image, options: options)
+            var frames: [Frame] = []
+            frames.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in
+                var kinds: Set<Kind> = []
+                let types = asset.mediaSubtypes
+                if types.contains(.photoScreenshot) { kinds.insert(.screenshot) }
+                if types.contains(.photoLive) { kinds.insert(.live) }
+                if types.contains(.photoPanorama) { kinds.insert(.panorama) }
+                if types.contains(.photoDepthEffect) { kinds.insert(.depth) }
+                if types.contains(.photoHDR) { kinds.insert(.hdr) }
+                if let date = asset.creationDate, let previous = frames.last?.date,
+                   previous.timeIntervalSince(date) <= 5 {
+                    frames[frames.count - 1].kinds.insert(.fast)
+                    kinds.insert(.fast)
                 }
+                frames.append(Frame(id: asset.localIdentifier, date: asset.creationDate,
+                                    width: asset.pixelWidth, height: asset.pixelHeight,
+                                    favorite: asset.isFavorite, located: asset.location != nil, kinds: kinds))
             }
-        return (frames, albums.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+            var albums: [Album] = []
+            PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+                .enumerateObjects { collection, _, _ in
+                    if let title = collection.localizedTitle {
+                        albums.append(Album(id: collection.localIdentifier, name: title, editable: collection.canPerform(.addContent)))
+                    }
+                }
+            return (frames, albums.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+        }.value
     }
 
     static func members(of id: String) async -> Set<String> {
-        guard let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil)
-            .firstObject else { return [] }
-        var members: Set<String> = []
-        PHAsset.fetchAssets(in: album, options: nil).enumerateObjects { asset, _, _ in
-            members.insert(asset.localIdentifier)
-        }
-        return members
+        await Task.detached(priority: .userInitiated) {
+            guard let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil)
+                .firstObject else { return Set<String>() }
+            var members: Set<String> = []
+            PHAsset.fetchAssets(in: album, options: nil).enumerateObjects { asset, _, _ in
+                members.insert(asset.localIdentifier)
+            }
+            return members
+        }.value
     }
 
     static func add(_ ids: Set<String>, to album: Album?, newName: String) async throws {
@@ -135,7 +139,11 @@ enum Photos {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .highQualityFormat
-        options.resizeMode = edge == nil ? .none : .exact
+        if let edge {
+            options.resizeMode = edge <= 400 ? .fast : .exact
+        } else {
+            options.resizeMode = .none
+        }
         let target = edge.map { previewSize(width: asset.pixelWidth, height: asset.pixelHeight, edge: $0) }
             ?? PHImageManagerMaximumSize
         let stream = AsyncThrowingStream<UIImage, Error> { continuation in
@@ -153,13 +161,191 @@ enum Photos {
     }
 }
 
+/// Thread-safe, bounded memory cache of display-ready previews and thumbnails with
+/// in-flight request deduplication so prefetch work is reused seamlessly on step.
+final class PreviewCache: @unchecked Sendable {
+    static let shared = PreviewCache()
+
+    private let fullSources = NSCache<NSString, UIImage>()
+    private let fullDisplays = NSCache<NSString, UIImage>()
+    private let thumbs = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+    private var inFlightSources: [String: Task<UIImage, Error>] = [:]
+    private var inFlightDisplays: [String: Task<UIImage, Never>] = [:]
+    private var generation = 0
+
+    init() {
+        fullSources.countLimit = 20
+        fullSources.totalCostLimit = 96 * 1024 * 1024
+        fullDisplays.countLimit = 20
+        fullDisplays.totalCostLimit = 96 * 1024 * 1024
+        thumbs.countLimit = 240
+        thumbs.totalCostLimit = 28 * 1024 * 1024
+    }
+
+    static func sourceKey(for frame: Frame, small: Bool) -> String {
+        "\(small ? "t" : "f")|\(frame.id)|\(frame.remote?.preview ?? "")|\(frame.sample ?? -1)"
+    }
+
+    static func displayKey(for frame: Frame, small: Bool) -> String {
+        let base = sourceKey(for: frame, small: small)
+        if frame.edits.isEmpty { return base }
+        let crop = frame.edits.crop.map {
+            String(format: "%.5f,%.5f,%.5f,%.5f", $0.x, $0.y, $0.w, $0.h)
+        } ?? "-"
+        return "\(base)|r\(frame.edits.rotation)|t\(frame.edits.tilt)|c\(crop)"
+    }
+
+    private static func imageCost(_ image: UIImage) -> Int {
+        if let cg = image.cgImage { return cg.bytesPerRow * cg.height }
+        let px = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)
+        return max(1, px * 4)
+    }
+
+    func cachedSource(for frame: Frame, small: Bool) -> UIImage? {
+        let key = Self.sourceKey(for: frame, small: small) as NSString
+        return (small ? thumbs : fullSources).object(forKey: key)
+    }
+
+    func cachedDisplay(for frame: Frame, small: Bool) -> UIImage? {
+        let key = Self.displayKey(for: frame, small: small) as NSString
+        if small { return thumbs.object(forKey: key) }
+        return fullDisplays.object(forKey: key)
+    }
+
+    func cachedPair(for frame: Frame) -> (source: UIImage, display: UIImage)? {
+        guard let source = cachedSource(for: frame, small: false) else { return nil }
+        if frame.edits.isEmpty { return (source, source) }
+        guard let display = cachedDisplay(for: frame, small: false) else { return nil }
+        return (source, display)
+    }
+
+    func storeSource(_ image: UIImage, for frame: Frame, small: Bool, generation expected: Int) {
+        lock.lock()
+        let valid = expected == generation
+        lock.unlock()
+        guard valid else { return }
+        let key = Self.sourceKey(for: frame, small: small) as NSString
+        let cost = Self.imageCost(image)
+        if small {
+            thumbs.setObject(image, forKey: key, cost: cost)
+        } else {
+            fullSources.setObject(image, forKey: key, cost: cost)
+            if frame.edits.isEmpty {
+                fullDisplays.setObject(image, forKey: key, cost: cost)
+            }
+        }
+    }
+
+    func storeDisplay(_ image: UIImage, for frame: Frame, small: Bool, generation expected: Int) {
+        lock.lock()
+        let valid = expected == generation
+        lock.unlock()
+        guard valid else { return }
+        let key = Self.displayKey(for: frame, small: small) as NSString
+        let cost = Self.imageCost(image)
+        if small {
+            thumbs.setObject(image, forKey: key, cost: cost)
+        } else {
+            fullDisplays.setObject(image, forKey: key, cost: cost)
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        generation &+= 1
+        let sources = inFlightSources.values
+        let displays = inFlightDisplays.values
+        inFlightSources.removeAll()
+        inFlightDisplays.removeAll()
+        lock.unlock()
+        sources.forEach { $0.cancel() }
+        displays.forEach { $0.cancel() }
+        fullSources.removeAllObjects()
+        fullDisplays.removeAllObjects()
+        thumbs.removeAllObjects()
+    }
+
+    func source(_ frame: Frame, server: Server?, small: Bool, priority: TaskPriority = .userInitiated) async throws -> UIImage {
+        if let hit = cachedSource(for: frame, small: small) { return hit }
+        let key = Self.sourceKey(for: frame, small: small)
+
+        let task: Task<UIImage, Error>
+        lock.lock()
+        let gen = generation
+        if let existing = inFlightSources[key] {
+            task = existing
+        } else {
+            let created = Task.detached(priority: priority) {
+                let raw = try await Preview.fetchSource(frame, server: server, small: small)
+                let ready = raw.preparingForDisplay() ?? raw
+                self.storeSource(ready, for: frame, small: small, generation: gen)
+                return ready
+            }
+            inFlightSources[key] = created
+            task = created
+        }
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            if inFlightSources[key] == task { inFlightSources.removeValue(forKey: key) }
+            lock.unlock()
+        }
+        return try await task.value
+    }
+
+    func display(for frame: Frame, source: UIImage, small: Bool, priority: TaskPriority = .userInitiated) async -> UIImage {
+        if frame.edits.isEmpty { return source }
+        if let hit = cachedDisplay(for: frame, small: small) { return hit }
+        let key = Self.displayKey(for: frame, small: small)
+
+        let task: Task<UIImage, Never>
+        lock.lock()
+        let gen = generation
+        if let existing = inFlightDisplays[key] {
+            task = existing
+        } else {
+            let edits = frame.edits
+            let created = Task.detached(priority: priority) {
+                let rendered = Preview.render(source, edits: edits)
+                let ready = rendered.preparingForDisplay() ?? rendered
+                self.storeDisplay(ready, for: frame, small: small, generation: gen)
+                return ready
+            }
+            inFlightDisplays[key] = created
+            task = created
+        }
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            if inFlightDisplays[key] == task { inFlightDisplays.removeValue(forKey: key) }
+            lock.unlock()
+        }
+        return await task.value
+    }
+}
+
 enum Preview {
-    static func load(_ frame: Frame, server: Server?, small: Bool) async throws -> UIImage {
-        let original = try await source(frame, server: server, small: small)
-        return render(original, edits: frame.edits)
+    static func load(_ frame: Frame, server: Server?, small: Bool, priority: TaskPriority = .userInitiated) async throws -> UIImage {
+        if let hit = PreviewCache.shared.cachedDisplay(for: frame, small: small) { return hit }
+        let original = try await PreviewCache.shared.source(frame, server: server, small: small, priority: priority)
+        return await PreviewCache.shared.display(for: frame, source: original, small: small, priority: priority)
+    }
+
+    static func loadPair(_ frame: Frame, server: Server?, priority: TaskPriority = .userInitiated) async throws -> (source: UIImage, display: UIImage) {
+        if let hit = PreviewCache.shared.cachedPair(for: frame) { return hit }
+        let original = try await PreviewCache.shared.source(frame, server: server, small: false, priority: priority)
+        let shown = await PreviewCache.shared.display(for: frame, source: original, small: false, priority: priority)
+        return (original, shown)
     }
 
     static func source(_ frame: Frame, server: Server?, small: Bool) async throws -> UIImage {
+        try await PreviewCache.shared.source(frame, server: server, small: small)
+    }
+
+    fileprivate static func fetchSource(_ frame: Frame, server: Server?, small: Bool) async throws -> UIImage {
         if let n = frame.sample {
             guard let image = UIImage(named: Frame.samples[n].0) else {
                 throw CullError.message("Sample unavailable.")
@@ -176,7 +362,11 @@ enum Preview {
     }
 
     static func display(_ image: UIImage, edits: PhotoEdits) async -> UIImage {
-        render(image, edits: edits)
+        if edits.isEmpty { return image }
+        return await Task.detached(priority: .userInitiated) {
+            let rendered = render(image, edits: edits)
+            return rendered.preparingForDisplay() ?? rendered
+        }.value
     }
 
     static func render(_ image: UIImage, edits: PhotoEdits) -> UIImage {

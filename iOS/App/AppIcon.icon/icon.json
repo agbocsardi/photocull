@@ -4,7 +4,7 @@
     "layers": [{
       "image-name": "Iris.svg",
       "name": "CompassAperture",
-      "position": { "scale": 1.0, "translation-in-points": [0,0] }
+      "position": { "scale": 0.94, "translation-in-points": [0, 14] }
     }],
     "name": "Aperture"
   }],

@@ -54,9 +54,10 @@
       <span class="head-actions">
         <select id="session-filter" class="mini-btn" aria-label="Filter sessions">
           <option value="all">All</option>
+          <option value="active">Active</option>
           <option value="unstarted">Unstarted</option>
-          <option value="started">Started</option>
-          <option value="finished">Finished</option>
+          <option value="started">In progress</option>
+          <option value="finished">Done</option>
         </select>
         <select id="session-sort" class="mini-btn" aria-label="Sort sessions">
           <option value="newest">Newest</option>
@@ -64,8 +65,17 @@
           <option value="undecided">Most undecided</option>
           <option value="largest">Largest</option>
         </select>
+        <button id="session-group" class="mini-btn" type="button" aria-pressed="false">Group</button>
         <button id="refresh" class="mini-btn" type="button">Refresh</button>
       </span>
+    </div>
+    <div class="head-line search-row">
+      <div class="search-field">
+        <input id="session-search" type="search" placeholder="Search date or folder"
+               autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+               aria-label="Search sessions">
+        <button id="session-search-clear" class="search-clear" type="button" aria-label="Clear search" hidden>✕</button>
+      </div>
     </div>
   </header>
   <div id="session-scroll" class="scroll">
@@ -126,7 +136,7 @@
     <div id="frame" class="frame">
       <div id="viewport" class="viewport" hidden>
         <div id="canvas" class="canvas">
-          <img id="stage-img" alt="" draggable="false" hidden>
+          <img id="stage-img" alt="" decoding="async" draggable="false" hidden>
           <div id="crop-layer" class="crop-layer" hidden>
             <svg id="crop-svg" class="crop-svg" aria-hidden="true">
               <path id="crop-mask" class="crop-mask" d=""></path>

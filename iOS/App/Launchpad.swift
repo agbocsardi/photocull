@@ -7,15 +7,47 @@ struct Launchpad: View {
     @State private var review: SessionDetail?
     @AppStorage("roundSize") private var size = 10
 
-    private var fresh: [Frame] {
-        if let detail = studio.detail { return detail.photos.filter { $0.decision == .undecided }.map(\.frame) }
+    private struct Summary {
+        var availableCount = 0
+        var kinds: Set<Kind> = []
+        var hasDates = false
+        var hasMemories = false
+    }
+
+    private func summarize(remote: Bool) -> Summary {
+        var summary = Summary()
+        if let detail = studio.detail, remote {
+            for photo in detail.photos where photo.decision == .undecided {
+                summary.availableCount += 1
+                if photo.hasRaw || photo.rawName != nil { summary.kinds.insert(.raw) }
+                if photo.rotation != 0 || photo.tilt != 0 || photo.crop != nil { summary.kinds.insert(.edited) }
+            }
+            return summary
+        }
         let marks = studio.notes.marks
-        return studio.frames.filter { marks[$0.id] == nil && !$0.favorite }
+        let calendar = Calendar.current
+        let now = Date()
+        let thisMonth = calendar.component(.month, from: now)
+        let thisYear = calendar.component(.year, from: now)
+        for frame in studio.frames {
+            guard marks[frame.id] == nil && !frame.favorite else { continue }
+            summary.availableCount += 1
+            if !frame.kinds.isEmpty { summary.kinds.formUnion(frame.kinds) }
+            if let date = frame.date {
+                summary.hasDates = true
+                if !summary.hasMemories,
+                   calendar.component(.month, from: date) == thisMonth,
+                   calendar.component(.year, from: date) < thisYear {
+                    summary.hasMemories = true
+                }
+            }
+        }
+        return summary
     }
 
     var body: some View {
         let remote = studio.isRemote
-        let available = fresh
+        let summary = summarize(remote: remote)
         HStack {
             CircleButton(title: "Back", icon: "chevron.left") {
                 if remote { Task { await studio.list() } } else { studio.goHome() }
@@ -33,13 +65,13 @@ struct Launchpad: View {
                 Label("The host is repairing or finalizing this session. Browse only.", systemImage: "lock")
                     .font(.subheadline)
             }
-            if available.isEmpty {
+            if summary.availableCount == 0 {
                 Clearing(title: "All caught\nup.", dusk: true)
                 Text(remote ? "No undecided photos left." :
                      "No new photos match these filters.")
                     .foregroundStyle(Color.dim)
             } else {
-                let count = min(size, available.count)
+                let count = min(size, summary.availableCount)
                 VStack(spacing: 14) {
                     Clearing(title: count == 1 ? "1 photo\nto sort." : "\(count) photos\nto sort.") {
                         studio.quick("Quick round", count: size)
@@ -59,31 +91,30 @@ struct Launchpad: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 Text("Pick a theme").font(.system(.title2, design: .serif, weight: .semibold)).tracking(-0.5)
-                let kinds = Set(available.flatMap(\.kinds))
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: typeSize >= .xxLarge ? 1 : 2), spacing: 10) {
                     Tile(title: "Custom round", icon: "slider.horizontal.3", color: .pine) { studio.filters() }
-                    if !available.isEmpty {
+                    if summary.availableCount > 0 {
                         Tile(title: "Surprise me", icon: "shuffle", color: .pine) {
                             studio.quick("Surprise me", count: size, order: .mix)
                         }
                     }
-                    if !remote && available.contains(where: { $0.date != nil }) {
+                    if !remote && summary.hasDates {
                         Tile(title: "One random day", icon: "calendar", color: .ember) {
                             studio.quick("One random day", count: size, period: .oneDay)
                         }
                     }
-                    if !remote && !studio.later.isEmpty {
+                    if !remote && studio.hasLater {
                         Tile(title: "Saved for later", icon: "bookmark", color: .pine) {
                             studio.quick("Saved for later", count: size, mark: .later, order: .mix)
                         }
                     }
-                    if !remote && !Recipe(period: .memories).select(available, marks: [:]).isEmpty {
+                    if !remote && summary.hasMemories {
                         Tile(title: "Time capsule", icon: "clock.arrow.circlepath", color: .ember) {
                             studio.quick("Time capsule", count: size, order: .mix, period: .memories)
                         }
                     }
                     ForEach(remote ? Kind.server : [.screenshot, .fast, .live, .depth, .panorama], id: \.self) { kind in
-                        if kinds.contains(kind) {
+                        if summary.kinds.contains(kind) {
                             Tile(title: kind == .fast ? "Close together" : kind.rawValue, icon: kind.icon, color: .pine) {
                                 studio.quick(kind.rawValue, count: size, kind: kind)
                             }
@@ -92,7 +123,7 @@ struct Launchpad: View {
                 }
             }
             if !remote {
-                if !studio.kept.isEmpty {
+                if studio.hasKept {
                     Row(title: "Keepers", tip: "View picks or add to an album", icon: "checkmark.circle") { studio.panel = .keepers }
                 }
                 Row(title: "Set aside", tip: "Review before deleting", icon: "tray", tint: .ember) { studio.panel = .review }

@@ -904,6 +904,54 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
   padding-inline: max(16px, (100% - 44rem) / 2);
 }
 .sessions .session-list { gap: 12px; }
+.sessions .search-row { margin-top: 10px; padding-bottom: 12px; }
+.sessions .search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+.sessions .search-field input {
+  width: 100%;
+  min-height: 40px;
+  padding: 0 38px 0 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--ink-1);
+  color: var(--text);
+  font: 16px var(--font);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.sessions .search-field input::placeholder { color: var(--text-3); opacity: 1; }
+.sessions .search-clear {
+  position: absolute;
+  right: 4px;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  color: var(--text-3);
+  font-size: 14px;
+}
+.sessions .search-clear[hidden] { display: none; }
+.sessions #session-group[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.sessions .session-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 8px 4px 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.sessions .session-group-head:first-child { margin-top: 0; }
 .sessions .s-date { font-family: var(--font); font-variant-numeric: tabular-nums; }
 .sessions .s-counts { font-variant-numeric: tabular-nums; }
 .sessions #session-empty, .sessions #list-error {

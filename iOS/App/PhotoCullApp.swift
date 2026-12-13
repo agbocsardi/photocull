@@ -11,7 +11,10 @@ struct PhotoCullApp: App {
                 .tint(.pine)
                 .preferredColorScheme(studio.round?.current == nil ? nil : .dark)
                 .task(id: phase) {
-                    guard phase == .active else { return }
+                    guard phase == .active else {
+                        await studio.flushPersistence()
+                        return
+                    }
                     await studio.reloadLibrary()
                     while !Task.isCancelled {
                         await studio.tick()
@@ -219,6 +222,7 @@ struct Row: View {
 
 struct Welcome: View {
     @AppStorage("showHomeServer") private var showHomeServer = false
+    @AppStorage("practiceRoundTried") private var practiceRoundTried = false
     @Environment(Studio.self) private var studio
 
     var body: some View {
@@ -241,23 +245,28 @@ struct Welcome: View {
                     icon: "externaldrive.connected.to.line.below") { Task { await studio.list() } }
             }
         }
-        Button { studio.sample() } label: {
-            HStack(spacing: 19) {
-                ZStack {
-                    ForEach([2, 3, 5], id: \.self) { i in
-                        Thumbnail(frame: Frame(id: "sample-\(i)", sample: i))
-                            .frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
-                            .padding(3).background(.white, in: RoundedRectangle(cornerRadius: 7))
-                            .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
-                            .rotationEffect(.degrees(i == 2 ? -14 : i == 3 ? 5 : 12))
-                            .offset(x: i == 2 ? -13 : i == 3 ? 0 : 13)
+        if !practiceRoundTried {
+            Button {
+                practiceRoundTried = true
+                studio.sample()
+            } label: {
+                HStack(spacing: 19) {
+                    ZStack {
+                        ForEach([2, 3, 5], id: \.self) { i in
+                            Thumbnail(frame: Frame(id: "sample-\(i)", sample: i))
+                                .frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
+                                .padding(3).background(.white, in: RoundedRectangle(cornerRadius: 7))
+                                .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
+                                .rotationEffect(.degrees(i == 2 ? -14 : i == 3 ? 5 : 12))
+                                .offset(x: i == 2 ? -13 : i == 3 ? 0 : 13)
+                        }
+                    }.frame(width: 68)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Try a practice round").font(.subheadline.bold()).foregroundStyle(Color.pine)
+                        Text("\(Frame.samples.count) samples · No library access needed").font(.caption).foregroundStyle(Color.dim)
                     }
-                }.frame(width: 68)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Try a practice round").font(.subheadline.bold()).foregroundStyle(Color.pine)
-                    Text("\(Frame.samples.count) samples · No library access needed").font(.caption).foregroundStyle(Color.dim)
-                }
-            }.multilineTextAlignment(.leading).frame(maxWidth: .infinity).padding(.vertical, 10)
+                }.multilineTextAlignment(.leading).frame(maxWidth: .infinity).padding(.vertical, 10)
+            }
         }
     }
 }
@@ -266,10 +275,17 @@ struct Thumbnail: View {
     let frame: Frame
     @State private var image: UIImage?
     var body: some View {
+        let shown = image ?? PreviewCache.shared.cachedDisplay(for: frame, small: true)
         Color.ink.opacity(0.07).overlay {
-            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            if let shown { Image(uiImage: shown).resizable().scaledToFit() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
-        }.task(id: frame) { image = try? await Preview.load(frame, server: nil, small: true) }
+        }.task(id: frame) {
+            if let cached = PreviewCache.shared.cachedDisplay(for: frame, small: true) {
+                image = cached
+                return
+            }
+            image = try? await Preview.load(frame, server: nil, small: true)
+        }
     }
 }
 

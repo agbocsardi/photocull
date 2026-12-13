@@ -186,6 +186,10 @@ final class AppState: ObservableObject {
     private var openToken = 0
     /// The open session's photo rows by stem: the cached EXIF summary lives here.
     private var photoRecords: [String: PhotoRecord] = [:]
+    /// Cached `PhotoInfo` per display URL so stepping through a session avoids
+    /// repeated synchronous EXIF reads on the main thread.
+    private var exifCache: [URL: PhotoInfo] = [:]
+    private var exifPrefetchTask: Task<Void, Never>?
     /// Home Server mode: original fetches in flight (1:1 zoom, Preview), shared
     /// by every caller asking for the same photo of the same client, so a zoom
     /// burst asks once and a Preview during a zoom download still opens. Only
@@ -659,6 +663,9 @@ final class AppState: ObservableObject {
         openSessionID = nil
         openRev = 0
         photoRecords = [:]
+        exifCache.removeAll(keepingCapacity: true)
+        exifPrefetchTask?.cancel()
+        exifPrefetchTask = nil
         info = PhotoInfo()
         cropMode = false
         cropBase = nil
@@ -811,6 +818,9 @@ final class AppState: ObservableObject {
             openSessionID = nil
             openRev = 0
             photoRecords = [:]
+            exifCache.removeAll(keepingCapacity: true)
+            exifPrefetchTask?.cancel()
+            exifPrefetchTask = nil
             index = 0
             cropMode = false
             cropBase = nil
@@ -961,19 +971,67 @@ final class AppState: ObservableObject {
         let url = pair.jpg
         // A Home Server display file is a 2048 px preview: the server's EXIF
         // summary of the original is the truth when it has one.
-        if isHomeServer, let json = photoRecords[pair.stem]?.exifJSON,
-           let summary = ExifReader.info(summaryJSON: json) {
-            info = summary
+        if let cached = exifCache[url] {
+            info = cached
         } else {
-            info = ExifReader.read(url: url)
+            let resolved: PhotoInfo
+            if isHomeServer, let json = photoRecords[pair.stem]?.exifJSON,
+               let summary = ExifReader.info(summaryJSON: json) {
+                resolved = summary
+            } else {
+                resolved = ExifReader.read(url: url)
+            }
+            if exifCache.count > 512 { exifCache.removeAll(keepingCapacity: true) }
+            exifCache[url] = resolved
+            info = resolved
         }
         let target = currentMaxPixel
         imageLoader.load(url: url, maxPixel: target)
-        // Prefetch neighbours so j/k feels instant.
+        // Prefetch neighbours (+1, +2, -1) so rapid j/k and Keep/Reject bursts feel instant.
         var neighbours: [URL] = []
-        if index + 1 < pairs.count { neighbours.append(pairs[index + 1].jpg) }
-        if index - 1 >= 0 { neighbours.append(pairs[index - 1].jpg) }
+        var exifCandidates: [(url: URL, stem: String)] = []
+        for offset in [1, 2, -1] {
+            let candidate = index + offset
+            guard candidate >= 0 && candidate < pairs.count else { continue }
+            let neighbour = pairs[candidate]
+            neighbours.append(neighbour.jpg)
+            if exifCache[neighbour.jpg] == nil {
+                exifCandidates.append((neighbour.jpg, neighbour.stem))
+            }
+        }
         imageLoader.prefetch(urls: neighbours, maxPixel: target)
+        if !exifCandidates.isEmpty {
+            exifPrefetchTask?.cancel()
+            let homeServer = isHomeServer
+            let summaries: [String: String] = homeServer
+                ? Dictionary(uniqueKeysWithValues: exifCandidates.compactMap { item in
+                    photoRecords[item.stem]?.exifJSON.map { (item.stem, $0) }
+                })
+                : [:]
+            let epoch = openToken
+            exifPrefetchTask = Task.detached(priority: .utility) { [weak self] in
+                var loaded: [(URL, PhotoInfo)] = []
+                for item in exifCandidates {
+                    if Task.isCancelled { return }
+                    let info: PhotoInfo
+                    if homeServer, let json = summaries[item.stem],
+                       let summary = ExifReader.info(summaryJSON: json) {
+                        info = summary
+                    } else {
+                        info = ExifReader.read(url: item.url)
+                    }
+                    loaded.append((item.url, info))
+                }
+                guard !Task.isCancelled else { return }
+                let entries = loaded
+                await MainActor.run { [weak self] in
+                    guard let self, self.openToken == epoch else { return }
+                    for (entryURL, entryInfo) in entries {
+                        self.exifCache[entryURL] = entryInfo
+                    }
+                }
+            }
+        }
         canvas.cropRect = session?.crop(for: pair.stem) ?? .full
         // A refetch while zoomed in keeps showing the original, not the preview.
         showOriginalIfRemote()
