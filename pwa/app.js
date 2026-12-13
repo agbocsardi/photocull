@@ -1006,18 +1006,11 @@ function renderBloom() {
   el.sessionBloom.hidden = total === 0 || state.cropMode;
   if (!total || state.cropMode) return;
   const decided = photos.filter((p) => p.decision && p.decision !== 'undecided').length;
-  const p = Math.max(0, Math.min(1, decided / total));
-  const stemScale = 0.28 + 0.72 * Math.sqrt(p);
-  const buds = Math.max(0, Math.min(1, (p - 0.25) / 0.45));
-  const crown = Math.max(0, Math.min(1, (p - 0.55) / 0.45));
-  const tilt = (p * 7 - 5).toFixed(2);
-  el.sessionBloom.style.setProperty('--stem-scale', stemScale.toFixed(3));
-  el.sessionBloom.style.setProperty('--stem-opacity', (p === 0 ? 0.55 : 0.72 + 0.28 * p).toFixed(3));
-  el.sessionBloom.style.setProperty('--tilt', `${tilt}deg`);
-  el.sessionBloom.style.setProperty('--buds', buds.toFixed(3));
-  el.sessionBloom.style.setProperty('--buds-scale', (0.45 + 0.55 * buds).toFixed(3));
-  el.sessionBloom.style.setProperty('--crown', crown.toFixed(3));
-  el.sessionBloom.style.setProperty('--crown-scale', (0.35 + 0.65 * crown).toFixed(3));
+  const t = Math.max(0, Math.min(1, decided / total)) * 4;
+  for (let i = 0; i < 5; i += 1) {
+    const opacity = Math.max(0, 1 - Math.abs(t - i));
+    el.sessionBloom.style.setProperty(`--s${i + 1}`, opacity.toFixed(3));
+  }
 }
 
 /**

@@ -29,14 +29,10 @@ private enum StudioArt {
     static let clearing = load("clearing.png")
     static let lastLight = load("last-light.png")
     static let aperture = load("icon-192.png")
-    static let edelweissStem = load("edelweiss-stem.png")
-    static let edelweissBuds = load("edelweiss-buds.png")
-    static let edelweissCrown = load("edelweiss-crown.png")
+    static let edelweiss: [Image?] = (1...5).map { load("edelweiss-\($0).png") }
     #else
     static let aperture: Image? = Image(decorative: "Aperture")
-    static let edelweissStem: Image? = Image(decorative: "EdelweissStem")
-    static let edelweissBuds: Image? = Image(decorative: "EdelweissBuds")
-    static let edelweissCrown: Image? = Image(decorative: "EdelweissCrown")
+    static let edelweiss: [Image?] = (1...5).map { Image(decorative: "Edelweiss\($0)") }
     #endif
 }
 
@@ -81,33 +77,30 @@ struct PicnickAperture: View {
     }
 }
 
-/// Small Carpathian edelweiss that grows and blooms gradually with session progress (0...1).
+/// Carpathian edelweiss that grows smoothly through five pre-rendered PNG stages (sprout → full bloom).
 struct EdelweissBloom: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     let progress: Double
     var size: CGFloat = 38
 
+    static func opacity(for index: Int, progress: Double) -> Double {
+        let t = max(0, min(1, progress)) * 4.0
+        let dist = abs(t - Double(index))
+        return max(0, 1 - dist)
+    }
+
     var body: some View {
         let p = max(0, min(1, progress))
-        let stemScale = 0.28 + 0.72 * sqrt(p)
-        let buds = max(0, min(1, (p - 0.25) / 0.45))
-        let crown = max(0, min(1, (p - 0.55) / 0.45))
-        let tilt = p * 7 - 5
-
         ZStack {
-            StudioArt.edelweissStem?.resizable().scaledToFit()
-                .opacity(p == 0 ? 0.55 : 0.72 + 0.28 * p)
-            StudioArt.edelweissBuds?.resizable().scaledToFit()
-                .scaleEffect(0.45 + 0.55 * buds, anchor: UnitPoint(x: 0.5, y: 0.55))
-                .opacity(buds)
-            StudioArt.edelweissCrown?.resizable().scaledToFit()
-                .scaleEffect(0.35 + 0.65 * crown, anchor: UnitPoint(x: 0.46, y: 0.32))
-                .opacity(crown)
+            ForEach(0..<StudioArt.edelweiss.count, id: \.self) { index in
+                if let sprite = StudioArt.edelweiss[index] {
+                    sprite.resizable().scaledToFit()
+                        .opacity(Self.opacity(for: index, progress: p))
+                }
+            }
         }
         .frame(width: size, height: size * 1.125)
-        .scaleEffect(stemScale, anchor: .bottom)
-        .rotationEffect(.degrees(reduced ? 0 : tilt), anchor: .bottom)
-        .animation(reduced ? nil : .timingCurve(0.24, 0.58, 0.32, 1, duration: 0.45), value: p)
+        .animation(reduced ? nil : .easeInOut(duration: 0.42), value: p)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

@@ -870,46 +870,29 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 
 .controls-wrap { position: relative; }
 
-/* Small Carpathian edelweiss in the corner of the review chrome, blooming with session progress. */
+/* Five-stage Carpathian edelweiss in the corner of the review chrome, growing with session progress. */
 .session-bloom {
   position: absolute;
   right: max(10px, env(safe-area-inset-right));
   bottom: max(8px, env(safe-area-inset-bottom));
-  width: 30px;
-  height: 34px;
+  width: 34px;
+  height: 38px;
   pointer-events: none;
-  transform-origin: bottom center;
-  transform: scale(var(--stem-scale, 0.28)) rotate(var(--tilt, 0deg));
 }
 .session-bloom[hidden] { display: none; }
-.session-bloom > span {
+.bloom-stage {
   position: absolute;
   inset: 0;
   background: center / contain no-repeat;
+  opacity: 0;
 }
-.bloom-stem {
-  background-image: url(./icons/edelweiss-stem.png);
-  opacity: var(--stem-opacity, 0.55);
-}
-.bloom-buds {
-  background-image: url(./icons/edelweiss-buds.png);
-  transform-origin: 50% 55%;
-  transform: scale(var(--buds-scale, 0.45));
-  opacity: var(--buds, 0);
-}
-.bloom-crown {
-  background-image: url(./icons/edelweiss-crown.png);
-  transform-origin: 46% 32%;
-  transform: scale(var(--crown-scale, 0.35));
-  opacity: var(--crown, 0);
-}
-@media (prefers-reduced-motion: reduce) {
-  .session-bloom { transform: scale(var(--stem-scale, 0.28)); }
-}
+.bloom-stage.s1 { background-image: url(./icons/edelweiss-1.png); opacity: var(--s1, 1); }
+.bloom-stage.s2 { background-image: url(./icons/edelweiss-2.png); opacity: var(--s2, 0); }
+.bloom-stage.s3 { background-image: url(./icons/edelweiss-3.png); opacity: var(--s3, 0); }
+.bloom-stage.s4 { background-image: url(./icons/edelweiss-4.png); opacity: var(--s4, 0); }
+.bloom-stage.s5 { background-image: url(./icons/edelweiss-5.png); opacity: var(--s5, 0); }
 @media (prefers-reduced-motion: no-preference) {
-  .session-bloom { transition: transform 450ms cubic-bezier(.24,.58,.32,1); }
-  .bloom-stem { transition: opacity 450ms ease-out; }
-  .bloom-buds, .bloom-crown { transition: transform 450ms cubic-bezier(.24,.58,.32,1), opacity 450ms ease-out; }
+  .bloom-stage { transition: opacity 420ms ease-in-out; }
   :is(#pair-submit, #list-error-retry):active { transform: translateY(2px); }
 }
 @media (max-height: 420px) {

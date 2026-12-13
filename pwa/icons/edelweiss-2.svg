@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -102 96 108" stroke-linecap="round" stroke-linejoin="round">
-<title>Havasi gyopár · stem and leaves</title>
+<title>Havasi gyopár · stage 2 young leaves</title>
 <defs>
   <filter id="fibres" x="-14%" y="-14%" width="128%" height="128%" color-interpolation-filters="sRGB">
     <feTurbulence type="fractalNoise" baseFrequency=".26" numOctaves="3" seed="23" result="tooth"/>
@@ -9,6 +9,24 @@
     <path fill="#b5bf9e" d="M0 1C-6-4-4-13 0-21Q8-6 0 1"/>
     <path fill="#fff9df" d="M0 0C-6-7-1-17 0-21Q1-12 0 0"/>
     <path d="M0-3L0-14" stroke="#dbdcca" stroke-width="1.2"/>
+  </g>
+  <g id="bud">
+    <path fill="#95a67c" d="M-5 2Q-8-5-3-11Q0-4 0 2Z M5 2Q8-5 3-11Q0-4 0 2Z"/>
+    <path fill="#e3e4cf" d="M0 0C-5-4-4-11 0-14C4-11 5-4 0 0Z"/>
+    <path fill="#fff9df" d="M0-1C-3-5-2-10 0-13C2-10 2-5 0-1Z"/>
+    <circle cy="-3" r="1.8" fill="#d4a74e"/>
+  </g>
+  <g id="halfStar" filter="url(#fibres)">
+    <use href="#wool" transform="rotate(14) scale(.72 .82)"/>
+    <use href="#wool" transform="rotate(66) scale(.62 .65)"/>
+    <use href="#wool" transform="rotate(138) scale(.56 .6)"/>
+    <use href="#wool" transform="rotate(228) scale(.58 .62)"/>
+    <use href="#wool" transform="rotate(296) scale(.68 .78)"/>
+    <use href="#wool" transform="rotate(342) scale(.75 .86)"/>
+    <g fill="#c18d3e" stroke="#f9e3a8" stroke-width="1.4">
+      <circle cy="-2.5" r="2.6"/><circle cx="2.7" cy="1" r="2.3"/><circle cx="-2.4" cy="1.2" r="2.4"/>
+    </g>
+    <circle r="1.8" fill="#f5ce61"/>
   </g>
   <g id="gyopar" filter="url(#fibres)">
     <use href="#wool" transform="rotate(4) scale(1 1.16)"/><use href="#wool" transform="rotate(41) scale(.83 .8)"/>
@@ -22,8 +40,9 @@
   </g>
 </defs>
 <g filter="url(#fibres)">
-  <path d="M0 1Q3-25-4-65M0-21Q15-36 24-41M-1-29Q-18-41-24-46" fill="none" stroke="#758559" stroke-width="3"/>
-  <path fill="#809567" d="M-1-8Q-21-12-30-35Q-11-29-1-8M0-15Q11-33 35-30Q18-22 0-15M-2-39Q5-56 13-60Q11-44-2-39"/>
-  <path d="M-1-8L-26-31M1-15L28-29" fill="none" stroke="#c3cf9b" stroke-width="1.8"/>
+  <path d="M0 1Q2-17-2-36M0-16Q9-26 14-31M-1-21Q-11-29-15-33" fill="none" stroke="#758559" stroke-width="3"/>
+  <path fill="#809567" d="M-1-8Q-17-11-24-28Q-9-23-1-8M0-14Q9-27 26-25Q14-18 0-14M-1-28Q3-38 9-42Q7-32-1-28"/>
+  <path d="M-1-8L-20-25M0-14L21-24" fill="none" stroke="#c3cf9b" stroke-width="1.7"/>
+  <path fill="#b9c69f" d="M-2-35C-5-38-4-43-1-45C2-42 2-38-2-35Z"/>
 </g>
 </svg>

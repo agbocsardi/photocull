@@ -41,9 +41,9 @@ struct Stage: View {
             }
             .padding(.horizontal, 14).padding(.bottom, compact ? 0 : 14)
             .overlay(alignment: .bottomTrailing) {
-                EdelweissBloom(progress: progress, size: compact ? 28 : 34)
-                    .padding(.trailing, compact ? 10 : 18)
-                    .padding(.bottom, compact ? 4 : 8)
+                EdelweissBloom(progress: progress, size: compact ? 30 : 40)
+                    .padding(.trailing, compact ? 10 : 16)
+                    .padding(.bottom, compact ? 4 : 6)
             }
             .foregroundStyle(.white)
             .background(Color.mediaCanvas.ignoresSafeArea())
@@ -299,8 +299,8 @@ struct Finish: View {
                 .background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 18))
                 .shadow(color: .black.opacity(0.08), radius: 5, y: 3)
                 .background(alignment: .topTrailing) {
-                    EdelweissBloom(progress: settled ? 1 : 0.35, size: 42)
-                        .offset(x: -18, y: -44)
+                    EdelweissBloom(progress: settled ? 1 : 0.75, size: 44)
+                        .offset(x: -18, y: -46)
                 }
                 .onAppear { settled = true }
                 if round.isRemote {

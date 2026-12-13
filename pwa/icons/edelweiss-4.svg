@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -102 96 108" stroke-linecap="round" stroke-linejoin="round">
+<title>Havasi gyopár · stage 4 opening bloom</title>
+<defs>
+  <filter id="fibres" x="-14%" y="-14%" width="128%" height="128%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency=".26" numOctaves="3" seed="23" result="tooth"/>
+    <feDisplacementMap in="SourceGraphic" in2="tooth" scale="1.85" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <g id="wool">
+    <path fill="#b5bf9e" d="M0 1C-6-4-4-13 0-21Q8-6 0 1"/>
+    <path fill="#fff9df" d="M0 0C-6-7-1-17 0-21Q1-12 0 0"/>
+    <path d="M0-3L0-14" stroke="#dbdcca" stroke-width="1.2"/>
+  </g>
+  <g id="bud">
+    <path fill="#95a67c" d="M-5 2Q-8-5-3-11Q0-4 0 2Z M5 2Q8-5 3-11Q0-4 0 2Z"/>
+    <path fill="#e3e4cf" d="M0 0C-5-4-4-11 0-14C4-11 5-4 0 0Z"/>
+    <path fill="#fff9df" d="M0-1C-3-5-2-10 0-13C2-10 2-5 0-1Z"/>
+    <circle cy="-3" r="1.8" fill="#d4a74e"/>
+  </g>
+  <g id="halfStar" filter="url(#fibres)">
+    <use href="#wool" transform="rotate(14) scale(.72 .82)"/>
+    <use href="#wool" transform="rotate(66) scale(.62 .65)"/>
+    <use href="#wool" transform="rotate(138) scale(.56 .6)"/>
+    <use href="#wool" transform="rotate(228) scale(.58 .62)"/>
+    <use href="#wool" transform="rotate(296) scale(.68 .78)"/>
+    <use href="#wool" transform="rotate(342) scale(.75 .86)"/>
+    <g fill="#c18d3e" stroke="#f9e3a8" stroke-width="1.4">
+      <circle cy="-2.5" r="2.6"/><circle cx="2.7" cy="1" r="2.3"/><circle cx="-2.4" cy="1.2" r="2.4"/>
+    </g>
+    <circle r="1.8" fill="#f5ce61"/>
+  </g>
+  <g id="gyopar" filter="url(#fibres)">
+    <use href="#wool" transform="rotate(4) scale(1 1.16)"/><use href="#wool" transform="rotate(41) scale(.83 .8)"/>
+    <use href="#wool" transform="rotate(78) scale(1.05 1.03)"/><use href="#wool" transform="rotate(123) scale(.89 .88)"/>
+    <use href="#wool" transform="rotate(159) scale(1 1.2)"/><use href="#wool" transform="rotate(207) scale(1.2 .78)"/>
+    <use href="#wool" transform="rotate(253) scale(1 1.02)"/><use href="#wool" transform="rotate(295) scale(1.08 1.15)"/>
+    <use href="#wool" transform="rotate(328) scale(.9 .78)"/>
+    <g fill="#c18d3e" stroke="#f9e3a8" stroke-width="1.6">
+      <circle cy="-4" r="3.6"/><circle cx="4.3" cy="-.5" r="3.2"/><circle cx="2" cy="4" r="3.3"/><circle cx="-3.6" cy="2.4" r="3.6"/><circle cx="-4.2" cy="-2" r="2.6"/>
+    </g><circle r="2.4" fill="#f5ce61"/>
+  </g>
+</defs>
+<g filter="url(#fibres)">
+  <path d="M0 1Q3-24-4-62M0-20Q14-35 23-40M-1-28Q-17-40-23-45" fill="none" stroke="#758559" stroke-width="3"/>
+  <path fill="#809567" d="M-1-8Q-21-12-30-35Q-11-29-1-8M0-15Q11-33 35-30Q18-22 0-15M-2-38Q5-55 13-59Q11-43-2-38"/>
+  <path d="M-1-8L-26-31M1-15L28-29" fill="none" stroke="#c3cf9b" stroke-width="1.8"/>
+</g>
+<use href="#halfStar" transform="translate(23 -42) rotate(20) scale(.76)"/>
+<use href="#halfStar" transform="translate(-24 -45) rotate(-18) scale(.7)"/>
+<use href="#halfStar" transform="translate(-4 -65) scale(1.18)"/>
+</svg>

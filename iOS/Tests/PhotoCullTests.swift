@@ -65,7 +65,7 @@ final class RoundTests: XCTestCase {
             let image = try XCTUnwrap(UIImage(named: name))
             XCTAssertEqual(image.size.width / image.size.height, 1.5, accuracy: 0.0001)
         }
-        for name in ["Aperture", "Bilberry", "EdelweissStem", "EdelweissBuds", "EdelweissCrown"] { XCTAssertNotNil(UIImage(named: name)) }
+        for name in ["Aperture", "Bilberry", "Edelweiss1", "Edelweiss2", "Edelweiss3", "Edelweiss4", "Edelweiss5"] { XCTAssertNotNil(UIImage(named: name)) }
         let ratios: [CGFloat] = [4/5, 16/9, 5/7, 1, 3/2, 7/3]
         XCTAssertEqual(Frame.samples.count, ratios.count)
         for (i, ratio) in ratios.enumerated() {

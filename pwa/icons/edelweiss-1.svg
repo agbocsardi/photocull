@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -102 96 108" stroke-linecap="round" stroke-linejoin="round">
-<title>Havasi gyopár · crown bloom</title>
+<title>Havasi gyopár · stage 1 baby sprout</title>
 <defs>
   <filter id="fibres" x="-14%" y="-14%" width="128%" height="128%" color-interpolation-filters="sRGB">
     <feTurbulence type="fractalNoise" baseFrequency=".26" numOctaves="3" seed="23" result="tooth"/>
@@ -9,6 +9,24 @@
     <path fill="#b5bf9e" d="M0 1C-6-4-4-13 0-21Q8-6 0 1"/>
     <path fill="#fff9df" d="M0 0C-6-7-1-17 0-21Q1-12 0 0"/>
     <path d="M0-3L0-14" stroke="#dbdcca" stroke-width="1.2"/>
+  </g>
+  <g id="bud">
+    <path fill="#95a67c" d="M-5 2Q-8-5-3-11Q0-4 0 2Z M5 2Q8-5 3-11Q0-4 0 2Z"/>
+    <path fill="#e3e4cf" d="M0 0C-5-4-4-11 0-14C4-11 5-4 0 0Z"/>
+    <path fill="#fff9df" d="M0-1C-3-5-2-10 0-13C2-10 2-5 0-1Z"/>
+    <circle cy="-3" r="1.8" fill="#d4a74e"/>
+  </g>
+  <g id="halfStar" filter="url(#fibres)">
+    <use href="#wool" transform="rotate(14) scale(.72 .82)"/>
+    <use href="#wool" transform="rotate(66) scale(.62 .65)"/>
+    <use href="#wool" transform="rotate(138) scale(.56 .6)"/>
+    <use href="#wool" transform="rotate(228) scale(.58 .62)"/>
+    <use href="#wool" transform="rotate(296) scale(.68 .78)"/>
+    <use href="#wool" transform="rotate(342) scale(.75 .86)"/>
+    <g fill="#c18d3e" stroke="#f9e3a8" stroke-width="1.4">
+      <circle cy="-2.5" r="2.6"/><circle cx="2.7" cy="1" r="2.3"/><circle cx="-2.4" cy="1.2" r="2.4"/>
+    </g>
+    <circle r="1.8" fill="#f5ce61"/>
   </g>
   <g id="gyopar" filter="url(#fibres)">
     <use href="#wool" transform="rotate(4) scale(1 1.16)"/><use href="#wool" transform="rotate(41) scale(.83 .8)"/>
@@ -21,7 +39,10 @@
     </g><circle r="2.4" fill="#f5ce61"/>
   </g>
 </defs>
-<g>
-  <use href="#gyopar" transform="translate(-4 -68) scale(1.16)"/>
+<g filter="url(#fibres)">
+  <path d="M0 1Q1-10-1-19" fill="none" stroke="#758559" stroke-width="3.2"/>
+  <path fill="#8da65b" d="M-1-15Q-12-17-15-26Q-4-23-1-15Z"/>
+  <path fill="#7c9652" d="M0-14Q10-18 14-24Q5-18 0-14Z"/>
+  <path d="M-1-15L-12-24M0-14L11-22" fill="none" stroke="#cad79d" stroke-width="1.5"/>
 </g>
 </svg>
