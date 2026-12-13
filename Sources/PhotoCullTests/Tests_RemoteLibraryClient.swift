@@ -691,6 +691,39 @@ func suiteRemoteLibraryClient() throws {
         }
     }
 
+    asyncBlock("large session returns initial preview batch and warms remaining previews in background") {
+        try await withLibrary("preview-warm") { root, cfg, server in
+            let folder = root.appendingPathComponent("inbox/2026-06-01")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let total = RemoteLibraryClient.initialPreviewBatch + 4
+            for i in 1...total {
+                let stem = String(format: "DSCF%04d", i)
+                try tinyJPEG.write(to: folder.appendingPathComponent("\(stem).JPG"))
+            }
+            let (store, storeRoot) = try makeClientStore("preview-warm")
+            defer { try? FileManager.default.removeItem(at: storeRoot) }
+            defer { store.close() }
+            let client = try makeClient(server, cfg, store)
+            defer { client.stop() }
+            let id = try await firstSessionID(client)
+
+            let first = try await client.session(id: id)
+            checkEqual(first.photos.count, total, "snapshot reports all photos")
+            checkEqual(first.assets.count, RemoteLibraryClient.initialPreviewBatch,
+                       "first open returns the initial preview batch without waiting for the whole shoot")
+
+            // Poll briefly until the background warmer finishes the remaining 4 previews.
+            var warmed = first
+            let deadline = Date().addingTimeInterval(5)
+            while warmed.assets.count < total && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                warmed = try await client.session(id: id)
+            }
+            checkEqual(warmed.assets.count, total,
+                       "background warmer populates every remaining preview")
+        }
+    }
+
     // MARK: originals, hash and LRU
 
     asyncBlock("an original is sha-verified and LRU-evicted under a tiny cap") {

@@ -156,6 +156,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     let uploadSignal = UploadSignal()
     /// The outbox drain a (re)connect started, so `stop()` can end it.
     var flushTask: Task<Void, Never>?
+    /// Background preview warmer for large sessions (> `initialPreviewBatch` uncached).
+    var previewWarmTask: Task<Void, Never>?
+    var warmingSessionID: String?
     /// Every live `changes()` reader, so `stop()` can end them.
     var readers: [UUID: (task: Task<Void, Never>, relay: ChangeRelay)] = [:]
     /// Set once by `stop()`: nothing new is started afterwards.
@@ -181,6 +184,9 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
     /// Previews fetched concurrently when a session is opened: enough to hide
     /// the round trips, few enough to leave a phone on the same Wi-Fi alone.
     public static let previewWindow = 6
+    /// Maximum uncached previews awaited before opening a session; any remaining
+    /// previews warm in the background and stream in via `.sessionChanged`.
+    public static let initialPreviewBatch = 12
     /// Outbox retry backoff, in seconds: first wait, doubling, capped.
     public static let initialRetryDelay: Double = 2
     public static let maxRetryDelay: Double = 60
@@ -247,13 +253,15 @@ public final class RemoteLibraryClient: LibraryClient, @unchecked Sendable {
         lifecycleLock.lock()
         let (tasks, relays): ([Task<Void, Never>], [ChangeRelay]) = withStateLock {
             stopped = true
-            let tasks = [uploaderTask, retryTask, flushTask].compactMap { $0 }
+            let tasks = [uploaderTask, retryTask, flushTask, previewWarmTask].compactMap { $0 }
                 + readers.values.map(\.task)
             let relays = readers.values.map(\.relay)
             readers = [:]
             uploaderTask = nil
             retryTask = nil
             flushTask = nil
+            previewWarmTask = nil
+            warmingSessionID = nil
             return (tasks, relays)
         }
         lifecycleLock.unlock()

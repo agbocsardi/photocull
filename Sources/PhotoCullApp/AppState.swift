@@ -184,6 +184,13 @@ final class AppState: ObservableObject {
     private var openRev: Int64 = 0
     /// Guards the open session's loads: only the newest answer is adopted.
     private var openToken = 0
+    /// In-flight session load task; cancelled immediately when switching sessions.
+    private var openTask: Task<Void, Never>?
+    /// True while a newly selected session's initial snapshot is being fetched.
+    @Published private(set) var isOpeningSession = false
+    /// Total photos reported for the active session, so empty-preview failures
+    /// never masquerade as an empty session ("no JPG files").
+    @Published private(set) var openSessionTotal = 0
     /// The open session's photo rows by stem: the cached EXIF summary lives here.
     private var photoRecords: [String: PhotoRecord] = [:]
     /// Cached `PhotoInfo` per display URL so stepping through a session avoids
@@ -657,6 +664,10 @@ final class AppState: ObservableObject {
 
     private func clearActiveSession() {
         openToken += 1
+        openTask?.cancel()
+        openTask = nil
+        isOpeningSession = false
+        openSessionTotal = 0
         activeDate = nil
         pairs = []
         session = nil
@@ -813,6 +824,10 @@ final class AppState: ObservableObject {
             // new one loads: the photo list, the decisions and the cursor all
             // belong to the session the window just left.
             openToken &+= 1
+            openTask?.cancel()
+            openTask = nil
+            isOpeningSession = true
+            openSessionTotal = sessions.first(where: { $0.date == date })?.total ?? 0
             session = nil
             pairs = []
             openSessionID = nil
@@ -834,18 +849,28 @@ final class AppState: ObservableObject {
     /// when the list has not caught up with the store yet: the pending list
     /// refresh opens it again.
     private func loadOpenSession(fresh: Bool) {
-        guard bulkOperation == nil, let client, let date = activeDate else { return }
-        guard let id = sessionIDs[date] else { return }
+        guard bulkOperation == nil, let client, let date = activeDate else {
+            if fresh { isOpeningSession = false }
+            return
+        }
+        guard let id = sessionIDs[date] else {
+            if fresh && sessionListState != .loading { isOpeningSession = false }
+            return
+        }
         openToken &+= 1
         let token = openToken
-        Task { [weak self] in
+        if fresh { openTask?.cancel() }
+        openTask = Task { [weak self] in
             do {
                 let snapshot = try await client.session(id: id)
-                guard let self, self.openToken == token, self.activeDate == date else { return }
+                guard let self, !Task.isCancelled, self.openToken == token, self.activeDate == date else { return }
                 self.adoptOpened(snapshot, fresh: fresh)
             } catch {
                 guard let self, self.openToken == token, self.activeDate == date else { return }
-                self.fail("Could not open \(date): \(error.localizedDescription)")
+                self.isOpeningSession = false
+                if !Task.isCancelled {
+                    self.fail("Could not open \(date): \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -875,6 +900,8 @@ final class AppState: ObservableObject {
         if !fresh, let current = session { current.adopt(view) } else { session = view }
         openSessionID = snapshot.session.id
         openRev = snapshot.session.rev
+        isOpeningSession = false
+        openSessionTotal = snapshot.photos.count
         photoRecords = Dictionary(snapshot.photos.map { ($0.stem, $0) },
                                   uniquingKeysWith: { first, _ in first })
         let rebuilt = Self.displayPairs(snapshot)
@@ -1032,7 +1059,9 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        canvas.cropRect = session?.crop(for: pair.stem) ?? .full
+        if !cropMode {
+            canvas.cropRect = session?.crop(for: pair.stem) ?? .full
+        }
         // A refetch while zoomed in keeps showing the original, not the preview.
         showOriginalIfRemote()
     }

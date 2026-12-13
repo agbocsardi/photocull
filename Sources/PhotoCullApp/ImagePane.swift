@@ -155,10 +155,18 @@ struct ImagePane: View {
                                    actionTitle: app.sessions.isEmpty ? "Ingest Photos…" : nil,
                                    action: app.sessions.isEmpty ? { app.beginIngest() } : nil)
                     }
+                } else if app.isOpeningSession {
+                    ProgressView("Loading session…").controlSize(.small)
                 } else if app.currentPair != nil {
                     EmptyState(icon: "exclamationmark.triangle", title: "Preview unavailable",
                                message: "Try loading this photo again or move to the next one.",
                                actionTitle: "Retry", action: { app.loadCurrent() })
+                } else if app.openSessionTotal > 0 {
+                    EmptyState(icon: "exclamationmark.triangle", title: "Previews unavailable",
+                               message: "Couldn’t load previews for this session from the server.",
+                               actionTitle: "Retry", action: {
+                                   if let date = app.activeDate { app.open(date: date) }
+                               })
                 } else {
                     EmptyState(library: true, icon: "photo",
                                title: "No photos",

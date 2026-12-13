@@ -93,10 +93,18 @@ extension RemoteLibraryClient {
     /// then the bytes, so a failed unlink is a stray file rather than a cache
     /// hit for a session the host no longer has.
     func purgeSessionCaches(sessionID: String) {
+        let cancelWarm: Task<Void, Never>? = withStateLock {
+            snapshots[sessionID] = nil
+            guard warmingSessionID == sessionID else { return nil }
+            let task = previewWarmTask
+            warmingSessionID = nil
+            previewWarmTask = nil
+            return task
+        }
+        cancelWarm?.cancel()
         if let paths = try? store.removeSessionCache(sessionID: sessionID) {
             for path in paths { removeCacheFile(relPath: path) }
         }
-        withStateLock { snapshots[sessionID] = nil }
     }
 
     /// `evict: false` leaves the LRU pass to the caller (a session load evicts
@@ -223,22 +231,62 @@ extension RemoteLibraryClient {
     }
 
     /// The display assets of a session: cached previews directly, missing ones
-    /// downloaded with a small bounded fan-out. A photo whose preview cannot be
-    /// had is absent, never replaced by another photo's bytes.
+    /// downloaded with a small bounded fan-out. For large uncached sessions,
+    /// downloads an initial batch so the first photos open immediately and warms
+    /// the rest in the background, publishing `.sessionChanged` as batches land.
     func previewAssets(sessionID: String, stems: [String],
                                cachedOnly: Bool) async -> [String: LibraryImageAsset] {
         var assets: [String: LibraryImageAsset] = [:]
-        if cachedOnly {
-            for stem in stems {
-                if let asset = cachedAsset(kind: .preview, sessionID: sessionID, stem: stem) {
-                    assets[stem] = asset
-                }
+        var uncached: [String] = []
+        for stem in stems {
+            if let asset = cachedAsset(kind: .preview, sessionID: sessionID, stem: stem) {
+                assets[stem] = asset
+            } else {
+                uncached.append(stem)
             }
-            return assets
         }
+        guard !cachedOnly, !uncached.isEmpty, !Task.isCancelled else { return assets }
+
+        // If another session is warming in the background, stop it so this
+        // session gets full bandwidth. If this session is already warming,
+        // return cached assets right away so refetches and writes never block.
+        let (alreadyWarming, obsoleteWarm): (Bool, Task<Void, Never>?) = withStateLock {
+            if warmingSessionID == sessionID && previewWarmTask != nil { return (true, nil) }
+            let old = previewWarmTask
+            previewWarmTask = nil
+            warmingSessionID = nil
+            return (false, old)
+        }
+        obsoleteWarm?.cancel()
+        if alreadyWarming { return assets }
+
+        let initialCount = min(Self.initialPreviewBatch, uncached.count)
+        let immediate = Array(uncached.prefix(initialCount))
+        let deferred = Array(uncached.dropFirst(initialCount))
+
+        let downloaded = await fetchPreviewBatch(sessionID: sessionID, stems: immediate)
+        for (stem, asset) in downloaded { assets[stem] = asset }
+        guard !Task.isCancelled else { return assets }
+
+        let keeping = Set(assets.keys.compactMap {
+            try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: $0)
+        })
+        commit { evictPreviews(keeping: keeping) }
+
+        if !deferred.isEmpty && !downloaded.isEmpty {
+            startPreviewWarmup(sessionID: sessionID, remaining: deferred, allStems: stems)
+        }
+        return assets
+    }
+
+    private func fetchPreviewBatch(sessionID: String,
+                                   stems: [String]) async -> [String: LibraryImageAsset] {
+        guard !stems.isEmpty, !Task.isCancelled else { return [:] }
+        var fetched: [String: LibraryImageAsset] = [:]
         await withTaskGroup(of: (String, LibraryImageAsset?).self) { group in
             var index = 0
             for _ in 0..<min(Self.previewWindow, stems.count) {
+                if Task.isCancelled { break }
                 let stem = stems[index]
                 index += 1
                 group.addTask {
@@ -247,8 +295,8 @@ extension RemoteLibraryClient {
                 }
             }
             while let finished = await group.next() {
-                if let asset = finished.1 { assets[finished.0] = asset }
-                guard index < stems.count else { continue }
+                if let asset = finished.1 { fetched[finished.0] = asset }
+                guard !Task.isCancelled, index < stems.count else { continue }
                 let stem = stems[index]
                 index += 1
                 group.addTask {
@@ -257,12 +305,48 @@ extension RemoteLibraryClient {
                 }
             }
         }
-        // One LRU pass per load, never removing a preview it hands out.
-        let keeping = Set(assets.keys.compactMap {
-            try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: $0)
-        })
-        commit { evictPreviews(keeping: keeping) }
-        return assets
+        return fetched
+    }
+
+    private func startPreviewWarmup(sessionID: String, remaining: [String], allStems: [String]) {
+        let previous: Task<Void, Never>? = withStateLock {
+            guard !stopped else { return nil }
+            let old = previewWarmTask
+            warmingSessionID = sessionID
+            previewWarmTask = Task.detached(priority: .utility) { [weak self] in
+                await self?.runPreviewWarmup(sessionID: sessionID, remaining: remaining,
+                                             allStems: allStems)
+            }
+            return old
+        }
+        previous?.cancel()
+    }
+
+    private func runPreviewWarmup(sessionID: String, remaining: [String], allStems: [String]) async {
+        defer {
+            withStateLock {
+                if warmingSessionID == sessionID {
+                    warmingSessionID = nil
+                    previewWarmTask = nil
+                }
+            }
+        }
+        var offset = 0
+        let chunkSize = Self.initialPreviewBatch
+        while offset < remaining.count, !Task.isCancelled, !isStopped {
+            let end = min(offset + chunkSize, remaining.count)
+            let slice = Array(remaining[offset..<end])
+            offset = end
+            let landed = await fetchPreviewBatch(sessionID: sessionID, stems: slice)
+            guard !Task.isCancelled, !isStopped else { return }
+            if !landed.isEmpty {
+                let keeping = Set(allStems.compactMap {
+                    try? cacheRelPath(kind: .preview, sessionID: sessionID, stem: $0)
+                })
+                commit { evictPreviews(keeping: keeping) }
+                publish(.sessionChanged(id: sessionID, rev: Self.assetsMovedRev))
+            }
+        }
     }
 }
 #endif

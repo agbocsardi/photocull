@@ -220,7 +220,8 @@ extension RemoteLibraryClient {
                                             bodyStream: bodyStream, length: length,
                                             timeout: timeout)
         } catch {
-            forgetHealth()
+            let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+            if !cancelled { forgetHealth() }
             throw error
         }
     }
