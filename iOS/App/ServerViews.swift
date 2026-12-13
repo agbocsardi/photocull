@@ -101,7 +101,7 @@ struct SessionList: View {
             CircleButton(title: "Connection", icon: "gearshape") { studio.panel = .serverSettings }
         }
         HStack {
-            Text("Sessions").font(.book(32))
+            Text("Sessions").font(.system(.largeTitle, design: .serif, weight: .semibold))
             Spacer()
             if studio.busy { ProgressView() }
             CircleButton(title: "Refresh", icon: "arrow.clockwise") { Task { await studio.list() } }
@@ -117,7 +117,7 @@ struct SessionList: View {
                 Image(systemName: onlyOpen ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     .font(.title2).foregroundStyle(Color.pine)
             }.accessibilityLabel("Filter sessions")
-        }.padding(14).background(.white, in: RoundedRectangle(cornerRadius: 16))
+        }.padding(14).background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 16))
         let items = studio.sessions.filter {
             (!onlyOpen || $0.undecided > 0 || $0.status != "open") &&
             (search.isEmpty || $0.date.contains(search) || $0.folder?.localizedCaseInsensitiveContains(search) == true)

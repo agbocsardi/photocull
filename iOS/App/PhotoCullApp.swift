@@ -9,7 +9,7 @@ struct PhotoCullApp: App {
         WindowGroup {
             Root().environment(studio)
                 .tint(.pine)
-                .preferredColorScheme(studio.round?.current == nil ? .light : .dark)
+                .preferredColorScheme(studio.round?.current == nil ? nil : .dark)
                 .task(id: phase) {
                     guard phase == .active else { return }
                     await studio.reloadLibrary()
@@ -95,12 +95,27 @@ struct Notice: ViewModifier {
 }
 
 extension Color {
-    static let paper = Color(red: 0.985, green: 0.975, blue: 0.947)
-    static let ink = Color(red: 0.075, green: 0.18, blue: 0.165)
-    static let pine = Color(red: 0.025, green: 0.345, blue: 0.305)
-    static let mintPaper = Color(red: 0.84, green: 0.93, blue: 0.87)
-    static let ember = Color(red: 0.75, green: 0.26, blue: 0.12)
-    static let dim = Color(red: 0.31, green: 0.38, blue: 0.35)
+    // Studio roles from kit/colors.json. Keep media and artwork contrast fixed in either appearance.
+    private static func tone(_ day: UInt32, _ dusk: UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            let rgb = traits.userInterfaceStyle == .dark ? dusk : day
+            return UIColor(red: CGFloat(rgb >> 16) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
+
+    static let paper = tone(0xFAF6E9, 0x1D2924)
+    static let raisedPaper = tone(0xFFFAEB, 0x293831)
+    static let ink = tone(0x34473B, 0xE7EBDC)
+    static let pine = tone(0x48683D, 0xB3CD98)
+    static let onPine = tone(0xFFFAEB, 0x1D2924)
+    static let ember = tone(0x904729, 0xF0AC84)
+    static let dim = tone(0x646A58, 0xBDC7B5)
+    static let printInk = tone(0x243529, 0x243529)
+    static let mediaCanvas = Color(white: 32 / 255)
+    static let keepMark = tone(0xA6D4AD, 0xA6D4AD)
+    static let rejectMark = tone(0xF2B29A, 0xF2B29A)
 }
 
 extension Font {
@@ -132,7 +147,7 @@ struct Primary: View {
                 Image(systemName: icon)
             }
             .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 17)
-            .foregroundStyle(.white).background(Color.pine, in: Capsule())
+            .foregroundStyle(Color.onPine).background(Color.pine, in: Capsule())
         }.buttonStyle(.plain)
     }
 }
@@ -148,7 +163,7 @@ struct Coast: View {
             .overlay(alignment: .topLeading) {
                 GeometryReader { geo in
                     Text(title).font(.book(geo.size.width * 0.092)).tracking(-0.9)
-                        .lineSpacing(-3).foregroundStyle(Color.ink)
+                        .lineSpacing(-3).foregroundStyle(Color.printInk)
                         .padding(geo.size.width * 0.065)
                 }
             }
@@ -180,17 +195,17 @@ struct Row: View {
         Button(action: action) {
             HStack(spacing: 14) {
                 Image(systemName: icon).font(.title2.weight(.medium))
-                    .frame(width: 48, height: 48).foregroundStyle(strong ? Color.white : tint)
-                    .background(strong ? .white.opacity(0.15) : tint.opacity(0.11), in: Circle())
+                    .frame(width: 48, height: 48).foregroundStyle(strong ? Color.onPine : tint)
+                    .background(strong ? Color.onPine.opacity(0.15) : tint.opacity(0.11), in: Circle())
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.headline)
-                    Text(tip).font(.subheadline).foregroundStyle(strong ? .white.opacity(0.85) : Color.dim)
+                    Text(tip).font(.subheadline).foregroundStyle(strong ? Color.onPine.opacity(0.9) : Color.dim)
                 }.multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.footnote.bold()).opacity(0.7)
             }
-            .padding(16).foregroundStyle(strong ? .white : Color.ink)
-            .background(strong ? Color.pine : .white, in: RoundedRectangle(cornerRadius: 22))
+            .padding(16).foregroundStyle(strong ? Color.onPine : Color.ink)
+            .background(strong ? Color.pine : .raisedPaper, in: RoundedRectangle(cornerRadius: 22))
             .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.ink.opacity(0.07)))
         }
     }
@@ -203,13 +218,13 @@ struct Welcome: View {
     var body: some View {
         HStack(spacing: 9) {
             Image(systemName: "camera.aperture").font(.system(size: 28, weight: .bold)).foregroundStyle(Color.pine).accessibilityHidden(true)
-            Text("PhotoCull").font(.book(27)).tracking(-0.9)
+            Text("PhotoCull").font(.system(.title, design: .serif, weight: .semibold)).tracking(-0.9)
             Spacer()
             CircleButton(title: "Settings", icon: "gearshape") { studio.panel = .serverSettings }
         }.padding(.vertical, 4)
         Coast(title: "A few photos\nat a time.")
         VStack(alignment: .leading, spacing: 12) {
-            if showHomeServer { Text("Choose a library").font(.book(24)).tracking(-0.5).padding(.bottom, 3) }
+            if showHomeServer { Text("Choose a library").font(.system(.title2, design: .serif, weight: .semibold)).tracking(-0.5).padding(.bottom, 3) }
             Row(title: "Apple Photos", tip: "Review photos on this device", icon: "photo.on.rectangle.angled",
                 strong: true) { Task { await studio.openLibrary() } }
             if showHomeServer {
@@ -232,7 +247,7 @@ struct Welcome: View {
                 }.frame(width: 68)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Try a practice round").font(.subheadline.bold()).foregroundStyle(Color.pine)
-                    Text("6 samples · No access needed").font(.caption).foregroundStyle(Color.dim)
+                    Text("\(Frame.samples.count) samples · No library access needed").font(.caption).foregroundStyle(Color.dim)
                 }
             }.multilineTextAlignment(.leading).frame(maxWidth: .infinity).padding(.vertical, 10)
         }

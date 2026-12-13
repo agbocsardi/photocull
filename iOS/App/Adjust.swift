@@ -29,8 +29,8 @@ struct Adjust: View {
                     if studio.adjust(draft.edits, for: frame) { dismiss() }
                     else { failure = studio.notice ?? "This photo can’t be edited right now."; studio.notice = nil }
                 }
-                .font(.headline).foregroundStyle(Color.ink).padding(.horizontal, 18)
-                .frame(minHeight: 42).background(Color.mintPaper, in: Capsule())
+                .font(.headline).foregroundStyle(Color.printInk).padding(.horizontal, 18)
+                .frame(minHeight: 44).background(Color.keepMark, in: Capsule())
                 .disabled(!studio.canEdit)
             }
             if height == .compact {
@@ -41,7 +41,7 @@ struct Adjust: View {
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
-        .foregroundStyle(.white).background(Color(red: 0.06, green: 0.095, blue: 0.09).ignoresSafeArea())
+        .foregroundStyle(.white).background(Color.mediaCanvas.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .alert("Couldn’t apply edits", isPresented: Binding(get: { failure != nil }, set: { _ in failure = nil })) {
             Button("OK") {}
@@ -74,7 +74,7 @@ struct Adjust: View {
                 Button("Tilt −0.25°", systemImage: "minus") { draft.tilt = max(-45, draft.tilt - 0.25) }
                     .labelStyle(.iconOnly).frame(minWidth: 34, minHeight: 44)
                 Slider(value: $draft.tilt, in: -45...45, step: 0.25)
-                    .tint(.mint).accessibilityLabel("Tilt")
+                    .tint(.keepMark).accessibilityLabel("Tilt")
                     .accessibilityValue(String(format: "%.2f degrees", draft.tilt))
                 Button("Tilt +0.25°", systemImage: "plus") { draft.tilt = min(45, draft.tilt + 0.25) }
                     .labelStyle(.iconOnly).frame(minWidth: 34, minHeight: 44)

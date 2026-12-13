@@ -3,6 +3,7 @@ import Photos
 
 struct Launchpad: View {
     @Environment(Studio.self) private var studio
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var review: SessionDetail?
     @AppStorage("roundSize") private var size = 10
 
@@ -57,12 +58,12 @@ struct Launchpad: View {
                     .font(.subheadline.bold()).foregroundStyle(Color.pine)
             }
             VStack(alignment: .leading, spacing: 12) {
-                Text("Pick a theme").font(.book(24)).tracking(-0.5)
+                Text("Pick a theme").font(.system(.title2, design: .serif, weight: .semibold)).tracking(-0.5)
                 let kinds = Set(available.flatMap(\.kinds))
-                LazyVGrid(columns: [.init(.flexible()), .init(.flexible())], spacing: 10) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: typeSize >= .xxLarge ? 1 : 2), spacing: 10) {
                     Tile(title: "Custom round", icon: "slider.horizontal.3", color: .pine) { studio.filters() }
                     if !available.isEmpty {
-                        Tile(title: "Surprise me", icon: "shuffle", color: .indigo) {
+                        Tile(title: "Surprise me", icon: "shuffle", color: .pine) {
                             studio.quick("Surprise me", count: size, order: .mix)
                         }
                     }
@@ -72,7 +73,7 @@ struct Launchpad: View {
                         }
                     }
                     if !remote && !studio.later.isEmpty {
-                        Tile(title: "Saved for later", icon: "bookmark", color: .blue) {
+                        Tile(title: "Saved for later", icon: "bookmark", color: .pine) {
                             studio.quick("Saved for later", count: size, mark: .later, order: .mix)
                         }
                     }

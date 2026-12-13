@@ -40,7 +40,7 @@ struct Stage: View {
             }
             .padding(.horizontal, 14).padding(.bottom, compact ? 0 : 14)
             .foregroundStyle(.white)
-            .background(Color(red: 0.06, green: 0.095, blue: 0.09).ignoresSafeArea())
+            .background(Color.mediaCanvas.ignoresSafeArea())
             .environment(\.colorScheme, .dark)
             .task(id: Load(frame: frame, retry: retry)) { await load(frame) }
             .fullScreenCover(isPresented: $comparing) {
@@ -115,7 +115,7 @@ struct Stage: View {
                 Text("\(round.cursor + 1) of \(round.frames.count)").font(.subheadline.bold()).monospacedDigit()
                 HStack(spacing: 3) {
                     ForEach(round.frames.indices, id: \.self) { i in
-                        Capsule().fill(i < round.cursor ? Color.mint : i == round.cursor ? .white : .white.opacity(0.18))
+                        Capsule().fill(i < round.cursor ? Color.keepMark : i == round.cursor ? .white : .white.opacity(0.18))
                             .frame(height: 4)
                     }
                 }
@@ -139,14 +139,14 @@ struct Stage: View {
                         .rotationEffect(.degrees(reduceMotion ? 0 : offset / 30)).offset(x: offset)
                     if abs(offset) > 20 {
                         Label(offset > 0 ? "Keep" : round.isRemote ? "Reject" : "Set aside", systemImage: offset > 0 ? "checkmark" : "xmark")
-                            .font(.title2.bold()).padding().background(offset > 0 ? Color.pine : .ember, in: Capsule())
+                            .font(.title2.bold()).padding().foregroundStyle(Color.printInk).background(offset > 0 ? Color.keepMark : .rejectMark, in: Capsule())
                             .opacity(min(1, abs(offset) / 75))
                     }
                 } else if failed {
                     VStack(spacing: 16) {
                         Image(systemName: "photo.badge.exclamationmark").font(.largeTitle)
                         Text("Preview unavailable")
-                        Button("Try again") { retry += 1 }.font(.headline).foregroundStyle(.mint)
+                        Button("Try again") { retry += 1 }.font(.headline).foregroundStyle(Color.keepMark)
                     }
                 } else { ProgressView().tint(.white) }
             }
@@ -194,14 +194,14 @@ struct Stage: View {
                             .font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
                     }
                     if studio.mark(of: frame) != .fresh {
-                        Text(round.isRemote ? studio.mark(of: frame).serverName : studio.mark(of: frame).rawValue).font(.caption.bold()).foregroundStyle(.mint)
+                        Text(round.isRemote ? studio.mark(of: frame).serverName : studio.mark(of: frame).rawValue).font(.caption.bold()).foregroundStyle(Color.keepMark)
                     }
                 }
             }
             HStack(spacing: compact ? 8 : 24) {
-                choice(.reject, round.isRemote ? "Reject" : "Set aside", "xmark", .init(red: 1, green: 0.73, blue: 0.63))
+                choice(.reject, round.isRemote ? "Reject" : "Set aside", "xmark", .rejectMark)
                 choice(.later, round.isRemote ? "Skip" : "Later", "arrow.right", .white.opacity(0.85))
-                choice(.keep, "Keep", "checkmark", .mintPaper)
+                choice(.keep, "Keep", "checkmark", .keepMark)
             }
             if let frame, studio.canEdit {
                 HStack(spacing: 18) {
@@ -234,7 +234,7 @@ struct Stage: View {
                             Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
                         }.accessibilityLabel("Photo options")
                     }
-                }.font(.subheadline.weight(.medium)).foregroundStyle(frame.edits.isEmpty ? .white : Color.mint)
+                }.font(.subheadline.weight(.medium)).foregroundStyle(frame.edits.isEmpty ? .white : Color.keepMark)
                     .disabled(!ready)
                 if !compact && !round.isRemote {
                     Text(showOriginal ? "Showing original" : zoom > 1 ? "Double tap to fit" :
@@ -251,7 +251,7 @@ struct Stage: View {
         return Button { commit(mark) } label: {
             VStack(spacing: 9) {
                 Image(systemName: symbol).font(.system(size: mark == .later ? 19 : 26, weight: .semibold))
-                    .foregroundStyle(mark == .later ? .white : Color.ink)
+                    .foregroundStyle(mark == .later ? .white : Color.printInk)
                     .frame(width: size, height: size)
                     .background(mark == .later ? .white.opacity(0.13) : color, in: Circle())
                     .frame(height: compact ? 52 : 70)
@@ -281,34 +281,39 @@ struct Finish: View {
         ScrollView {
             VStack(spacing: 24) {
                 Coast(title: "A good place\nto pause.", dusk: true).multilineTextAlignment(.leading)
-                Text(round.title).font(.headline)
+                Text(round.title).font(.system(.title2, design: .serif, weight: .semibold))
                 HStack {
                     tally(.keep, "Kept")
                     tally(.later, round.isRemote ? "Skipped" : "Later")
                     tally(.reject, round.isRemote ? "Rejected" : "Set aside")
                 }
+                .padding(.vertical, 16)
+                .background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 18))
                 if round.isRemote {
                     SyncLine()
                     Text(studio.supportsFinalize ? "Return to the session to review and finalize when you’re ready." : "Finish the session on your Mac.")
                 } else {
-                    Text(round.isSample ? "That was practice. Your library hasn’t changed." :
+                    Text(round.isSample ? "Your practice round is complete. Your library hasn’t changed." :
                          "Nothing has been deleted. You can revisit these choices whenever you like.")
                 }
-                Primary(label: round.isSample ? "Choose a library" : "Done", icon: "checkmark") { studio.round = nil }
+                Primary(label: round.isSample ? "Back to PhotoCull" : "Done", icon: "checkmark") { studio.round = nil }
                 if !round.isSample && !round.isRemote && !studio.setAside.isEmpty {
-                    Button("Review set aside") { studio.round = nil; studio.panel = .review }.font(.headline)
+                    Button { studio.round = nil; studio.panel = .review } label: {
+                        Text("Review set aside").font(.headline).frame(minHeight: 44)
+                    }
                 }
-                Button { studio.undo() } label: { Label("Undo last choice", systemImage: "arrow.uturn.backward") }
+                Button { studio.undo() } label: { Label("Undo last choice", systemImage: "arrow.uturn.backward").frame(minHeight: 44) }.foregroundStyle(Color.pine)
             }
-            .multilineTextAlignment(.center).foregroundStyle(Color.pine)
+            .multilineTextAlignment(.center).foregroundStyle(Color.ink)
             .frame(maxWidth: 520).padding(24).frame(maxWidth: .infinity)
         }
     }
 
     private func tally(_ mark: Mark, _ title: String) -> some View {
         VStack {
-            Text("\(round.history.filter { $0.choice == mark }.count)").font(.book(32))
-            Text(title).font(.subheadline)
-        }.frame(maxWidth: .infinity)
+            Text("\(round.history.filter { $0.choice == mark }.count)")
+                .font(.title.bold().monospacedDigit()).foregroundStyle(Color.pine)
+            Text(title).font(.subheadline).foregroundStyle(Color.dim)
+        }.frame(maxWidth: .infinity).accessibilityElement(children: .combine)
     }
 }

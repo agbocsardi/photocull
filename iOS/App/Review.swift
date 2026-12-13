@@ -28,7 +28,7 @@ struct Review: View {
                             Thumbnail(frame: photo).aspectRatio(photo.displayRatio ?? 1, contentMode: .fit)
                                 .overlay(alignment: .bottomTrailing) {
                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(.white, Color.pine).font(.title2)
+                                        .foregroundStyle(selected ? Color.onPine : .white, Color.pine).font(.title2)
                                         .background(.black.opacity(0.25), in: Circle()).padding(6)
                                 }
                                 .overlay { if selected { Rectangle().strokeBorder(Color.pine, lineWidth: 4) } }
