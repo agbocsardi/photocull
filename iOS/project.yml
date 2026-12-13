@@ -22,6 +22,8 @@ targets:
           UIApplicationSupportsMultipleScenes: false
     sources:
       - App
+      - path: ../Sources/PhotoCullApp/Picnick.swift
+        group: Shared
       - path: ../Sources/PhotoCullServer/DTO.swift
         group: Shared
     settings:

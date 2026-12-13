@@ -20,6 +20,7 @@
 		A7C3637526DFD620C5D0FFDA /* Stage.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDFDAB93C71CF108F6C12BD3 /* Stage.swift */; };
 		BFA8E758FD3526C01D33CF56 /* Launchpad.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F1455D9CD63AA510B317569 /* Launchpad.swift */; };
 		C582F3BDA826ACC31EFF8732 /* Adjust.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1126A41819FE707DD48CC635 /* Adjust.swift */; };
+		C6C5B1FA98F0E9A7E4F43308 /* Picnick.swift in Sources */ = {isa = PBXBuildFile; fileRef = 571177A04AFC42C2F05F98CE /* Picnick.swift */; };
 		DA260A04B1126AC7772A7DD3 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = FFB40FD45F67521039734DB7 /* AppIcon.icon */; };
 		E7887D243C4ED39642D71C4E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 51BAF4CFBAB6BE454A308245 /* Assets.xcassets */; };
 		F5904533928C4A7063CFAB7A /* PhotoEdits.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46C5AE993FC68D127A424D9 /* PhotoEdits.swift */; };
@@ -44,6 +45,7 @@
 		4E9D400C0A055E21D08CE3F9 /* Compare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Compare.swift; sourceTree = "<group>"; };
 		51271B56BB7B72681B25B70D /* DTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DTO.swift; path = ../Sources/PhotoCullServer/DTO.swift; sourceTree = "<group>"; };
 		51BAF4CFBAB6BE454A308245 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		571177A04AFC42C2F05F98CE /* Picnick.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Picnick.swift; path = ../Sources/PhotoCullApp/Picnick.swift; sourceTree = "<group>"; };
 		58D110C9E21E278E98DBB16A /* Server.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Server.swift; sourceTree = "<group>"; };
 		7F1455D9CD63AA510B317569 /* Launchpad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Launchpad.swift; sourceTree = "<group>"; };
 		8C8C258B856A94F3E1E09AE5 /* Photos.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Photos.swift; sourceTree = "<group>"; };
@@ -90,6 +92,7 @@
 			isa = PBXGroup;
 			children = (
 				51271B56BB7B72681B25B70D /* DTO.swift */,
+				571177A04AFC42C2F05F98CE /* Picnick.swift */,
 			);
 			name = Shared;
 			sourceTree = "<group>";
@@ -207,6 +210,7 @@
 				37DCA4502C76C185019A08DD /* PhotoCullApp.swift in Sources */,
 				F5904533928C4A7063CFAB7A /* PhotoEdits.swift in Sources */,
 				A10469BCC4AF37B8F3605B3E /* Photos.swift in Sources */,
+				C6C5B1FA98F0E9A7E4F43308 /* Picnick.swift in Sources */,
 				17857817871F634ED410643A /* Review.swift in Sources */,
 				54DF28B0EFD6E369B2FC49FE /* Rounds.swift in Sources */,
 				992D48C5F66C68151F67FE86 /* Server.swift in Sources */,

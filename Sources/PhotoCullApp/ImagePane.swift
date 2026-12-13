@@ -44,7 +44,11 @@ struct ImagePane: View {
 
             ZStack {
                 // Opaque canvas: content areas should not be translucent.
-                (app.currentPair == nil && cg == nil ? Palette.paper : Palette.canvas)
+                if app.currentPair == nil && cg == nil {
+                    PicnickPaper()
+                } else {
+                    Palette.canvas
+                }
 
                 if let cg {
                     GeometryReader { geo in

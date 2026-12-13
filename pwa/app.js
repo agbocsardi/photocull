@@ -172,6 +172,13 @@ function toCamel(id) {
 }
 
 function wireEvents() {
+  for (const aperture of document.querySelectorAll('.aperture')) {
+    aperture.addEventListener('click', () => {
+      const shown = aperture.getAttribute('aria-pressed') === 'true';
+      aperture.setAttribute('aria-pressed', String(!shown));
+    });
+  }
+
   addEventListener('popstate', () => {
     state.pushedCull = false;
     render();

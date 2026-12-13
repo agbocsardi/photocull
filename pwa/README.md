@@ -1,4 +1,4 @@
-# PhotoCull remote (PWA)
+# Picnick remote (PWA)
 
 The phone side of **Cull from phone**. Plain HTML/CSS/ES modules: no build step,
 no npm, no CDN, works offline once installed. The Mac host serves this directory
@@ -20,11 +20,15 @@ Finalize (below). On the Mac's embedded host it never finalizes anything.
 | `sync.js` | outbox flusher: batches, 409/network backoff, returned body |
 | `sw.js` | app shell (cache-first), `/api` JSON (network-only), previews (cache-first, 400 entries) |
 | `manifest.webmanifest`, `icons/` | installability |
-| `styles.css` | dark ink UI echoing the Mac theme and app icon |
+| `styles.css` | paper and spruce in the library, neutral surrounds during review |
+
+## Checking the aperture
+
+On the pairing and sessions screens, activate the aperture with a tap, Enter or Space. The bird should appear by the bilberry and tuck away on the next activation. With reduced motion the same two states appear immediately. Check that the pairing field and filters keep their values and that the review stage never shows either drawing. The native welcome screen also supports Option-Command-B.
 
 ## Pairing
 
-Open the link PhotoCull shows on the Mac (`https://<host>/#token=<token>`). On
+Open the link Picnick shows on the Mac (`https://<host>/#token=<token>`). On
 first load the token is read from the fragment, stored in IndexedDB and stripped
 from the address bar with `history.replaceState`. A 401 anywhere clears it and
 returns to the pairing screen.

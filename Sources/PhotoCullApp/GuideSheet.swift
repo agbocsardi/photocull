@@ -96,7 +96,7 @@ struct GuideSheet: View {
     var body: some View {
         SheetShell(title: "Welcome to Picnick",
                    subtitle: "Review each JPG and its RAW together. Undo a decision before finalizing.",
-                   width: 680) {
+                   width: 680, showAperture: true) {
             VStack(alignment: .leading, spacing: 16) {
                 SheetGroup(title: "The workflow") {
                     VStack(alignment: .leading, spacing: 12) {

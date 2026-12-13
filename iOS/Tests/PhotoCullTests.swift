@@ -61,7 +61,7 @@ final class RoundTests: XCTestCase {
     }
 
     func testArtworkAndOriginalAspectRatios() async throws {
-        for name in ["Coast", "Dusk", "Aperture", "Bilberry"] { XCTAssertNotNil(UIImage(named: name)) }
+        for name in ["Coast", "Dusk", "Aperture", "Bilberry", "Bullfinch"] { XCTAssertNotNil(UIImage(named: name)) }
         let ratios: [CGFloat] = [4/5, 16/9, 5/7, 1, 3/2, 7/3]
         XCTAssertEqual(Frame.samples.count, ratios.count)
         for (i, ratio) in ratios.enumerated() {

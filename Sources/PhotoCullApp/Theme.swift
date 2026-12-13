@@ -311,6 +311,8 @@ private struct ToolbarButtonBody: View {
 /// Native-style empty state: icon, one line of explanation, optional call to action.
 struct EmptyState: View {
     @State private var exploring = false
+    @State private var revealed = false
+    private var hasPerch: Bool { library && icon != "exclamationmark.triangle" }
     var library = false
     let icon: String
     let title: String
@@ -325,7 +327,9 @@ struct EmptyState: View {
                     .padding(32)
                     .background(Palette.raised, in: RoundedRectangle(cornerRadius: 20))
                     .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
-                    .background(alignment: .topTrailing) { LibrarySprig(open: exploring) }
+                    .background(alignment: .topTrailing) {
+                        if hasPerch { PicnickPerch(revealed: revealed, rustle: exploring) }
+                    }
                     .onHover { exploring = $0 }
             } else {
                 content
@@ -337,9 +341,8 @@ struct EmptyState: View {
 
     private var content: some View {
         VStack(spacing: Metric.elementGap + 2) {
-            if library && icon != "exclamationmark.triangle", let aperture = StudioArt.aperture {
-                Image(nsImage: aperture).resizable().frame(width: 56, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 15)).accessibilityHidden(true)
+            if hasPerch {
+                PicnickAperture(revealed: $revealed, size: 56)
             } else {
                 Image(systemName: icon)
                     .font(Typo.iconLarge)
@@ -361,31 +364,6 @@ struct EmptyState: View {
                     .buttonStyle(ToolbarButtonStyle(prominent: true))
                     .padding(.top, 2)
             }
-        }
-    }
-}
-
-// Both the packaged app and swift run use the phone client's artwork.
-enum StudioArt {
-    private static func load(_ file: String) -> NSImage? {
-        let path = "pwa/icons/" + file
-        let root = Bundle.main.resourceURL?.appendingPathComponent(path)
-        return root.flatMap { NSImage(contentsOf: $0) } ?? NSImage(contentsOfFile: path)
-    }
-    static let aperture = load("icon-192.png")
-    static let sprig = load("bilberry.png")
-}
-
-struct LibrarySprig: View {
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    let open: Bool
-
-    var body: some View {
-        if let sprig = StudioArt.sprig {
-            Image(nsImage: sprig).resizable().frame(width: 56, height: 56)
-                .offset(x: -32, y: open ? -46 : -16)
-                .animation(reduced ? nil : .easeOut(duration: 0.18).delay(open ? 0.125 : 0), value: open)
-                .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 }

@@ -283,7 +283,7 @@ struct Finish: View {
             VStack(spacing: 24) {
                 Coast(title: "A good place\nto pause.", dusk: true).multilineTextAlignment(.leading)
                 Text(round.title).font(.system(.title2, design: .serif, weight: .semibold))
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 32)
                 HStack {
                     tally(.keep, "Kept")
                     tally(.later, round.isRemote ? "Skipped" : "Later")
@@ -292,7 +292,7 @@ struct Finish: View {
                 .padding(.vertical, 16)
                 .background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 18))
                 .shadow(color: .black.opacity(0.08), radius: 5, y: 3)
-                .background(alignment: .topTrailing) { Sprig(open: settled) }
+                .background(alignment: .topTrailing) { PicnickPerch(revealed: settled) }
                 .onAppear { settled = true }
                 if round.isRemote {
                     SyncLine()

@@ -29,9 +29,13 @@ struct Root: View {
     var body: some View {
         @Bindable var studio = studio
         ZStack {
-            Color.paper.ignoresSafeArea()
+            if studio.round?.current == nil {
+                PicnickPaper().ignoresSafeArea()
+            } else {
+                Color.mediaCanvas.ignoresSafeArea()
+            }
             if let round = studio.round {
-                Stage(round: round).id(round.id).transition(.opacity)
+                Stage(round: round).id(round.id)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
@@ -56,8 +60,8 @@ struct Root: View {
         }
         .foregroundStyle(Color.ink)
         .buttonStyle(.plain)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: studio.round?.id)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: studio.screen)
+        // Never blend the warm welcome illustration over the first review frame.
+        .animation(reduceMotion || studio.round != nil ? nil : .easeInOut(duration: 0.2), value: studio.screen)
         .sheet(item: $studio.panel) { panel in
             NavigationStack {
                 Group {
@@ -207,25 +211,30 @@ struct Row: View {
             .padding(16).foregroundStyle(strong ? Color.onPine : Color.ink)
             .background(strong ? Color.pine : .raisedPaper, in: RoundedRectangle(cornerRadius: 22))
             .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.ink.opacity(0.07)))
-        }.buttonStyle(SprigStyle(planted: strong))
+        }
     }
 }
 
 struct Welcome: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var revealed = false
     @AppStorage("showHomeServer") private var showHomeServer = false
     @Environment(Studio.self) private var studio
 
     var body: some View {
         HStack(spacing: 9) {
-            Image("Aperture").resizable().frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 12)).accessibilityHidden(true)
+            PicnickAperture(revealed: $revealed)
             Text("Picnick").font(.system(.title, design: .serif, weight: .semibold)).tracking(-0.9)
             Spacer()
             CircleButton(title: "Settings", icon: "gearshape") { studio.panel = .serverSettings }
         }.padding(.vertical, 4)
         Coast(title: "A few photos\nat a time.")
+            .background(alignment: .topTrailing) { PicnickPerch(revealed: revealed) }
+            .padding(.top, revealed ? 32 : 0)
+            .animation(reduced ? nil : .easeInOut(duration: 0.18), value: revealed)
         VStack(alignment: .leading, spacing: 12) {
             if showHomeServer {
-                Text("Choose a library").font(.title2.weight(.semibold)).padding(.bottom, 28)
+                Text("Choose a library").font(.title2.weight(.semibold))
             }
             Row(title: "Apple Photos", tip: "Review photos on this device", icon: "photo.on.rectangle.angled",
                 strong: true) { Task { await studio.openLibrary() } }
@@ -270,16 +279,15 @@ struct Thumbnail: View {
 // The opaque row hides the stem. Keep the hit target and accessibility frame still.
 struct SprigStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduced
-    var planted = true
 
     func makeBody(configuration: Configuration) -> some View {
         let down = configuration.isPressed
         configuration.label
-            .opacity(down ? 0.88 : 1)
+            .brightness(down ? -0.07 : 0)
             .offset(y: down && !reduced ? 2 : 0)
             .animation(reduced ? nil : .easeOut(duration: 0.12), value: down)
             .background(alignment: .topTrailing) {
-                if planted { Sprig(open: down) }
+                Sprig(open: down)
             }
     }
 }

@@ -156,7 +156,7 @@ button {
 .sessions { padding-top: var(--inset-top); }
 
 .page-head {
-  padding: 14px 16px 10px;
+  padding: 14px 16px 0;
   border-bottom: 1px solid var(--line);
 }
 .head-line {
@@ -519,7 +519,7 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
   margin: 0;
   padding: 3px 8px;
   border-radius: var(--radius-sm);
-  background: rgba(16, 20, 18, 0.6);
+  background: rgba(16, 16, 16, 0.6);
   color: var(--text-2);
   font-size: 11px;
   line-height: 1.5;
@@ -818,8 +818,13 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 .pair-form button:active, :is(#list-error-retry, #session-show-all):active { opacity: .8; }
 :is(.pair, .sessions) :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
-.sessions .page-head h1 { display: flex; align-items: center; gap: 8px; }
-.page-head h1 img { border-radius: 10px; }
+.brand { display: flex; align-items: center; gap: 8px; }
+.aperture { display: inline-grid; place-items: center; min-width: 44px; min-height: 44px; border-radius: 12px; }
+.aperture img { border-radius: 28%; }
+.aperture:active { filter: brightness(.9); }
+.pair, .sessions {
+  background-image: linear-gradient(135deg, #edb9561a, transparent 50%, #48683d17);
+}
 .sessions .head-line:first-child { align-items: center; }
 .sessions :is(.scroll, .page-head) {
   padding-inline: max(16px, (100% - 44rem) / 2);
@@ -837,27 +842,71 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 #session-empty p:has(+ [hidden]) { margin: 0; }
 .sheet-card .fin-confirm { color: var(--ink-0); }
 
-/* The top edge masks the stem. Clip the cutout itself, never the focus ring. */
 .pair-card, #session-empty, #list-error {
   position: relative;
   box-shadow: 0 2px 3px #16241412, 0 12px 32px #1624140d;
 }
-:is(.pair-card, #session-empty, #list-error)::before {
-  content: "";
-  position: absolute;
-  bottom: 100%;
-  right: 12%;
-  width: 64px;
-  height: 18px;
-  background: url(./icons/bilberry.png) center top / 64px auto no-repeat;
+
+/* Clip the visitor at the paper edge, independently of controls and focus rings. */
+.perch {
+  display: block;
+  width: 136px;
+  height: 60px;
+  position: relative;
+  overflow: hidden;
   pointer-events: none;
 }
-#session-empty::before { height: 44px; }
-.pair-card:has(#pair-submit:active, #pair-submit:disabled)::before,
-#list-error:has(#list-error-retry:active)::before { height: 48px; }
+.pair-card .perch { position: absolute; bottom: 100%; right: 16px; }
+.page-head .perch { height: 18px; margin: 0 16px 0 auto; }
+.page-head:has(.aperture[aria-pressed=true]) .perch { height: 60px; }
+.perch::before, .perch::after {
+  content: "";
+  position: absolute;
+  transform-origin: bottom center;
+  background: center / contain no-repeat;
+}
+.perch::before {
+  width: 78px;
+  height: 52px;
+  left: 51px;
+  bottom: -2px;
+  background-image: url(./icons/bullfinch.png);
+  transform: translate(13px, 64px) rotate(12deg);
+}
+.perch::after {
+  width: 58px;
+  height: 58px;
+  left: 6px;
+  bottom: -9px;
+  background-image: url(./icons/bilberry.png);
+  transform: translateY(33px) rotate(-8deg);
+}
+.page-head .perch::after { transform: translateY(39px) rotate(-8deg); }
+.pair-card:has(#pair-submit:active, #pair-submit:disabled) .perch::after {
+  transform: translateY(15px) rotate(6deg);
+}
+:is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::before {
+  transform: rotate(-6deg);
+}
+:is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::after {
+  transform: rotate(6deg);
+}
 @media (prefers-reduced-motion: no-preference) {
-  :is(.pair-card, #list-error)::before { transition: height 180ms ease-out; }
-  .pair-card:has(#pair-submit:active, #pair-submit:disabled)::before,
-  #list-error:has(#list-error-retry:active)::before { transition-delay: 125ms; }
+  .aperture img { transition: transform 150ms ease-out; }
+  .aperture[aria-pressed=true] img { transform: rotate(-9deg); }
+  .page-head .perch { transition: height 180ms ease-in-out; }
+  .perch::before { transition: transform 260ms ease-in-out; }
+  .perch::after { transition: transform 180ms ease-in-out; }
+  :is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::before {
+    transition-delay: 170ms;
+  }
+  :is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::after,
+  .pair-card:has(#pair-submit:active, #pair-submit:disabled) .perch::after {
+    transition-delay: 125ms;
+  }
   :is(#pair-submit, #list-error-retry):active { transform: translateY(2px); }
+}
+@media (max-height: 420px) {
+  .sessions { overflow-y: auto; }
+  .sessions .scroll { flex: none; overflow: visible; }
 }
