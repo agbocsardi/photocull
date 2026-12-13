@@ -275,6 +275,7 @@ struct Stage: View {
 }
 
 struct Finish: View {
+    @State private var settled = false
     @Environment(Studio.self) private var studio
     let round: Round
     var body: some View {
@@ -282,6 +283,7 @@ struct Finish: View {
             VStack(spacing: 24) {
                 Coast(title: "A good place\nto pause.", dusk: true).multilineTextAlignment(.leading)
                 Text(round.title).font(.system(.title2, design: .serif, weight: .semibold))
+                    .padding(.bottom, 16)
                 HStack {
                     tally(.keep, "Kept")
                     tally(.later, round.isRemote ? "Skipped" : "Later")
@@ -289,6 +291,9 @@ struct Finish: View {
                 }
                 .padding(.vertical, 16)
                 .background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: .black.opacity(0.08), radius: 5, y: 3)
+                .background(alignment: .topTrailing) { Sprig(open: settled) }
+                .onAppear { settled = true }
                 if round.isRemote {
                     SyncLine()
                     Text(studio.supportsFinalize ? "Return to the session to review and finalize when you’re ready." : "Finish the session on your Mac.")
@@ -296,7 +301,7 @@ struct Finish: View {
                     Text(round.isSample ? "Your practice round is complete. Your library hasn’t changed." :
                          "Nothing has been deleted. You can revisit these choices whenever you like.")
                 }
-                Primary(label: round.isSample ? "Back to PhotoCull" : "Done", icon: "checkmark") { studio.round = nil }
+                Primary(label: round.isSample ? "Back to Picnick" : "Done", icon: "checkmark") { studio.round = nil }
                 if !round.isSample && !round.isRemote && !studio.setAside.isEmpty {
                     Button { studio.round = nil; studio.panel = .review } label: {
                         Text("Review set aside").font(.headline).frame(minHeight: 44)

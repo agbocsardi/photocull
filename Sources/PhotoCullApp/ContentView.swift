@@ -61,7 +61,7 @@ struct ContentView: View {
                     .inspectorColumnWidth(min: 220, ideal: Metric.inspectorWidth, max: 380)
             }
         }
-        .navigationTitle(app.activeDate ?? "PhotoCull")
+        .navigationTitle(app.activeDate ?? "Picnick")
         .background(Palette.window)
         .toolbar { toolbarContent }
         .onChange(of: app.focusedPane) { _, pane in
@@ -125,7 +125,7 @@ struct ContentView: View {
                     DecisionBadge(text: "DEV LIBRARY", color: Palette.warning, compact: true)
                         .help("DEV library: \(LibraryMode.devRoot)\n"
                               + "Dev builds never touch your real photo library or real config.\n"
-                              + "Install PhotoCull in Applications to use your real library.")
+                              + "Install Picnick in Applications to use your real library.")
                 }
                 if app.activeDate != nil {
                     Text("\(app.pairs.isEmpty ? 0 : app.index + 1) of \(app.pairs.count)")
@@ -220,7 +220,7 @@ struct ContentView: View {
 
             Menu {
                 Button("Getting Started…") { app.modal = .guide }
-                    .help("What PhotoCull is, the workflow, and where files live")
+                    .help("What Picnick is, the workflow, and where files live")
                 Button("Controls") { app.modal = .help }
                     .help("Every action with its key and its mouse path (?)")
             } label: {

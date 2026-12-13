@@ -19,11 +19,19 @@ import PhotoCullCore
 /// Semantic colors. These follow the system appearance (light/dark) and the
 /// user's accent color, so the app looks at home in either mode.
 enum Palette {
-    static let moss = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.70, green: 0.80, blue: 0.60, alpha: 1)
-            : NSColor(srgbRed: 0.28, green: 0.41, blue: 0.24, alpha: 1)
-    })
+    private static func paperTone(_ day: UInt32, _ night: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? night : day
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
+
+    static let paper = paperTone(0xFAF6E9, 0x1D2924)
+    static let raised = paperTone(0xFFFAEB, 0x293831)
+    static let ink = paperTone(0x243529, 0xFAF6E9)
+    static let quiet = paperTone(0x646A58, 0xBDC7B5)
+    static let moss = paperTone(0x48683D, 0xB3CD98)
     static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return NSColor(white: dark ? 0.065 : 0.88, alpha: 1)
@@ -302,6 +310,8 @@ private struct ToolbarButtonBody: View {
 
 /// Native-style empty state: icon, one line of explanation, optional call to action.
 struct EmptyState: View {
+    @State private var exploring = false
+    var library = false
     let icon: String
     let title: String
     var message: String?
@@ -309,18 +319,40 @@ struct EmptyState: View {
     var action: (() -> Void)?
 
     var body: some View {
+        Group {
+            if library {
+                content
+                    .padding(32)
+                    .background(Palette.raised, in: RoundedRectangle(cornerRadius: 20))
+                    .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
+                    .background(alignment: .topTrailing) { LibrarySprig(open: exploring) }
+                    .onHover { exploring = $0 }
+            } else {
+                content
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(Metric.sectionGap)
+    }
+
+    private var content: some View {
         VStack(spacing: Metric.elementGap + 2) {
-            Image(systemName: icon)
-                .font(Typo.iconLarge)
-                .foregroundStyle(icon == "exclamationmark.triangle" ? Palette.warning : Palette.moss)
+            if library && icon != "exclamationmark.triangle", let aperture = StudioArt.aperture {
+                Image(nsImage: aperture).resizable().frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 15)).accessibilityHidden(true)
+            } else {
+                Image(systemName: icon)
+                    .font(Typo.iconLarge)
+                    .foregroundStyle(icon == "exclamationmark.triangle" ? Palette.warning : Palette.moss)
+            }
             Text(title)
                 .font(Typo.invitation)
                 .multilineTextAlignment(.center)
-                .foregroundStyle(Palette.label)
+                .foregroundStyle(library ? Palette.ink : Palette.label)
             if let message {
                 Text(message)
                     .font(Typo.callout)
-                    .foregroundStyle(Palette.secondary)
+                    .foregroundStyle(library ? Palette.quiet : Palette.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
             }
@@ -330,8 +362,31 @@ struct EmptyState: View {
                     .padding(.top, 2)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(Metric.sectionGap)
+    }
+}
+
+// Both the packaged app and swift run use the phone client's artwork.
+enum StudioArt {
+    private static func load(_ file: String) -> NSImage? {
+        let path = "pwa/icons/" + file
+        let root = Bundle.main.resourceURL?.appendingPathComponent(path)
+        return root.flatMap { NSImage(contentsOf: $0) } ?? NSImage(contentsOfFile: path)
+    }
+    static let aperture = load("icon-192.png")
+    static let sprig = load("bilberry.png")
+}
+
+struct LibrarySprig: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    let open: Bool
+
+    var body: some View {
+        if let sprig = StudioArt.sprig {
+            Image(nsImage: sprig).resizable().frame(width: 56, height: 56)
+                .offset(x: -32, y: open ? -46 : -16)
+                .animation(reduced ? nil : .easeOut(duration: 0.18).delay(open ? 0.125 : 0), value: open)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
     }
 }
 

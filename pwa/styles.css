@@ -1,7 +1,4 @@
-/* PhotoCull remote — adaptive library, dark review canvas.
-   Ink palette and accents mirror the Mac app icon (icon/NOTES.md):
-   ink #2B322E → #191F1C, blades teal → green, amber for crop. */
-
+/* Picnick • neutral review, adaptive library */
 /* Installed iOS 26+ web apps draw a Liquid Glass edge blur just below the status
    bar, over the page. Top content clears it by an extra 1rem in standalone mode,
    and an opaque band (.status-backdrop, index.html) covers the status bar and that
@@ -33,17 +30,17 @@
 }
 
 :root {
-  --ink-0: #101412;
-  --ink-1: #171C1A;
-  --ink-2: #1E2422;
-  --ink-3: #2B322E;
+  --ink-0: #101010;
+  --ink-1: #181818;
+  --ink-2: #202020;
+  --ink-3: #303030;
 
   --line: rgba(255, 255, 255, 0.10);
   --line-strong: rgba(255, 255, 255, 0.18);
 
-  --text: #E8EAE7;
-  --text-2: #A6AFA9;
-  --text-3: #78827C;
+  --text: #EBEBEB;
+  --text-2: #AFAFAF;
+  --text-3: #949494;
 
   --keep: #A7C080;
   --reject: #E5796C;
@@ -751,7 +748,7 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 }
 
 /* The review canvas has its own fixed colors. Follow appearance outside it. */
-.pair, .sessions, body:has(.pair:not([hidden]), .sessions:not([hidden])) .status-backdrop {
+.pair, .sessions, .sheet-card, body:has(.pair:not([hidden]), .sessions:not([hidden])) .status-backdrop {
   color-scheme: dark;
   --ink-0: #1d2924;
   --ink-1: #293831;
@@ -770,7 +767,7 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
   color: var(--text);
 }
 @media (prefers-color-scheme: light) {
-  .pair, .sessions, body:has(.pair:not([hidden]), .sessions:not([hidden])) .status-backdrop {
+  .pair, .sessions, .sheet-card, body:has(.pair:not([hidden]), .sessions:not([hidden])) .status-backdrop {
     color-scheme: light;
     --ink-0: #faf6e9;
     --ink-1: #fffaeb;
@@ -791,11 +788,19 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 .sessions .bar { background: var(--line); }
 .sessions :is(.head-line.sub, .s-counts, .s-meta) { flex-wrap: wrap; }
 .pair-card h1, .sessions .page-head h1 {
-  font: 500 1.5rem/1.2 Georgia, serif;
+  font: 650 1.5rem/1.2 var(--font);
   letter-spacing: -.035em;
 }
 .pair { overflow-y: auto; justify-content: safe center; }
-.pair-card { width: 100%; max-width: 24rem; }
+.pair-card {
+  width: 100%;
+  max-width: 26rem;
+  padding: clamp(16px, 5vw, 32px);
+  background: var(--ink-1);
+  border-radius: 24px;
+  margin-block: 48px 16px;
+  flex: none;
+}
 .pair-card h1 { font-size: 1.8rem; }
 .pair-form { flex-direction: column; gap: 12px; }
 .pair-form input { flex: none; padding: 0 16px; }
@@ -812,3 +817,47 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 .pair-form button:disabled { opacity: .6; cursor: progress; }
 .pair-form button:active, :is(#list-error-retry, #session-show-all):active { opacity: .8; }
 :is(.pair, .sessions) :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.sessions .page-head h1 { display: flex; align-items: center; gap: 8px; }
+.page-head h1 img { border-radius: 10px; }
+.sessions .head-line:first-child { align-items: center; }
+.sessions :is(.scroll, .page-head) {
+  padding-inline: max(16px, (100% - 44rem) / 2);
+}
+.sessions .session-list { gap: 12px; }
+.sessions .s-date { font-family: var(--font); font-variant-numeric: tabular-nums; }
+.sessions .s-counts { font-variant-numeric: tabular-nums; }
+.sessions #session-empty, .sessions #list-error {
+  max-width: 30rem;
+  margin: 48px auto 24px;
+  padding: 24px;
+  background: var(--ink-1);
+  color: var(--text-2);
+}
+#session-empty p:has(+ [hidden]) { margin: 0; }
+.sheet-card .fin-confirm { color: var(--ink-0); }
+
+/* The top edge masks the stem. Clip the cutout itself, never the focus ring. */
+.pair-card, #session-empty, #list-error {
+  position: relative;
+  box-shadow: 0 2px 3px #16241412, 0 12px 32px #1624140d;
+}
+:is(.pair-card, #session-empty, #list-error)::before {
+  content: "";
+  position: absolute;
+  bottom: 100%;
+  right: 12%;
+  width: 64px;
+  height: 18px;
+  background: url(./icons/bilberry.png) center top / 64px auto no-repeat;
+  pointer-events: none;
+}
+#session-empty::before { height: 44px; }
+.pair-card:has(#pair-submit:active, #pair-submit:disabled)::before,
+#list-error:has(#list-error-retry:active)::before { height: 48px; }
+@media (prefers-reduced-motion: no-preference) {
+  :is(.pair-card, #list-error)::before { transition: height 180ms ease-out; }
+  .pair-card:has(#pair-submit:active, #pair-submit:disabled)::before,
+  #list-error:has(#list-error-retry:active)::before { transition-delay: 125ms; }
+  :is(#pair-submit, #list-error-retry):active { transform: translateY(2px); }
+}

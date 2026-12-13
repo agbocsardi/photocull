@@ -242,8 +242,9 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_FILE = Info.plist;
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your chosen PhotoCull server to review remote sessions.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Review on this device, add picks to albums and delete only photos you confirm. PhotoCull never uploads your library.";
+				INFOPLIST_KEY_CFBundleDisplayName = Picnick;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your chosen Picnick server to review remote sessions.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Review on this device, add picks to albums and delete only photos you confirm. Picnick never uploads your library.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -340,8 +341,9 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_FILE = Info.plist;
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your chosen PhotoCull server to review remote sessions.";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Review on this device, add picks to albums and delete only photos you confirm. PhotoCull never uploads your library.";
+				INFOPLIST_KEY_CFBundleDisplayName = Picnick;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your chosen Picnick server to review remote sessions.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Review on this device, add picks to albums and delete only photos you confirm. Picnick never uploads your library.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
 				LD_RUNPATH_SEARCH_PATHS = (

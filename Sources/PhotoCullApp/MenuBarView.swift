@@ -62,8 +62,8 @@ struct MenuBarView: View {
                 .disabled(app.ingestProgress.running)
                 .help("Copy photos from an SD card without changing the card")
 
-                MenuBarButton("Open PhotoCull", icon: "macwindow") { activate() }
-                    .help("Show the PhotoCull window")
+                MenuBarButton("Open Picnick", icon: "macwindow") { activate() }
+                    .help("Show the Picnick window")
 
                 MenuBarButton("Finalize Sessions…", icon: "checkmark.circle") {
                     app.beginGlobalFinalize()
@@ -91,8 +91,8 @@ struct MenuBarView: View {
 
             Divider().overlay(Palette.separator)
 
-            MenuBarButton("Quit PhotoCull", icon: "power") { NSApp.terminate(nil) }
-                .help("Quit PhotoCull")
+            MenuBarButton("Quit Picnick", icon: "power") { NSApp.terminate(nil) }
+                .help("Quit Picnick")
                 .padding(6)
         }
         .frame(width: 296)

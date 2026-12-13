@@ -3,8 +3,8 @@ import PhotoCullCore
 
 // GuideSheet.swift — the Getting Started guide. Shown once on first launch
 // (UserDefaults `PhotoCull.hasSeenGuide`) and reachable any time from the
-// toolbar Help menu or Help ▸ PhotoCull Getting Started. Its job: a newcomer
-// understands what PhotoCull is for and can drive the whole workflow without
+// toolbar Help menu or Help ▸ Picnick Getting Started. Its job: a newcomer
+// understands what Picnick is for and can drive the whole workflow without
 // knowing a single key.
 
 /// One workflow step: numeral, SF Symbol, title, one- or two-line explanation.
@@ -18,11 +18,11 @@ private struct GuideStep: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: symbol)
                 .font(Typo.iconMedium)
-                .foregroundStyle(Color.white)
+                .foregroundStyle(Palette.raised)
                 .frame(width: 28, height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: Metric.radiusButton, style: .continuous)
-                        .fill(Palette.accent)
+                        .fill(Palette.moss)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: Metric.radiusButton, style: .continuous)
@@ -94,8 +94,8 @@ struct GuideSheet: View {
     }
 
     var body: some View {
-        SheetShell(title: "Getting Started",
-                   subtitle: "PhotoCull is a fast, keyboard-first culler for RAW+JPG shoots. Four steps, nothing destructive.",
+        SheetShell(title: "Welcome to Picnick",
+                   subtitle: "Review each JPG and its RAW together. Undo a decision before finalizing.",
                    width: 680) {
             VStack(alignment: .leading, spacing: 16) {
                 SheetGroup(title: "The workflow") {
@@ -123,7 +123,7 @@ struct GuideSheet: View {
                             Label("Change these in Settings…", systemImage: "gearshape")
                                 .font(Typo.callout)
                         }
-                        .help("PhotoCull Settings (⌘,)")
+                        .help("Picnick Settings (⌘,)")
                     }
                 }
 

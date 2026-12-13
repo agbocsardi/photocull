@@ -28,7 +28,7 @@ final class RemoteCull: ObservableObject {
     static let defaultPort = 8723
     private static let enabledKey = "PhotoCull.remote.enabled"
     private static let portKey = "PhotoCull.remote.port"
-    private static let sleepReason = "PhotoCull is serving your photo library to your phone"
+    private static let sleepReason = "Picnick is serving your photo library to your phone"
 
     enum Status: Equatable {
         case off

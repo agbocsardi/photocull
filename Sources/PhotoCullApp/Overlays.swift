@@ -47,7 +47,7 @@ struct SheetShell<Content: View, Buttons: View>: View {
             .padding(.vertical, 12)
         }
         .frame(width: width)
-        .background(Palette.window)
+        .background(Palette.paper)
     }
 }
 
@@ -68,7 +68,7 @@ struct SheetGroup<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: Metric.radiusCard, style: .continuous)
-                .fill(Palette.quaternary.opacity(0.16))
+                .fill(Palette.raised)
         )
         .hairlineBorder()
     }
@@ -148,7 +148,7 @@ struct ControlsSheet: View {
             }
         } buttons: {
             Button("Getting Started…") { app.modal = .guide }
-                .help("What PhotoCull is and the whole workflow")
+                .help("What Picnick is and the whole workflow")
             Button("Done") { app.modal = nil }
                 .keyboardShortcut(.defaultAction)
         }

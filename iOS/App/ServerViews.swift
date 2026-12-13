@@ -13,7 +13,7 @@ struct PairView: View {
             } header: {
                 Text("Pairing link")
             } footer: {
-                Text("On your Mac, turn on Cull from phone and copy the full link, or use your home server’s HTTPS pairing link. PhotoCull stores the pairing in Keychain.")
+                Text("On your Mac, turn on Cull from phone and copy the full link, or use your home server’s HTTPS pairing link. Picnick stores the pairing in Keychain.")
             }
             if let failure { Text(failure).foregroundStyle(Color.ember) }
             Button(pairing ? "Connecting…" : "Connect") {
@@ -26,6 +26,8 @@ struct PairView: View {
                 }
             }.disabled(link.isEmpty || pairing)
         }
+        .scrollContentBackground(.hidden)
+        .background(Color.paper)
         .navigationTitle("Connect to server")
         .interactiveDismissDisabled(pairing)
     }
@@ -67,6 +69,8 @@ struct ServerSettings: View {
                 Button("Connect to server…") { studio.panel = .pairing }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(Color.paper)
         .navigationTitle("Settings")
         .confirmationDialog("Unpair this server?", isPresented: $confirm, titleVisibility: .visible) {
             Button(studio.pending == 0 ? "Unpair" : "Discard \(studio.pending) unsent changes and unpair",
@@ -118,13 +122,28 @@ struct SessionList: View {
                     .font(.title2).foregroundStyle(Color.pine)
             }.accessibilityLabel("Filter sessions")
         }.padding(14).background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 16))
+        .background(alignment: .topTrailing) { Sprig(open: false) }
         let items = studio.sessions.filter {
             (!onlyOpen || $0.undecided > 0 || $0.status != "open") &&
             (search.isEmpty || $0.date.contains(search) || $0.folder?.localizedCaseInsensitiveContains(search) == true)
         }
         if items.isEmpty && !studio.busy {
-            ContentUnavailableView("No matching sessions", systemImage: "rectangle.stack",
-                                   description: Text("Check your connection or change the session filters."))
+            if studio.listFailed {
+                ContentUnavailableView {
+                    Label("Couldn’t load sessions", systemImage: "icloud.slash")
+                } actions: {
+                    Button("Try again") { Task { await studio.list() } }
+                }
+            } else if studio.sessions.isEmpty {
+                ContentUnavailableView("No sessions yet", systemImage: "rectangle.stack",
+                                       description: Text("Add a shoot on your server, then refresh."))
+            } else {
+                ContentUnavailableView {
+                    Label("No matching sessions", systemImage: "magnifyingglass")
+                } actions: {
+                    Button("Show all sessions") { search = ""; onlyOpen = false }
+                }
+            }
         }
         LazyVStack(spacing: 12) {
             ForEach(reverse ? Array(items.reversed()) : items, id: \.id) { session in

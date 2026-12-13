@@ -9,7 +9,7 @@ struct Review: View {
     @State private var working = false
     @State private var choosingAlbum = false
     @State private var newAlbum = false
-    @State private var albumName = "PhotoCull Picks"
+    @State private var albumName = "Picnick Picks"
 
     var body: some View {
         let photos = mark == .keep ? studio.kept : studio.setAside

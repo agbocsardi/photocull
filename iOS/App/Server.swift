@@ -180,7 +180,7 @@ struct Server: Sendable {
 
     func connect() async throws -> HealthResponse {
         let health = try JSONDecoder().decode(HealthResponse.self, from: await fetch("/api/health"))
-        guard health.ok, health.api == 2 else { throw CullError.message("This server needs PhotoCull API v2.") }
+        guard health.ok, health.api == 2 else { throw CullError.message("This server needs Picnick API v2.") }
         return health
     }
 

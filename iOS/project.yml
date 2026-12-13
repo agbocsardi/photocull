@@ -29,9 +29,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: local.photocull.mobile
         MARKETING_VERSION: 1.0.0
         CURRENT_PROJECT_VERSION: 1
+        INFOPLIST_KEY_CFBundleDisplayName: Picnick
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Review on this device, add picks to albums and delete only photos you confirm. PhotoCull never uploads your library.
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your chosen PhotoCull server to review remote sessions.
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Review on this device, add picks to albums and delete only photos you confirm. Picnick never uploads your library.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your chosen Picnick server to review remote sessions.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown
   PhotoCullTests:

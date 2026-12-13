@@ -50,7 +50,7 @@ struct SessionsPane: View {
                 }
             }
         }
-        .background(Surface.chrome)
+        .background { if app.currentPair == nil { Palette.paper } else { Rectangle().fill(Surface.chrome) } }
     }
 
     private var trailing: some View {

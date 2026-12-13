@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><title>Picnick • aperture of folded leaves</title>
+<path fill="#263e35" d="M0 0h128v128H0z"/>
+<circle cx="64" cy="64" r="48" fill="#182f29"/>
+<g transform="rotate(0 64 64)"><path fill="#82b2a1" d="M25.9 42A44 44 0 0 1 64 20L74.4 46H53.6Z"/><path fill="#244b40" opacity=".35" d="M25.9 42 64 20 74.4 46Z"/></g><g transform="rotate(60 64 64)"><path fill="#97b898" d="M25.9 42A44 44 0 0 1 64 20L74.4 46H53.6Z"/><path fill="#244b40" opacity=".35" d="M25.9 42 64 20 74.4 46Z"/></g><g transform="rotate(120 64 64)"><path fill="#a6b472" d="M25.9 42A44 44 0 0 1 64 20L74.4 46H53.6Z"/><path fill="#244b40" opacity=".35" d="M25.9 42 64 20 74.4 46Z"/></g><g transform="rotate(180 64 64)"><path fill="#e9b55d" d="M25.9 42A44 44 0 0 1 64 20L74.4 46H53.6Z"/><path fill="#244b40" opacity=".35" d="M25.9 42 64 20 74.4 46Z"/></g><g transform="rotate(240 64 64)"><path fill="#729765" d="M25.9 42A44 44 0 0 1 64 20L74.4 46H53.6Z"/><path fill="#244b40" opacity=".35" d="M25.9 42 64 20 74.4 46Z"/></g><g transform="rotate(300 64 64)"><path fill="#699c88" d="M25.9 42A44 44 0 0 1 64 20L74.4 46H53.6Z"/><path fill="#244b40" opacity=".35" d="M25.9 42 64 20 74.4 46Z"/></g>
+<circle cx="64" cy="64" r="14" fill="#284c42"/>
+<path fill="#fcdb84" d="M57 71q-7-10 4-15l11-2q0 17-15 17"/>
+<path fill="#c78f40" d="m57 71 15-17q0 17-15 17"/>
+</svg>

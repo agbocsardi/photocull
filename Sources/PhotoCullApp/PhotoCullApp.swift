@@ -114,8 +114,8 @@ struct PhotoCullApp: App {
             // The standard “PhotoCull Help” search item is replaced by the
             // app's own guide — the Controls sheet already answers “which key?”.
             CommandGroup(replacing: .help) {
-                Button("PhotoCull Getting Started") { app.modal = .guide }
-                    .help("What PhotoCull is, the workflow, and where files live")
+                Button("Picnick Getting Started") { app.modal = .guide }
+                    .help("What Picnick is, the workflow, and where files live")
             }
         }
 
@@ -149,7 +149,7 @@ struct PhotoCullApp: App {
             icon.isTemplate = true
             return icon
         }
-        return NSImage(systemSymbolName: "camera.aperture", accessibilityDescription: "PhotoCull")!
+        return NSImage(systemSymbolName: "camera.aperture", accessibilityDescription: "Picnick")!
     }()
 }
 
@@ -198,7 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Some decisions haven't been saved yet"
-        alert.informativeText = "PhotoCull is still saving your latest edits to the library. "
+        alert.informativeText = "Picnick is still saving your latest edits to the library. "
             + "If you quit now, they will be lost."
         alert.addButton(withTitle: "Keep Waiting")
         alert.addButton(withTitle: "Quit Anyway")

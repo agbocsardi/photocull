@@ -202,9 +202,9 @@ struct RemoteCullPanel: View {
             InspectorRow(label: "HTTPS", value: httpsText,
                          tint: remote.httpsReady ? Palette.keep : Palette.secondary)
 
-            Text("PhotoCull keeps the API on 127.0.0.1. Tailscale Serve adds the certificate on "
+            Text("Picnick keeps the API on 127.0.0.1. Tailscale Serve adds the certificate on "
                  + "port \(Tailscale.httpsPort) of this Mac's tailnet name and forwards it to "
-                 + "PhotoCull. Nothing is exposed to the public internet.")
+                 + "Picnick. Nothing is exposed to the public internet.")
                 .font(Typo.caption)
                 .foregroundStyle(Palette.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -274,7 +274,7 @@ struct RemoteCullPanel: View {
             }
             if remote.holdsSleepAssertion {
                 Text("While serving, other Mac apps may notice this Mac does not idle-sleep. "
-                     + "Turning Cull from phone off, or quitting PhotoCull, releases that hold.")
+                     + "Turning Cull from phone off, or quitting Picnick, releases that hold.")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -338,7 +338,7 @@ struct RemoteCullPanel: View {
 
     /// Something other than PhotoCull answers on the dedicated HTTPS port.
     private var conflictNote: String {
-        "Port \(Tailscale.httpsPort) is already used on this Mac. PhotoCull will not overwrite it; "
+        "Port \(Tailscale.httpsPort) is already used on this Mac. Picnick will not overwrite it; "
             + "free that port (or remove its handler) before setting up HTTPS."
     }
 
@@ -359,11 +359,11 @@ struct RemoteCullPanel: View {
 
     private var serveConfirmation: String {
         let host = remote.tailscale.magicDNSName ?? "this Mac"
-        return "PhotoCull runs:\n\n\(remote.serveCommand)\n\n"
+        return "Picnick runs:\n\n\(remote.serveCommand)\n\n"
             + "This adds an HTTPS endpoint on port \(Tailscale.httpsPort) of this Mac's tailnet name "
-            + "(https://\(host):\(Tailscale.httpsPort)/) and forwards it to PhotoCull on "
+            + "(https://\(host):\(Tailscale.httpsPort)/) and forwards it to Picnick on "
             + "127.0.0.1:\(remote.port), with a real certificate. Port 443 is left alone. "
-            + "The setting survives quitting PhotoCull and is reachable by every device signed in "
+            + "The setting survives quitting Picnick and is reachable by every device signed in "
             + "to your tailnet; the pairing key still protects the photo API. "
             + "Remove it again with “\(Tailscale.removeCommandText)”."
     }

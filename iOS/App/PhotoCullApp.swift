@@ -34,7 +34,7 @@ struct Root: View {
                 Stage(round: round).id(round.id).transition(.opacity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 24) {
                         switch studio.screen {
                         case .welcome: Welcome()
                         case .library, .shoot: Launchpad()
@@ -42,7 +42,7 @@ struct Root: View {
                         }
                     }
                     .frame(maxWidth: 550)
-                    .padding(.horizontal, 22).padding(.top, 12).padding(.bottom, 32)
+                    .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 32)
                     .frame(maxWidth: .infinity)
                 }
                 .id(studio.screen)
@@ -87,7 +87,7 @@ struct Notice: ViewModifier {
     @Environment(Studio.self) private var studio
     var root = false
     func body(content: Content) -> some View {
-        content.alert("PhotoCull", isPresented: Binding(
+        content.alert("Picnick", isPresented: Binding(
             get: { studio.notice != nil && (!root || studio.panel == nil) },
             set: { if !$0 { studio.notice = nil } }
         )) { Button("OK") { studio.notice = nil } } message: { Text(studio.notice ?? "") }
@@ -177,7 +177,7 @@ struct Coast: View {
                         .font(.headline).padding(.horizontal, 20).padding(.vertical, 14)
                         .foregroundStyle(Color.ink).background(Color.paper, in: Capsule())
                         .shadow(color: .black.opacity(0.1), radius: 5, y: 3)
-                    }.padding(18)
+                    }.buttonStyle(SprigStyle()).padding(18)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 28))
@@ -207,7 +207,7 @@ struct Row: View {
             .padding(16).foregroundStyle(strong ? Color.onPine : Color.ink)
             .background(strong ? Color.pine : .raisedPaper, in: RoundedRectangle(cornerRadius: 22))
             .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.ink.opacity(0.07)))
-        }
+        }.buttonStyle(SprigStyle(planted: strong))
     }
 }
 
@@ -217,14 +217,16 @@ struct Welcome: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: "camera.aperture").font(.system(size: 28, weight: .bold)).foregroundStyle(Color.pine).accessibilityHidden(true)
-            Text("PhotoCull").font(.system(.title, design: .serif, weight: .semibold)).tracking(-0.9)
+            Image("Aperture").resizable().frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 12)).accessibilityHidden(true)
+            Text("Picnick").font(.system(.title, design: .serif, weight: .semibold)).tracking(-0.9)
             Spacer()
             CircleButton(title: "Settings", icon: "gearshape") { studio.panel = .serverSettings }
         }.padding(.vertical, 4)
         Coast(title: "A few photos\nat a time.")
         VStack(alignment: .leading, spacing: 12) {
-            if showHomeServer { Text("Choose a library").font(.system(.title2, design: .serif, weight: .semibold)).tracking(-0.5).padding(.bottom, 3) }
+            if showHomeServer {
+                Text("Choose a library").font(.title2.weight(.semibold)).padding(.bottom, 28)
+            }
             Row(title: "Apple Photos", tip: "Review photos on this device", icon: "photo.on.rectangle.angled",
                 strong: true) { Task { await studio.openLibrary() } }
             if showHomeServer {
@@ -262,5 +264,35 @@ struct Thumbnail: View {
             if let image { Image(uiImage: image).resizable().scaledToFit() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }.task(id: frame) { image = try? await Preview.load(frame, server: nil, small: true) }
+    }
+}
+
+// The opaque row hides the stem. Keep the hit target and accessibility frame still.
+struct SprigStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    var planted = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        let down = configuration.isPressed
+        configuration.label
+            .opacity(down ? 0.88 : 1)
+            .offset(y: down && !reduced ? 2 : 0)
+            .animation(reduced ? nil : .easeOut(duration: 0.12), value: down)
+            .background(alignment: .topTrailing) {
+                if planted { Sprig(open: down) }
+            }
+    }
+}
+
+struct Sprig: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    let open: Bool
+
+    var body: some View {
+        Image("Bilberry").resizable().frame(width: 48, height: 48)
+            .rotationEffect(.degrees(open ? 8 : -8), anchor: .bottom)
+            .offset(x: -32, y: open ? -38 : -12)
+            .animation(reduced ? nil : .easeInOut(duration: 0.18).delay(open ? 0.125 : 0), value: open)
+            .allowsHitTesting(false).accessibilityHidden(true)
     }
 }

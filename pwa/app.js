@@ -1,4 +1,4 @@
-// PhotoCull remote — mobile culling. Contract: docs/REMOTE-CULL.md §3.
+// Picnick remote — mobile culling. Contract: docs/REMOTE-CULL.md §3.
 //
 // Decisions are applied optimistically to local state and queued in IndexedDB
 // (see store.js); sync.js flushes the queue and hands back the authoritative
@@ -448,11 +448,19 @@ function showPairing({ revoked = false } = {}) {
   setView('pair');
   el.pairTitle.textContent = revoked ? 'Pairing expired' : 'Pair with your Mac';
   el.pairBody.textContent = revoked
-    ? 'This device is no longer paired. Open the pairing link from PhotoCull on your Mac again.'
-    : 'In PhotoCull on your Mac, turn on “Cull from phone”. Scan the QR code or paste the link below.';
+    ? 'This device is no longer paired. Open the pairing link from Picnick on your Mac again.'
+    : 'In Picnick on your Mac, turn on “Cull from phone”. Scan the QR code or paste the link below.';
 }
 
+function updateTheme() {
+  const daylight = matchMedia('(prefers-color-scheme: light)').matches;
+  document.querySelector('meta[name="theme-color"]').content =
+    state.view === 'cull' ? '#181818' : daylight ? '#faf6e9' : '#1d2924';
+}
+matchMedia('(prefers-color-scheme: light)').addEventListener('change', updateTheme);
+
 function setView(name) {
+  updateTheme();
   for (const [key, node] of Object.entries(views)) node.hidden = key !== name;
   if (name !== 'cull') {
     stopPoll();
@@ -579,7 +587,7 @@ async function loadSessions({ silent = false } = {}) {
     el.listError.hidden = false;
     el.listErrorText.textContent =
       err instanceof ApiError && err.status === 0
-        ? 'Can’t reach your Mac. Make sure PhotoCull is running and Cull from phone is on.'
+        ? 'Can’t reach your Mac. Make sure Picnick is running and Cull from phone is on.'
         : `Couldn’t load sessions: ${err.message}`;
     renderSessions();
   }

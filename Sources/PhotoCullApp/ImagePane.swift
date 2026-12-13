@@ -44,7 +44,7 @@ struct ImagePane: View {
 
             ZStack {
                 // Opaque canvas: content areas should not be translucent.
-                Palette.canvas
+                (app.currentPair == nil && cg == nil ? Palette.paper : Palette.canvas)
 
                 if let cg {
                     GeometryReader { geo in
@@ -131,7 +131,7 @@ struct ImagePane: View {
                     }
                 } else if app.activeDate == nil {
                     if app.sessionListState == .failed {
-                        EmptyState(icon: "exclamationmark.triangle", title: "Couldn’t load sessions",
+                        EmptyState(library: true, icon: "exclamationmark.triangle", title: "Couldn’t load sessions",
                                    message: app.client == nil ? "Check your library in Settings." :
                                      "The session list may be out of date. Try loading it again.",
                                    actionTitle: app.client == nil ? nil : "Reload Sessions",
@@ -139,11 +139,11 @@ struct ImagePane: View {
                     } else if app.sessions.isEmpty && app.sessionListState == .loading {
                         ProgressView("Loading sessions…")
                     } else if app.sessions.isEmpty && app.isHomeServer {
-                        EmptyState(icon: "server.rack", title: "Bring in your first shoot",
+                        EmptyState(library: true, icon: "server.rack", title: "Bring in your first shoot",
                                    message: "Choose a card or folder to add photos to your Home Server.",
                                    actionTitle: "Ingest Photos…", action: { app.beginIngest() })
                     } else {
-                        EmptyState(icon: "photo.on.rectangle.angled",
+                        EmptyState(library: true, icon: "photo.on.rectangle.angled",
                                    title: app.sessions.isEmpty ? "Bring in your first shoot" : "Choose a session",
                                    message: app.sessions.isEmpty
                                      ? "Copy photos from a card or folder. Your originals stay where they are."
@@ -156,7 +156,7 @@ struct ImagePane: View {
                                message: "Try loading this photo again or move to the next one.",
                                actionTitle: "Retry", action: { app.loadCurrent() })
                 } else {
-                    EmptyState(icon: "photo",
+                    EmptyState(library: true, icon: "photo",
                                title: "No photos",
                                message: "This session has no JPG files.")
                 }

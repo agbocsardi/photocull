@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-60 -120 120 120" stroke-linecap="round" stroke-linejoin="round"><title>Áfonya</title><defs>
+  <g id="berryLeaf">
+    <path d="M0 0C-8-4-15-9-13-19L-14-23Q-11-28-10-30L-10-33Q-4-38 0-44C3-39 9-39 10-32L13-30Q17-17 10-8L8-7Q6-2 0 0" fill="#46683a"/>
+    <path d="M0-1Q-10-6-12-17L-11-21L-13-23Q-8-29-9-32L0-43Q-4-29-1-18T0-1" fill="#8da64d"/>
+    <path d="M0 1C3-15-5-23 0-39M-1-15Q5-19 9-25M-1-12L-9-20M-2-26L-7-31M-1-24L6-31" fill="none" stroke="#cad183" stroke-width="1.3"/>
+    <path d="M6-16l2-2M-8-25v-2M-5-13l1 2M1-32h.6" stroke="#ddcd77" stroke-width="1.7"/>
+  </g>
+  <g id="bilberry">
+    <path fill="#263954" d="M-12 0C-13-8-7-12 0-12C8-13 13-7 12 1C12 8 7 12 0 12Q-12 12-12 0"/>
+    <path fill="#526f96" d="M-11 0Q-11-11 0-11Q8-11 9-4C8-1 6-1 5 4Q2 10-6 7Q-11 5-11 0"/>
+    <path fill="#869eb9" d="M-10-2Q-8-9-2-9Q2-9-1-7Q-7-6-10-2"/>
+    <path fill="#1e2c43" d="M0 2L1-2L4-1L7-3L7 1L10 3L6 4L4 7L2 4L-2 5Z"/>
+    <path d="M1 4L4 6L7 4M-7 1h.5M-4-4h1" fill="none" stroke="#9fb4cb" stroke-width="1.3"/>
+  </g>
+  <!-- All stems end at the local origin, which stays behind the sheet. -->
+</defs><g id="afonya">
+    <path d="M0 1C-5-29 17-44 4-82M3-38Q-22-47-34-72M7-55Q28-71 42-69M-16-50Q-30-54-43-42M10-44Q24-48 38-41M0-17L-18-29" fill="none" stroke="#666036" stroke-width="3.3"/>
+    <use href="#berryLeaf" transform="translate(-29 -63) rotate(-36) scale(.8)"/>
+    <use href="#berryLeaf" transform="translate(-21 -54) rotate(-83) scale(.91)"/>
+    <use href="#berryLeaf" transform="translate(6 -76) rotate(17) scale(.88)"/>
+    <use href="#berryLeaf" transform="translate(6 -73) rotate(-29) scale(.63)"/>
+    <use href="#berryLeaf" transform="translate(29 -67) rotate(53) scale(.77)"/>
+    <use href="#berryLeaf" transform="translate(31 -67) rotate(107) scale(.69)"/>
+    <use href="#berryLeaf" transform="translate(4 -29) rotate(82) scale(.96)"/>
+    <use href="#berryLeaf" transform="translate(-4 -17) rotate(-61) scale(.7)"/>
+    <path d="M-17-52Q-24-49-25-37M30-65Q21-63 25-54M32-45L41-38" stroke="#907136" stroke-width="2.1" fill="none"/>
+    <use href="#bilberry" transform="translate(-42 -36) rotate(34) scale(.83)"/>
+    <use href="#bilberry" transform="translate(-23 -32) rotate(-27)"/>
+    <use href="#bilberry" transform="translate(23 -50) rotate(-18) scale(.91)"/>
+    <use href="#bilberry" transform="translate(42 -39) rotate(12)"/>
+    <use href="#berryLeaf" transform="translate(4 -47) rotate(-16) scale(.58)"/>
+  </g>
+</svg>

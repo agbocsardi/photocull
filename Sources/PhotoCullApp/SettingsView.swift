@@ -165,7 +165,7 @@ struct SettingsView: View {
             footer
         }
         .frame(width: 560, height: 500)
-        .background(Palette.window)
+        .background(Palette.paper)
     }
 
     /// Problems from the draft, then the shared action row.
@@ -417,7 +417,7 @@ private struct FoldersTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Metric.sectionGap) {
-                Label("PhotoCull uses the new folder without moving or renaming existing files.",
+                Label("Picnick uses the new folder without moving or renaming existing files.",
                       systemImage: "info.circle")
                     .font(Typo.callout)
                     .foregroundStyle(Palette.secondary)
@@ -502,7 +502,7 @@ private struct FilesTab: View {
                                help: "RAW files to pair with JPGs.",
                                placeholder: "RAF, RW2, …", text: $draft.rawText, readOnly: readOnly)
                 ExtensionField(title: "JPG Extensions",
-                               help: "Files PhotoCull shows for review.",
+                               help: "Files Picnick shows for review.",
                                placeholder: "JPG, JPEG", text: $draft.jpgText, readOnly: readOnly)
             }
             .padding(Metric.sheetPadding)
@@ -526,7 +526,7 @@ private struct ExtensionField: View {
                 .font(Typo.mono)
                 .disabled(readOnly)
                 .help(help)
-            Text("Separate extensions with commas. Case doesn’t matter: PhotoCull saves extensions in uppercase without dots.")
+            Text("Separate extensions with commas. Case doesn’t matter: Picnick saves extensions in uppercase without dots.")
                 .font(Typo.caption)
                 .foregroundStyle(Palette.tertiary)
         }
@@ -593,7 +593,7 @@ private struct GeneralTab: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 220)
-                    .help("Applies only to PhotoCull.")
+                    .help("Applies only to Picnick.")
                 }
                 VStack(alignment: .leading, spacing: Metric.elementGap / 2) {
                     Text("Configuration File").font(Typo.headline).foregroundStyle(Palette.label)

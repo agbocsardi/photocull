@@ -52,6 +52,7 @@ final class Studio {
     var finalizing = false
     private var recent: Set<String> = []
     var syncMessage: String?
+    private(set) var listFailed = false
     private(set) var notes = Notebook()
     private var storageReady = false
     private var flushing = false
@@ -76,7 +77,7 @@ final class Studio {
             storageReady = true
             if let pairing = try Keychain.read() {
                 server = Server(pairing: pairing)
-                serverName = pairing.origin.host ?? "PhotoCull"
+                serverName = pairing.origin.host ?? "Picnick"
             }
         } catch { notice = error.localizedDescription }
     }
@@ -269,6 +270,7 @@ final class Studio {
         server?.transport.invalidateAndCancel()
         server = candidate
         sessions = list
+        listFailed = false
         supportsFinalize = health.finalize == true
         serverName = health.name
         syncMessage = nil
@@ -305,8 +307,14 @@ final class Studio {
             supportsFinalize = health.finalize == true
             serverName = health.name
             sessions = list
+            listFailed = false
             if pending == 0 { syncMessage = nil }
-        } catch { if request == remoteID { syncMessage = error.localizedDescription } }
+        } catch {
+            if request == remoteID {
+                listFailed = true
+                syncMessage = error.localizedDescription
+            }
+        }
     }
 
     func open(_ item: SessionSummary) async {
