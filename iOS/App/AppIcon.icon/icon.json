@@ -1,9 +1,9 @@
 {
-  "fill": { "automatic-gradient": "extended-srgb:0.149,0.243,0.208,1.000" },
+  "fill": { "automatic-gradient": "extended-srgb:0.118,0.220,0.188,1.000" },
   "groups": [{
     "layers": [{
       "image-name": "Iris.svg",
-      "name": "FoldedLeaves",
+      "name": "CompassAperture",
       "position": { "scale": 1.0, "translation-in-points": [0,0] }
     }],
     "name": "Aperture"
