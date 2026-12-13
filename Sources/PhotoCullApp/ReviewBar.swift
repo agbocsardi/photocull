@@ -111,17 +111,21 @@ struct ReviewBar: View {
         let key = decision == .keep ? "Z" : "X"
         let tip = active ? "Clear \(title.lowercased()) (\(key))" : "\(title) (\(key))"
         return Button { app.mark(decision) } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Image(systemName: decision == .keep ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(Typo.iconMedium).foregroundStyle(decision.color)
+                    .font(Typo.iconMedium)
+                    .foregroundStyle(active ? Palette.onDecision : decision.color)
                 if !compact {
-                    Text(title).font(Typo.headline).fixedSize()
+                    Text(title)
+                        .font(Typo.headline)
+                        .foregroundStyle(active ? Palette.onDecision : Palette.label)
+                        .fixedSize()
                     Spacer(minLength: 0)
-                    Keycap(key: key)
+                    Keycap(key: key, inverted: active)
                 }
             }
-            .padding(.horizontal, compact ? 0 : 10)
-            .frame(width: compact ? 36 : 124, height: 34)
+            .padding(.horizontal, compact ? 0 : 12)
+            .frame(width: compact ? 38 : 132, height: 36)
             .contentShape(Rectangle())
         }
         .buttonStyle(ReviewButtonStyle(tint: decision.color, selected: active))
@@ -147,13 +151,23 @@ private struct ReviewButtonStyle: ButtonStyle {
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Metric.radiusCard, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         configuration.label
-            .background(shape.fill(tint.opacity(selected ? 0.26 : hovering ? 0.19 : 0.10)))
-            .overlay(shape.strokeBorder(tint.opacity(selected ? 1 : 0.28), lineWidth: selected ? 2 : 1))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .background(
+                shape.fill(selected ? tint : tint.opacity(hovering ? 0.20 : 0.12))
+            )
+            .overlay(
+                shape.strokeBorder(
+                    selected ? Color.white.opacity(0.18) : tint.opacity(hovering ? 0.55 : 0.34),
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: selected ? tint.opacity(0.22) : .black.opacity(0.12), radius: selected ? 4 : 1, y: 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .offset(y: configuration.isPressed && !reduceMotion ? 1 : 0)
             .onHover { hovering = $0 }
             .animation(reduceMotion ? nil : Motion.fast, value: hovering)
             .animation(reduceMotion ? nil : Motion.fast, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : Motion.fast, value: selected)
     }
 }

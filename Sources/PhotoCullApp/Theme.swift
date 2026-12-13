@@ -32,6 +32,7 @@ enum Palette {
     static let ink = paperTone(0x243529, 0xFAF6E9)
     static let quiet = paperTone(0x646A58, 0xBDC7B5)
     static let moss = paperTone(0x48683D, 0xB3CD98)
+    static let onDecision = paperTone(0xFFFAEB, 0x18241E)
     static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return NSColor(white: dark ? 0.065 : 0.88, alpha: 1)
@@ -49,16 +50,16 @@ enum Palette {
     static let separator     = Color(nsColor: .separatorColor)
     static let border        = Color(nsColor: .separatorColor).opacity(0.6)
 
-    static let accent        = Color.accentColor
-    static let hover         = Color(nsColor: .selectedContentBackgroundColor).opacity(0.10)
+    static let accent        = moss
+    static let hover         = moss.opacity(0.12)
 
-    // Semantic cull states. System colors adapt to light/dark automatically.
-    static let keep          = Color(nsColor: .systemGreen)
-    static let reject        = Color(nsColor: .systemRed)
+    // Semantic cull states in the studio Carpathian palette (moss, terracotta ember, ochre, bilberry).
+    static let keep          = paperTone(0x48683D, 0x9BC489)
+    static let reject        = paperTone(0xA64430, 0xE38B6F)
     static let undecided     = Color(nsColor: .tertiaryLabelColor)
-    static let crop          = Color(nsColor: .systemYellow)
-    static let raw           = Color(nsColor: .systemTeal)
-    static let warning       = Color(nsColor: .systemOrange)
+    static let crop          = paperTone(0xC68F2D, 0xEDB956)
+    static let raw           = paperTone(0x4B6B8C, 0x86A8C2)
+    static let warning       = paperTone(0xB86A2B, 0xEDB956)
 }
 
 // MARK: - Typography
@@ -208,7 +209,7 @@ extension FolderStatus {
 
 // MARK: - Components
 
-/// Native-looking status pill. Tinted text on a low-opacity fill, 4pt radius.
+/// Studio-tinted status badge. Uses deep spruce / warm paper ink when filled.
 struct DecisionBadge: View {
     let text: String
     var color: Color = Palette.secondary
@@ -216,34 +217,35 @@ struct DecisionBadge: View {
     var compact: Bool = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metric.radiusBadge + 1, style: .continuous)
         Text(text)
             .font(compact ? Typo.mini : Typo.caption.weight(.semibold))
-            .foregroundStyle(filled ? Color.white : color)
-            .padding(.horizontal, compact ? 5 : 6)
-            .padding(.vertical, compact ? 2 : 2)
-            .background(
-                RoundedRectangle(cornerRadius: Metric.radiusBadge, style: .continuous)
-                    .fill(filled ? color : color.opacity(0.15))
-            )
+            .tracking(0.3)
+            .foregroundStyle(filled ? Palette.onDecision : color)
+            .padding(.horizontal, compact ? 5 : 7)
+            .padding(.vertical, compact ? 2 : 3)
+            .background(shape.fill(filled ? color : color.opacity(0.14)))
+            .overlay(shape.strokeBorder(color.opacity(filled ? 0 : 0.32), lineWidth: 0.5))
     }
 }
 
 /// Keycap in the macOS cheat-sheet style: quiet, monospaced, low contrast.
 struct Keycap: View {
     let key: String
+    var inverted: Bool = false
     var body: some View {
         Text(key)
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundStyle(Palette.secondary)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(inverted ? Palette.onDecision.opacity(0.85) : Palette.secondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Palette.quaternary.opacity(0.5))
+                    .fill(inverted ? Palette.onDecision.opacity(0.14) : Palette.quaternary.opacity(0.45))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(Palette.separator, lineWidth: 0.5)
+                    .strokeBorder(inverted ? Palette.onDecision.opacity(0.24) : Palette.separator, lineWidth: 0.5)
             )
     }
 }
@@ -257,13 +259,13 @@ struct PaneBadge: View {
     var body: some View {
         Text("\(number)")
             .font(.system(size: 10, weight: .semibold, design: .rounded))
-            .foregroundStyle(focused ? Color.white : Palette.secondary)
+            .foregroundStyle(focused ? Palette.onDecision : Palette.secondary)
             .frame(width: 16, height: 16)
             .background(
-                Circle().fill(focused ? Palette.accent : Palette.secondary.opacity(0.18))
+                Circle().fill(focused ? Palette.accent : Palette.secondary.opacity(0.16))
             )
             .overlay(
-                Circle().strokeBorder(focused ? Color.clear : Palette.secondary.opacity(0.45),
+                Circle().strokeBorder(focused ? Color.clear : Palette.secondary.opacity(0.4),
                                       lineWidth: 1)
             )
             .animation(Motion.fast, value: focused)
@@ -287,7 +289,7 @@ private struct ToolbarButtonBody: View {
     var body: some View {
         configuration.label
             .font(Typo.body)
-            .foregroundStyle(prominent ? Color.white : Palette.label)
+            .foregroundStyle(prominent ? Palette.onDecision : Palette.label)
             .padding(.horizontal, Metric.elementGap)
             .frame(height: Metric.controlHeight)
             .background(
@@ -459,7 +461,7 @@ extension SectionHeader where Trailing == EmptyView {
     }
 }
 
-/// Thin progress line used in session rows.
+/// Thin progress line used in session rows and review bar.
 struct ProgressLine: View {
     let value: Double
     var tint: Color = Palette.accent
@@ -467,11 +469,11 @@ struct ProgressLine: View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Palette.quaternary.opacity(0.35))
-                Capsule().fill(tint.opacity(0.85))
+                Capsule().fill(tint.opacity(0.92))
                     .frame(width: max(0, min(1, value)) * geo.size.width)
             }
         }
-        .frame(height: 2)
+        .frame(height: 3.5)
         .animation(Motion.fast, value: value)
     }
 }

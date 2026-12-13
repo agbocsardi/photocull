@@ -126,7 +126,7 @@ private struct ThumbCell: View {
                     Image(systemName: decision == .keep ? "checkmark.circle.fill" : "xmark.circle.fill")
                         .font(.system(size: 15))
                         .foregroundStyle(decision.color)
-                        .background(Circle().fill(.white).padding(2))
+                        .background(Circle().fill(Palette.onDecision).padding(2))
                         .padding(3)
                 }
             }

@@ -118,8 +118,10 @@ extension Color {
     static let dim = tone(0x646A58, 0xBDC7B5)
     static let printInk = tone(0x243529, 0x243529)
     static let mediaCanvas = Color(white: 32 / 255)
-    static let keepMark = tone(0xA6D4AD, 0xA6D4AD)
-    static let rejectMark = tone(0xF2B29A, 0xF2B29A)
+    static let keepMark = tone(0x9BC489, 0x9BC489)
+    static let rejectMark = tone(0xE38B6F, 0xE38B6F)
+    static let sunMark = tone(0xEDB956, 0xEDB956)
+    static let warmStep = tone(0xFAF6E9, 0xFAF6E9)
 }
 
 extension Font {

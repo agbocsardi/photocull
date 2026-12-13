@@ -121,7 +121,7 @@ struct Stage: View {
                 Text("\(round.cursor + 1) of \(round.frames.count)").font(.subheadline.bold()).monospacedDigit()
                 HStack(spacing: 3) {
                     ForEach(round.frames.indices, id: \.self) { i in
-                        Capsule().fill(i < round.cursor ? Color.keepMark : i == round.cursor ? .white : .white.opacity(0.18))
+                        Capsule().fill(i < round.cursor ? Color.keepMark : i == round.cursor ? Color.warmStep : .white.opacity(0.18))
                             .frame(height: 4)
                     }
                 }
@@ -210,18 +210,22 @@ struct Stage: View {
                 choice(.keep, "Keep", "checkmark", .keepMark)
             }
             if let frame, studio.canEdit {
-                HStack(spacing: 18) {
+                HStack(spacing: 2) {
                     Button { editing = frame } label: {
-                        Label("Crop & tilt", systemImage: "crop").frame(minHeight: 44)
+                        Label("Crop & tilt", systemImage: "crop")
+                            .padding(.horizontal, 12).frame(minHeight: 38)
                     }
+                    Divider().frame(height: 16).overlay(.white.opacity(0.14))
                     Button {
                         var edits = frame.edits
                         edits.rotation = (edits.rotation + 1) % 4
                         studio.adjust(edits, for: frame)
                     } label: {
-                        Label("Rotate", systemImage: "rotate.right").frame(minHeight: 44)
+                        Label("Rotate", systemImage: "rotate.right")
+                            .padding(.horizontal, 12).frame(minHeight: 38)
                     }
                     if !frame.edits.isEmpty || (round.isRemote && studio.mark(of: frame) != .fresh) {
+                        Divider().frame(height: 16).overlay(.white.opacity(0.14))
                         Menu {
                             if !frame.edits.isEmpty {
                                 Button(showOriginal ? "Show edits" : "Show original") {
@@ -237,11 +241,16 @@ struct Stage: View {
                                 Button("Clear mark") { studio.edit([.decision(.undecided)], stem: photo.stem) }
                             }
                         } label: {
-                            Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+                            Image(systemName: "ellipsis.circle").font(.body).frame(width: 38, height: 38)
                         }.accessibilityLabel("Photo options")
                     }
-                }.font(.subheadline.weight(.medium)).foregroundStyle(frame.edits.isEmpty ? .white : Color.keepMark)
-                    .disabled(!ready)
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(frame.edits.isEmpty ? Color.warmStep.opacity(0.92) : Color.sunMark)
+                .padding(.horizontal, 4)
+                .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 1))
+                .disabled(!ready)
                 if !compact && !round.isRemote {
                     Text(showOriginal ? "Showing original" : zoom > 1 ? "Double tap to fit" :
                             "Swipe left to set aside, right to keep")
@@ -253,17 +262,23 @@ struct Stage: View {
 
     private func choice(_ mark: Mark, _ title: String, _ symbol: String, _ color: Color) -> some View {
         let enabled = mark == .later ? !exiting : studio.canEdit && ready
-        let size: CGFloat = compact || mark == .later ? 52 : 70
+        let size: CGFloat = compact || mark == .later ? 52 : 68
+        let isLater = mark == .later
         return Button { commit(mark) } label: {
-            VStack(spacing: 9) {
-                Image(systemName: symbol).font(.system(size: mark == .later ? 19 : 26, weight: .semibold))
-                    .foregroundStyle(mark == .later ? .white : Color.printInk)
+            VStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: isLater ? 19 : 25, weight: .semibold))
+                    .foregroundStyle(isLater ? Color.warmStep.opacity(0.9) : Color.printInk)
                     .frame(width: size, height: size)
-                    .background(mark == .later ? .white.opacity(0.13) : color, in: Circle())
-                    .frame(height: compact ? 52 : 70)
+                    .background(isLater ? Color.white.opacity(0.10) : color, in: Circle())
+                    .overlay(Circle().strokeBorder(isLater ? Color.white.opacity(0.16) : Color.white.opacity(0.22), lineWidth: 1))
+                    .shadow(color: isLater ? .clear : color.opacity(0.22), radius: 6, y: 2)
+                    .frame(height: compact ? 52 : 68)
                 Text(title).font(.footnote.weight(.semibold))
-            }.frame(minWidth: 62).opacity(enabled ? 1 : 0.4)
-        }.disabled(!enabled).accessibilityLabel(title).accessibilityRemoveTraits(.isSelected)
+                    .foregroundStyle(isLater ? .white.opacity(0.75) : Color.warmStep.opacity(0.92))
+            }.frame(minWidth: 64).opacity(enabled ? 1 : 0.4)
+        }
+        .buttonStyle(TactileCircleStyle())
+        .disabled(!enabled).accessibilityLabel(title).accessibilityRemoveTraits(.isSelected)
     }
 
     private func commit(_ mark: Mark) {
@@ -329,5 +344,16 @@ struct Finish: View {
                 .font(.title.bold().monospacedDigit()).foregroundStyle(Color.pine)
             Text(title).font(.subheadline).foregroundStyle(Color.dim)
         }.frame(maxWidth: .infinity).accessibilityElement(children: .combine)
+    }
+}
+
+private struct TactileCircleStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduced ? 0.94 : 1)
+            .offset(y: configuration.isPressed && !reduced ? 1.5 : 0)
+            .animation(reduced ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
