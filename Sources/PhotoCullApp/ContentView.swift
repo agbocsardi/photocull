@@ -321,7 +321,7 @@ struct StatusBar: View {
                 .truncationMode(.head)
                 .layoutPriority(-1)
             Text("·").foregroundStyle(Palette.tertiary)
-            Text("\(sessions) \(sessions == 1 ? "session" : "sessions")")
+            Text(app.sessionListState.notice ?? "\(sessions) \(sessions == 1 ? "session" : "sessions")")
                 .font(Typo.number)
                 .fixedSize()
             if undecided > 0 {
@@ -348,6 +348,7 @@ struct StatusBar: View {
             ? "Culling the Home Server at \(HomeServerSettings.shared.server).\n"
                 + "Photos stream from the server; previews are cached on this Mac."
             : "Culling this Mac's library: \(PCConfig.abbreviateHome(app.cfg.paths.inbox))"
+        if let notice = app.sessionListState.notice { return source + "\n" + notice }
         return source + "\n\(sessions) sessions, \(undecided) photos still undecided."
     }
 

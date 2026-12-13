@@ -130,13 +130,27 @@ struct ImagePane: View {
                         ProgressView().controlSize(.small)
                     }
                 } else if app.activeDate == nil {
-                    EmptyState(icon: "photo.on.rectangle.angled",
-                               title: app.sessions.isEmpty ? "Bring in your first shoot" : "Choose a session",
-                               message: app.sessions.isEmpty
-                                 ? "Copy photos from a card or folder. Your originals stay where they are."
-                                 : "Choose a date in the sidebar to review its photos.",
-                               actionTitle: app.sessions.isEmpty ? "Ingest Photos…" : nil,
-                               action: app.sessions.isEmpty ? { app.beginIngest() } : nil)
+                    if app.sessionListState == .failed {
+                        EmptyState(icon: "exclamationmark.triangle", title: "Couldn’t load sessions",
+                                   message: app.client == nil ? "Check your library in Settings." :
+                                     "The session list may be out of date. Try loading it again.",
+                                   actionTitle: app.client == nil ? nil : "Reload Sessions",
+                                   action: { app.reloadLibrary() })
+                    } else if app.sessions.isEmpty && app.sessionListState == .loading {
+                        ProgressView("Loading sessions…")
+                    } else if app.sessions.isEmpty && app.isHomeServer {
+                        EmptyState(icon: "server.rack", title: "Bring in your first shoot",
+                                   message: "Choose a card or folder to add photos to your Home Server.",
+                                   actionTitle: "Ingest Photos…", action: { app.beginIngest() })
+                    } else {
+                        EmptyState(icon: "photo.on.rectangle.angled",
+                                   title: app.sessions.isEmpty ? "Bring in your first shoot" : "Choose a session",
+                                   message: app.sessions.isEmpty
+                                     ? "Copy photos from a card or folder. Your originals stay where they are."
+                                     : "Choose a date in the sidebar to review its photos.",
+                                   actionTitle: app.sessions.isEmpty ? "Ingest Photos…" : nil,
+                                   action: app.sessions.isEmpty ? { app.beginIngest() } : nil)
+                    }
                 } else if app.currentPair != nil {
                     EmptyState(icon: "exclamationmark.triangle", title: "Preview unavailable",
                                message: "Try loading this photo again or move to the next one.",

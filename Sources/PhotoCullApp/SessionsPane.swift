@@ -90,7 +90,11 @@ private struct NoSessionsState: View {
 
     var body: some View {
         VStack(spacing: Metric.elementGap + 2) {
-            Text("Sessions appear here by capture date.")
+            Image(systemName: "leaf.fill")
+                .font(Typo.iconLarge)
+                .foregroundStyle(Palette.moss)
+                .accessibilityHidden(true)
+            Text(app.sessionListState == .failed ? "Check your library connection." : "Sessions appear here by capture date.")
                 .font(Typo.callout)
                 .foregroundStyle(Palette.secondary)
                 .multilineTextAlignment(.center)

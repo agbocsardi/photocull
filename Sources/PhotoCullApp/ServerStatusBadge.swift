@@ -42,7 +42,7 @@ struct ServerStatusBadge: View {
             } else if status.unsynced > 0 {
                 Text("\(status.unsynced) unsynced")
             } else {
-                Text("Synced")
+                Text(app.sessionListState.notice ?? "Synced")
             }
             if let queue = app.immichQueue, queue.pending + queue.failed > 0 {
                 Text("Immich \(queue.pending)")

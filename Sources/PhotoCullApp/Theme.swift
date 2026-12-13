@@ -19,6 +19,11 @@ import PhotoCullCore
 /// Semantic colors. These follow the system appearance (light/dark) and the
 /// user's accent color, so the app looks at home in either mode.
 enum Palette {
+    static let moss = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.70, green: 0.80, blue: 0.60, alpha: 1)
+            : NSColor(srgbRed: 0.28, green: 0.41, blue: 0.24, alpha: 1)
+    })
     static let canvas = Color(nsColor: NSColor(name: nil) { appearance in
         let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         return NSColor(white: dark ? 0.065 : 0.88, alpha: 1)
@@ -57,6 +62,7 @@ enum Typo {
     static let largeTitle = Font.system(size: 26, weight: .bold)
     static let title1     = Font.system(size: 22, weight: .regular)
     static let title2     = Font.system(size: 17, weight: .regular)
+    static let invitation = Font.system(.title2, design: .serif).weight(.medium)
     static let title3     = Font.system(size: 15, weight: .semibold)
     static let headline   = Font.system(size: 13, weight: .semibold)
     static let body       = Font.system(size: 13, weight: .regular)
@@ -306,14 +312,15 @@ struct EmptyState: View {
         VStack(spacing: Metric.elementGap + 2) {
             Image(systemName: icon)
                 .font(Typo.iconLarge)
-                .foregroundStyle(Palette.quaternary)
+                .foregroundStyle(icon == "exclamationmark.triangle" ? Palette.warning : Palette.moss)
             Text(title)
-                .font(Typo.title3)
-                .foregroundStyle(Palette.secondary)
+                .font(Typo.invitation)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(Palette.label)
             if let message {
                 Text(message)
                     .font(Typo.callout)
-                    .foregroundStyle(Palette.tertiary)
+                    .foregroundStyle(Palette.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
             }
