@@ -26,71 +26,88 @@ private enum StudioArt {
         else { return nil }
         return Image(nsImage: image)
     }
+    static let clearing = load("clearing.png")
+    static let lastLight = load("last-light.png")
     static let aperture = load("icon-192.png")
-    static let sprig = load("bilberry.png")
-    static let bird = load("bullfinch.png")
+    static let edelweissStem = load("edelweiss-stem.png")
+    static let edelweissBuds = load("edelweiss-buds.png")
+    static let edelweissCrown = load("edelweiss-crown.png")
     #else
-    static let aperture: Image? = Image("Aperture")
-    static let sprig: Image? = Image("Bilberry")
-    static let bird: Image? = Image("Bullfinch")
+    static let aperture: Image? = Image(decorative: "Aperture")
+    static let edelweissStem: Image? = Image(decorative: "EdelweissStem")
+    static let edelweissBuds: Image? = Image(decorative: "EdelweissBuds")
+    static let edelweissCrown: Image? = Image(decorative: "EdelweissCrown")
     #endif
 }
 
+#if os(macOS)
+struct ClearingHeader: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if let scene = scheme == .dark ? StudioArt.lastLight : StudioArt.clearing {
+            scene.resizable()
+                .frame(width: 336, height: 224)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 20, topTrailingRadius: 20))
+                .accessibilityHidden(true)
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 8) {
+                        PicnickAperture()
+                        Text("Picnick")
+                            .font(.system(size: 24, weight: .semibold, design: .serif))
+                            .foregroundStyle(Color(red: 0.14, green: 0.21, blue: 0.16))
+                    }
+                    .padding(16)
+                }
+        } else {
+            PicnickAperture().padding(.top, 16)
+        }
+    }
+}
+#endif
+
 struct PicnickAperture: View {
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @Binding var revealed: Bool
     var size: CGFloat = 40
 
     var body: some View {
-        if let aperture = StudioArt.aperture, StudioArt.bird != nil {
-            Button { revealed.toggle() } label: {
-                aperture.resizable()
-                    .frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: size * 0.28))
-                    .rotationEffect(.degrees(revealed && !reduced ? -9 : 0))
-                    .animation(reduced ? nil : .easeOut(duration: 0.15), value: revealed)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            // Tab belongs to pane navigation in the Mac review window.
-            .keyboardShortcut("b", modifiers: [.command, .option])
-            .accessibilityLabel("Picnick aperture")
-            .accessibilityValue(revealed ? "Bullfinch visible" : "Bullfinch hidden")
-            .help(revealed ? "Hide the bullfinch" : "Look behind the edge")
+        if let aperture = StudioArt.aperture {
+            aperture.resizable()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.28))
+                .accessibilityHidden(true)
         } else {
             Image(systemName: "camera.aperture").font(.title).accessibilityHidden(true)
         }
     }
 }
 
-// Attach behind an opaque top edge. The fixed window clips the hidden part of
-// the drawings even at rounded corners and never enlarges the row's hit area.
-struct PicnickPerch: View {
+/// Small Carpathian edelweiss that grows and blooms gradually with session progress (0...1).
+struct EdelweissBloom: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
-    let revealed: Bool
-    var rustle = false
+    let progress: Double
+    var size: CGFloat = 38
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            if let bird = StudioArt.bird {
-                bird.resizable().frame(width: 78, height: 52)
-                    .rotationEffect(.degrees(revealed ? -6 : 12), anchor: .bottom)
-                    .offset(x: revealed ? 51 : 64, y: revealed ? 10 : 74)
-                    .animation(reduced ? nil : .easeInOut(duration: 0.26).delay(revealed ? 0.17 : 0),
-                               value: revealed)
-            }
-            if let sprig = StudioArt.sprig {
-                sprig.resizable().frame(width: 58, height: 58)
-                    .rotationEffect(.degrees(revealed || rustle ? 6 : -8), anchor: .bottom)
-                    .offset(x: 6, y: revealed ? 11 : rustle ? 26 : 44)
-                    .animation(reduced ? nil : .easeInOut(duration: 0.18).delay(revealed || rustle ? 0.125 : 0),
-                               value: revealed || rustle)
-            }
+        let p = max(0, min(1, progress))
+        let stemScale = 0.28 + 0.72 * sqrt(p)
+        let buds = max(0, min(1, (p - 0.25) / 0.45))
+        let crown = max(0, min(1, (p - 0.55) / 0.45))
+        let tilt = p * 7 - 5
+
+        ZStack {
+            StudioArt.edelweissStem?.resizable().scaledToFit()
+                .opacity(p == 0 ? 0.55 : 0.72 + 0.28 * p)
+            StudioArt.edelweissBuds?.resizable().scaledToFit()
+                .scaleEffect(0.45 + 0.55 * buds, anchor: UnitPoint(x: 0.5, y: 0.55))
+                .opacity(buds)
+            StudioArt.edelweissCrown?.resizable().scaledToFit()
+                .scaleEffect(0.35 + 0.65 * crown, anchor: UnitPoint(x: 0.46, y: 0.32))
+                .opacity(crown)
         }
-        .frame(width: 136, height: 60, alignment: .topLeading)
-        .clipped()
-        .offset(x: -16, y: -60)
+        .frame(width: size, height: size * 1.125)
+        .scaleEffect(stemScale, anchor: .bottom)
+        .rotationEffect(.degrees(reduced ? 0 : tilt), anchor: .bottom)
+        .animation(reduced ? nil : .timingCurve(0.24, 0.58, 0.32, 1, duration: 0.45), value: p)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

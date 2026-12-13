@@ -143,15 +143,15 @@ struct ImagePane: View {
                     } else if app.sessions.isEmpty && app.sessionListState == .loading {
                         ProgressView("Loading sessions…")
                     } else if app.sessions.isEmpty && app.isHomeServer {
-                        EmptyState(library: true, icon: "server.rack", title: "Bring in your first shoot",
+                        EmptyState(library: true, icon: "server.rack", title: "No sessions yet",
                                    message: "Choose a card or folder to add photos to your Home Server.",
                                    actionTitle: "Ingest Photos…", action: { app.beginIngest() })
                     } else {
                         EmptyState(library: true, icon: "photo.on.rectangle.angled",
-                                   title: app.sessions.isEmpty ? "Bring in your first shoot" : "Choose a session",
+                                   title: app.sessions.isEmpty ? "No sessions yet" : "Pick a session",
                                    message: app.sessions.isEmpty
-                                     ? "Copy photos from a card or folder. Your originals stay where they are."
-                                     : "Choose a date in the sidebar to review its photos.",
+                                     ? "Copy photos from a card or folder. Originals aren’t modified."
+                                     : "Select a date in the sidebar to start culling.",
                                    actionTitle: app.sessions.isEmpty ? "Ingest Photos…" : nil,
                                    action: app.sessions.isEmpty ? { app.beginIngest() } : nil)
                     }

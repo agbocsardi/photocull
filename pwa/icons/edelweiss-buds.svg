@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-48 -102 96 108" stroke-linecap="round" stroke-linejoin="round">
+<title>Havasi gyopár · side blooms</title>
+<defs>
+  <filter id="fibres" x="-14%" y="-14%" width="128%" height="128%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency=".26" numOctaves="3" seed="23" result="tooth"/>
+    <feDisplacementMap in="SourceGraphic" in2="tooth" scale="1.85" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <g id="wool">
+    <path fill="#b5bf9e" d="M0 1C-6-4-4-13 0-21Q8-6 0 1"/>
+    <path fill="#fff9df" d="M0 0C-6-7-1-17 0-21Q1-12 0 0"/>
+    <path d="M0-3L0-14" stroke="#dbdcca" stroke-width="1.2"/>
+  </g>
+  <g id="gyopar" filter="url(#fibres)">
+    <use href="#wool" transform="rotate(4) scale(1 1.16)"/><use href="#wool" transform="rotate(41) scale(.83 .8)"/>
+    <use href="#wool" transform="rotate(78) scale(1.05 1.03)"/><use href="#wool" transform="rotate(123) scale(.89 .88)"/>
+    <use href="#wool" transform="rotate(159) scale(1 1.2)"/><use href="#wool" transform="rotate(207) scale(1.2 .78)"/>
+    <use href="#wool" transform="rotate(253) scale(1 1.02)"/><use href="#wool" transform="rotate(295) scale(1.08 1.15)"/>
+    <use href="#wool" transform="rotate(328) scale(.9 .78)"/>
+    <g fill="#c18d3e" stroke="#f9e3a8" stroke-width="1.6">
+      <circle cy="-4" r="3.6"/><circle cx="4.3" cy="-.5" r="3.2"/><circle cx="2" cy="4" r="3.3"/><circle cx="-3.6" cy="2.4" r="3.6"/><circle cx="-4.2" cy="-2" r="2.6"/>
+    </g><circle r="2.4" fill="#f5ce61"/>
+  </g>
+</defs>
+<g>
+  <use href="#gyopar" transform="translate(24 -43) rotate(20) scale(.74)"/>
+  <use href="#gyopar" transform="translate(-26 -45) rotate(-17) scale(.66)"/>
+</g>
+</svg>

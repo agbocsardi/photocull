@@ -26,6 +26,7 @@ struct Stage: View {
     private var frame: Frame? { round.current.map(studio.live) }
     private var ready: Bool { current != nil && loaded == frame && !exiting }
     private var compact: Bool { height == .compact }
+    private var progress: Double { round.frames.isEmpty ? 0 : Double(round.cursor) / Double(round.frames.count) }
 
     var body: some View {
         if let frame {
@@ -39,6 +40,11 @@ struct Stage: View {
                 }
             }
             .padding(.horizontal, 14).padding(.bottom, compact ? 0 : 14)
+            .overlay(alignment: .bottomTrailing) {
+                EdelweissBloom(progress: progress, size: compact ? 28 : 34)
+                    .padding(.trailing, compact ? 10 : 18)
+                    .padding(.bottom, compact ? 4 : 8)
+            }
             .foregroundStyle(.white)
             .background(Color.mediaCanvas.ignoresSafeArea())
             .environment(\.colorScheme, .dark)
@@ -281,9 +287,9 @@ struct Finish: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 24) {
-                Coast(title: "A good place\nto pause.", dusk: true).multilineTextAlignment(.leading)
+                Clearing(title: "Round\ndone.", dusk: true).multilineTextAlignment(.leading)
                 Text(round.title).font(.system(.title2, design: .serif, weight: .semibold))
-                    .padding(.bottom, 32)
+                    .padding(.bottom, 28)
                 HStack {
                     tally(.keep, "Kept")
                     tally(.later, round.isRemote ? "Skipped" : "Later")
@@ -292,14 +298,17 @@ struct Finish: View {
                 .padding(.vertical, 16)
                 .background(Color.raisedPaper, in: RoundedRectangle(cornerRadius: 18))
                 .shadow(color: .black.opacity(0.08), radius: 5, y: 3)
-                .background(alignment: .topTrailing) { PicnickPerch(revealed: settled) }
+                .background(alignment: .topTrailing) {
+                    EdelweissBloom(progress: settled ? 1 : 0.35, size: 42)
+                        .offset(x: -18, y: -44)
+                }
                 .onAppear { settled = true }
                 if round.isRemote {
                     SyncLine()
-                    Text(studio.supportsFinalize ? "Return to the session to review and finalize when you’re ready." : "Finish the session on your Mac.")
+                    Text(studio.supportsFinalize ? "Go back to the session to finalize." : "Finish the session on your Mac.")
                 } else {
-                    Text(round.isSample ? "Your practice round is complete. Your library hasn’t changed." :
-                         "Nothing has been deleted. You can revisit these choices whenever you like.")
+                    Text(round.isSample ? "Practice round done. Your library wasn’t touched." :
+                         "Nothing was deleted. You can change these anytime.")
                 }
                 Primary(label: round.isSample ? "Back to Picnick" : "Done", icon: "checkmark") { studio.round = nil }
                 if !round.isSample && !round.isRemote && !studio.setAside.isEmpty {

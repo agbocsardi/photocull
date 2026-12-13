@@ -16,10 +16,10 @@ struct Review: View {
         ScrollView {
             if photos.isEmpty {
                 ContentUnavailableView(mark == .keep ? "No keepers yet" : "Nothing set aside", systemImage: "tray",
-                                       description: Text("Your choices will wait here for a second look."))
+                                       description: Text("Photos you mark show up here."))
             } else {
-                Text(mark == .keep ? "Select keepers to add to an album. Put back returns them to the unseen photos." :
-                     "Tap to select. Press and hold for a closer look. Nothing leaves Apple Photos until you confirm.")
+                Text(mark == .keep ? "Pick photos to add to an album, or put them back." :
+                     "Tap to select, press and hold to preview. Nothing is deleted until you confirm.")
                     .foregroundStyle(.secondary).font(.subheadline).padding()
                 LazyVGrid(columns: [.init(.adaptive(minimum: 102), spacing: 4)], spacing: 4) {
                     ForEach(photos) { photo in

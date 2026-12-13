@@ -22,10 +22,10 @@
 <!-- Pairing / unreachable host -->
 <section id="view-pair" class="view pair" hidden>
   <div class="pair-card">
-    <span class="perch" aria-hidden="true"></span>
-    <button class="aperture pair-icon" type="button" aria-label="Show bullfinch" aria-pressed="false">
-      <img src="./icons/icon-192.png" alt="" width="64" height="64">
-    </button>
+    <div class="clearing">
+      <img class="aperture" src="./icons/icon-192.png" alt="" width="40" height="40">
+      <span>Picnick</span>
+    </div>
     <h1 id="pair-title">Pair with your Mac</h1>
     <p id="pair-body">
       In Picnick on your Mac, turn on <strong>Cull from phone</strong>. Scan the QR code or paste the link below.
@@ -44,9 +44,7 @@
   <header class="page-head">
     <div class="head-line">
       <div class="brand">
-        <button class="aperture" type="button" aria-label="Show bullfinch" aria-pressed="false">
-          <img src="./icons/icon-192.png" width="36" height="36" alt="">
-        </button>
+        <img class="aperture" src="./icons/icon-192.png" width="36" height="36" alt="">
         <h1>Picnick</h1>
       </div>
       <span id="host-name" class="host"></span>
@@ -69,7 +67,6 @@
         <button id="refresh" class="mini-btn" type="button">Refresh</button>
       </span>
     </div>
-    <span class="perch" aria-hidden="true"></span>
   </header>
   <div id="session-scroll" class="scroll">
     <div id="list-error" class="notice" hidden>
@@ -199,6 +196,11 @@
         <button id="crop-apply" class="btn crop-action crop-apply" type="button">Apply</button>
       </div>
     </div>
+    <span id="session-bloom" class="session-bloom" aria-hidden="true" hidden>
+      <span class="bloom-stem"></span>
+      <span class="bloom-buds"></span>
+      <span class="bloom-crown"></span>
+    </span>
   </div>
 </section>
 

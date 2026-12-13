@@ -310,9 +310,7 @@ private struct ToolbarButtonBody: View {
 
 /// Native-style empty state: icon, one line of explanation, optional call to action.
 struct EmptyState: View {
-    @State private var exploring = false
-    @State private var revealed = false
-    private var hasPerch: Bool { library && icon != "exclamationmark.triangle" }
+    private var hasClearing: Bool { library && icon != "exclamationmark.triangle" }
     var library = false
     let icon: String
     let title: String
@@ -323,27 +321,35 @@ struct EmptyState: View {
     var body: some View {
         Group {
             if library {
-                content
-                    .padding(32)
-                    .background(Palette.raised, in: RoundedRectangle(cornerRadius: 20))
-                    .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
-                    .background(alignment: .topTrailing) {
-                        if hasPerch { PicnickPerch(revealed: revealed, rustle: exploring) }
+                ViewThatFits {
+                    if hasClearing {
+                        VStack(spacing: 0) {
+                            ClearingHeader()
+                            content(showIcon: false)
+                                .padding(20)
+                                .frame(width: 336)
+                        }
                     }
-                    .onHover { exploring = $0 }
+                    content().padding(24)
+                }
+                .background {
+                    RoundedRectangle(cornerRadius: 20)
+                        .fill(Palette.raised)
+                        .shadow(color: .black.opacity(0.09), radius: 8, y: 4)
+                }
             } else {
-                content
+                content()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(Metric.sectionGap)
     }
 
-    private var content: some View {
+    private func content(showIcon: Bool = true) -> some View {
         VStack(spacing: Metric.elementGap + 2) {
-            if hasPerch {
-                PicnickAperture(revealed: $revealed, size: 56)
-            } else {
+            if showIcon && hasClearing {
+                PicnickAperture(size: 56)
+            } else if showIcon {
                 Image(systemName: icon)
                     .font(Typo.iconLarge)
                     .foregroundStyle(icon == "exclamationmark.triangle" ? Palette.warning : Palette.moss)
@@ -360,9 +366,17 @@ struct EmptyState: View {
                     .frame(maxWidth: 320)
             }
             if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(ToolbarButtonStyle(prominent: true))
-                    .padding(.top, 2)
+                if hasClearing {
+                    Button(actionTitle, action: action)
+                        .buttonStyle(.borderedProminent)
+                        .tint(Palette.moss)
+                        .foregroundStyle(Palette.raised)
+                        .controlSize(.large)
+                } else {
+                    Button(actionTitle, action: action)
+                        .buttonStyle(ToolbarButtonStyle(prominent: true))
+                        .padding(.top, 2)
+                }
             }
         }
     }

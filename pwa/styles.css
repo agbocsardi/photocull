@@ -114,10 +114,6 @@ button {
   max-width: 420px;
   text-align: center;
 }
-.pair-icon {
-  border-radius: 16px;
-  margin-bottom: 20px;
-}
 .pair-card h1 {
   font-size: 20px;
   font-weight: 600;
@@ -793,13 +789,40 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 }
 .pair { overflow-y: auto; justify-content: safe center; }
 .pair-card {
+  --gutter: clamp(16px, 5vw, 32px);
   width: 100%;
   max-width: 26rem;
-  padding: clamp(16px, 5vw, 32px);
+  padding: var(--gutter);
   background: var(--ink-1);
   border-radius: 24px;
   margin-block: 48px 16px;
   flex: none;
+}
+/* The sky above the ridge is reserved for the aperture and wordmark. */
+.clearing {
+  margin: calc(-1 * var(--gutter)) calc(-1 * var(--gutter)) 20px;
+  aspect-ratio: 3 / 2;
+  background: #f9eac0 url(./icons/clearing.png) center / cover no-repeat;
+  border-radius: 24px 24px 0 0;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 5%;
+  color: #243529;
+}
+.clearing span { font: 600 clamp(21px, 6vw, 28px)/44px Georgia, serif; letter-spacing: -.04em; }
+@media (prefers-color-scheme: dark) {
+  .clearing { background-image: url(./icons/last-light.png); }
+}
+@media (max-height: 640px) {
+  .clearing {
+    margin: 0 0 12px;
+    aspect-ratio: auto;
+    background: none;
+    color: var(--text);
+    justify-content: center;
+    padding: 0;
+  }
 }
 .pair-card h1 { font-size: 1.8rem; }
 .pair-form { flex-direction: column; gap: 12px; }
@@ -819,9 +842,7 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 :is(.pair, .sessions) :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 .brand { display: flex; align-items: center; gap: 8px; }
-.aperture { display: inline-grid; place-items: center; min-width: 44px; min-height: 44px; border-radius: 12px; }
-.aperture img { border-radius: 28%; }
-.aperture:active { filter: brightness(.9); }
+.aperture { display: block; border-radius: 28%; }
 .pair, .sessions {
   background-image: linear-gradient(135deg, #edb9561a, transparent 50%, #48683d17);
 }
@@ -847,63 +868,48 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
   box-shadow: 0 2px 3px #16241412, 0 12px 32px #1624140d;
 }
 
-/* Clip the visitor at the paper edge, independently of controls and focus rings. */
-.perch {
-  display: block;
-  width: 136px;
-  height: 60px;
-  position: relative;
-  overflow: hidden;
-  pointer-events: none;
-}
-.pair-card .perch { position: absolute; bottom: 100%; right: 16px; }
-.page-head .perch { height: 18px; margin: 0 16px 0 auto; }
-.page-head:has(.aperture[aria-pressed=true]) .perch { height: 60px; }
-.perch::before, .perch::after {
-  content: "";
+.controls-wrap { position: relative; }
+
+/* Small Carpathian edelweiss in the corner of the review chrome, blooming with session progress. */
+.session-bloom {
   position: absolute;
+  right: max(10px, env(safe-area-inset-right));
+  bottom: max(8px, env(safe-area-inset-bottom));
+  width: 30px;
+  height: 34px;
+  pointer-events: none;
   transform-origin: bottom center;
+  transform: scale(var(--stem-scale, 0.28)) rotate(var(--tilt, 0deg));
+}
+.session-bloom[hidden] { display: none; }
+.session-bloom > span {
+  position: absolute;
+  inset: 0;
   background: center / contain no-repeat;
 }
-.perch::before {
-  width: 78px;
-  height: 52px;
-  left: 51px;
-  bottom: -2px;
-  background-image: url(./icons/bullfinch.png);
-  transform: translate(13px, 64px) rotate(12deg);
+.bloom-stem {
+  background-image: url(./icons/edelweiss-stem.png);
+  opacity: var(--stem-opacity, 0.55);
 }
-.perch::after {
-  width: 58px;
-  height: 58px;
-  left: 6px;
-  bottom: -9px;
-  background-image: url(./icons/bilberry.png);
-  transform: translateY(33px) rotate(-8deg);
+.bloom-buds {
+  background-image: url(./icons/edelweiss-buds.png);
+  transform-origin: 50% 55%;
+  transform: scale(var(--buds-scale, 0.45));
+  opacity: var(--buds, 0);
 }
-.page-head .perch::after { transform: translateY(39px) rotate(-8deg); }
-.pair-card:has(#pair-submit:active, #pair-submit:disabled) .perch::after {
-  transform: translateY(15px) rotate(6deg);
+.bloom-crown {
+  background-image: url(./icons/edelweiss-crown.png);
+  transform-origin: 46% 32%;
+  transform: scale(var(--crown-scale, 0.35));
+  opacity: var(--crown, 0);
 }
-:is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::before {
-  transform: rotate(-6deg);
-}
-:is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::after {
-  transform: rotate(6deg);
+@media (prefers-reduced-motion: reduce) {
+  .session-bloom { transform: scale(var(--stem-scale, 0.28)); }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .aperture img { transition: transform 150ms ease-out; }
-  .aperture[aria-pressed=true] img { transform: rotate(-9deg); }
-  .page-head .perch { transition: height 180ms ease-in-out; }
-  .perch::before { transition: transform 260ms ease-in-out; }
-  .perch::after { transition: transform 180ms ease-in-out; }
-  :is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::before {
-    transition-delay: 170ms;
-  }
-  :is(.pair-card, .page-head):has(.aperture[aria-pressed=true]) .perch::after,
-  .pair-card:has(#pair-submit:active, #pair-submit:disabled) .perch::after {
-    transition-delay: 125ms;
-  }
+  .session-bloom { transition: transform 450ms cubic-bezier(.24,.58,.32,1); }
+  .bloom-stem { transition: opacity 450ms ease-out; }
+  .bloom-buds, .bloom-crown { transition: transform 450ms cubic-bezier(.24,.58,.32,1), opacity 450ms ease-out; }
   :is(#pair-submit, #list-error-retry):active { transform: translateY(2px); }
 }
 @media (max-height: 420px) {

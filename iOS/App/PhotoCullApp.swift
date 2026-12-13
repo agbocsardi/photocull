@@ -156,19 +156,19 @@ struct Primary: View {
     }
 }
 
-struct Coast: View {
+struct Clearing: View {
     let title: String
     var dusk = false
     var action: (() -> Void)?
 
     var body: some View {
-        Image(uiImage: UIImage(named: dusk ? "Dusk" : "Coast") ?? UIImage()).resizable().aspectRatio(1.5, contentMode: .fit)
+        Image(uiImage: UIImage(named: dusk ? "LastLight" : "Clearing") ?? UIImage()).resizable().aspectRatio(1.5, contentMode: .fit)
             .accessibilityHidden(true)
             .overlay(alignment: .topLeading) {
                 GeometryReader { geo in
-                    Text(title).font(.book(geo.size.width * 0.092)).tracking(-0.9)
+                    Text(title).font(.book(geo.size.width * 0.084)).tracking(-0.9)
                         .lineSpacing(-3).foregroundStyle(Color.printInk)
-                        .padding(geo.size.width * 0.065)
+                        .padding(geo.size.width * 0.055)
                 }
             }
             .overlay(alignment: .bottomLeading) {
@@ -216,22 +216,17 @@ struct Row: View {
 }
 
 struct Welcome: View {
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var revealed = false
     @AppStorage("showHomeServer") private var showHomeServer = false
     @Environment(Studio.self) private var studio
 
     var body: some View {
         HStack(spacing: 9) {
-            PicnickAperture(revealed: $revealed)
+            PicnickAperture()
             Text("Picnick").font(.system(.title, design: .serif, weight: .semibold)).tracking(-0.9)
             Spacer()
             CircleButton(title: "Settings", icon: "gearshape") { studio.panel = .serverSettings }
         }.padding(.vertical, 4)
-        Coast(title: "A few photos\nat a time.")
-            .background(alignment: .topTrailing) { PicnickPerch(revealed: revealed) }
-            .padding(.top, revealed ? 32 : 0)
-            .animation(reduced ? nil : .easeInOut(duration: 0.18), value: revealed)
+        Clearing(title: "Sort your\nphotos.")
         VStack(alignment: .leading, spacing: 12) {
             if showHomeServer {
                 Text("Choose a library").font(.title2.weight(.semibold))
@@ -247,7 +242,7 @@ struct Welcome: View {
         Button { studio.sample() } label: {
             HStack(spacing: 19) {
                 ZStack {
-                    ForEach([2, 3, 0], id: \.self) { i in
+                    ForEach([2, 3, 5], id: \.self) { i in
                         Thumbnail(frame: Frame(id: "sample-\(i)", sample: i))
                             .frame(width: 42, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
                             .padding(3).background(.white, in: RoundedRectangle(cornerRadius: 7))

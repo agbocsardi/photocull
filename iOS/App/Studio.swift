@@ -150,7 +150,7 @@ final class Studio {
     }
 
     func sample() {
-        round = Round(title: "A day by the sea", frames: Frame.samples.indices.map { index in Frame(id: "sample-\(index)", sample: index) })
+        round = Round(title: "Practice round", frames: Frame.samples.indices.map { index in Frame(id: "sample-\(index)", sample: index) })
     }
 
     func filters() {

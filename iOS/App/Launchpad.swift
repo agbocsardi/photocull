@@ -34,14 +34,14 @@ struct Launchpad: View {
                     .font(.subheadline)
             }
             if available.isEmpty {
-                Coast(title: "Time for\na pause.", dusk: true)
-                Text(remote ? "No undecided photos here. Revisit decisions whenever you like." :
-                     "No new photos in this selection. Change filters to revisit earlier picks or include favorites.")
+                Clearing(title: "All caught\nup.", dusk: true)
+                Text(remote ? "No undecided photos left." :
+                     "No new photos match these filters.")
                     .foregroundStyle(Color.dim)
             } else {
                 let count = min(size, available.count)
                 VStack(spacing: 14) {
-                    Coast(title: count == 1 ? "Just one\nphoto." : "Just \(count)\nphotos.") {
+                    Clearing(title: count == 1 ? "1 photo\nto sort." : "\(count) photos\nto sort.") {
                         studio.quick("Quick round", count: size)
                     }
                     HStack {
@@ -112,7 +112,7 @@ struct Launchpad: View {
                         Text("The server will archive \(keep) photos and move \(snapshot.photos.count - keep) to server trash. This removes the session from the inbox and can’t be undone here.")
                     }
                 }
-                Row(title: "Revisit decisions", tip: "Browse the whole session in short rounds", icon: "rectangle.stack") {
+                Row(title: "All photos", tip: "Browse already-decided photos", icon: "rectangle.stack") {
                     studio.filters()
                     studio.recipe.mark = nil
                 }

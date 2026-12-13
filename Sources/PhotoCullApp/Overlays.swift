@@ -10,7 +10,6 @@ struct SheetShell<Content: View, Buttons: View>: View {
     var subtitle: String?
     var width: CGFloat = 560
     var showAperture = false
-    @State private var revealed = false
     @ViewBuilder var content: () -> Content
     @ViewBuilder var buttons: () -> Buttons
 
@@ -26,19 +25,16 @@ struct SheetShell<Content: View, Buttons: View>: View {
                         .foregroundStyle(Palette.secondary)
                 }
             }
-            .padding(.trailing, showAperture ? 216 : 0)
+            .padding(.trailing, showAperture ? 56 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .trailing) {
-                if showAperture { PicnickAperture(revealed: $revealed) }
+                if showAperture { PicnickAperture() }
             }
             .padding(.horizontal, 20)
             .padding(.top, 18)
             .padding(.bottom, 12)
 
             Divider().overlay(Palette.separator)
-                .background(alignment: .topTrailing) {
-                    if showAperture { PicnickPerch(revealed: revealed).padding(.trailing, 60) }
-                }
 
             ScrollView {
                 content()
