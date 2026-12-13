@@ -253,12 +253,6 @@ struct StatusBar: View {
             }
             Spacer(minLength: Metric.elementGap)
             inbox.layoutPriority(-1)
-            if let date = app.activeDate,
-               let row = app.sessions.first(where: { $0.date == date }),
-               row.total > 0 {
-                EdelweissBloom(progress: row.progress, size: 22)
-                    .frame(width: 22, height: 22, alignment: .bottom)
-            }
         }
         .padding(.horizontal, Metric.paneInset)
         .frame(height: Metric.statusHeight)

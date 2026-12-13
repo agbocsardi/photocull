@@ -45,6 +45,9 @@ struct ReviewBar: View {
                 }
                 .frame(width: 86)
                 .help("\(row.keep) kept, \(row.reject) rejected, \(row.undecided) undecided")
+                if row.total > 0 {
+                    EdelweissBloom(progress: row.progress, size: 34)
+                }
             }
             remaining
         }

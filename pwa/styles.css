@@ -870,14 +870,17 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 
 .controls-wrap { position: relative; }
 
-/* Five-stage Carpathian edelweiss in the corner of the review chrome, growing with session progress. */
+/* Five-stage Carpathian edelweiss in the top-right corner of the review chrome, clear of all buttons. */
 .session-bloom {
   position: absolute;
-  right: max(10px, env(safe-area-inset-right));
-  bottom: max(8px, env(safe-area-inset-bottom));
-  width: 34px;
-  height: 38px;
+  top: 4px;
+  right: max(12px, env(safe-area-inset-right));
+  width: 32px;
+  height: 36px;
   pointer-events: none;
+}
+@media (max-width: 360px) {
+  .controls-wrap:has(#btn-finalize:not([hidden])) .session-bloom { display: none; }
 }
 .session-bloom[hidden] { display: none; }
 .bloom-stage {
