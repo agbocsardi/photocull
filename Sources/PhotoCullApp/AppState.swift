@@ -130,6 +130,18 @@ final class AppState: ObservableObject {
     private(set) var sessionIDs: [String: String] = [:]
     /// Bumped per list refresh: a slower, older load never overwrites a newer one.
     private var libraryEpoch = 0
+    enum SessionListState {
+        case loading, ready, failed
+
+        var notice: String? {
+            switch self {
+            case .loading: return "Loading sessions…"
+            case .failed: return "Sessions unavailable"
+            case .ready: return nil
+            }
+        }
+    }
+    @Published private(set) var sessionListState: SessionListState = .loading
     /// Set by the app entry point: the Mac's one Immich uploader, kicked after a
     /// finalize committed its queue rows. Nil in the headless checks.
     var immichDidQueue: (() -> Void)?
@@ -378,7 +390,7 @@ final class AppState: ObservableObject {
         // `beginIngest` detects (and defaults `ingestSource`) when needed.
         reloadLibrary(openFirst: openInitialSession)
         startChangeStream()
-        if let clientFailure { fail(clientFailure) }
+        if let clientFailure { sessionListState = .failed; fail(clientFailure) }
     }
 
     /// Headless checks create and drop many AppStates: stop their tasks so a
@@ -581,13 +593,16 @@ final class AppState: ObservableObject {
         guard bulkOperation == nil, let client else { return }
         libraryEpoch &+= 1
         let epoch = libraryEpoch
+        if sessions.isEmpty || sessionListState == .failed { sessionListState = .loading }
         Task { [weak self] in
             do {
                 let list = try await client.sessions()
                 guard let self, self.libraryEpoch == epoch else { return }
+                self.sessionListState = .ready
                 self.applyLibrary(list, openFirst: openFirst)
             } catch {
                 guard let self, self.libraryEpoch == epoch else { return }
+                self.sessionListState = .failed
                 self.fail("Could not read the library: \(error.localizedDescription)")
             }
         }
