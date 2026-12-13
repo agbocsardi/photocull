@@ -10,12 +10,12 @@ import Glibc
 //
 // REAL is reachable only from the installed app bundle: the executable must
 // live inside an app bundle whose *canonical* (symlink-resolved) bundle path is
-// /Applications/PhotoCull.app or ~/Applications/PhotoCull.app, and the bundle
-// identifier must be local.photocull.swift. Everything else — `swift run`,
-// .build/debug/PhotoCull, .build/release/PhotoCull, dist/PhotoCull.app, an
-// app running from a mounted DMG, any other location — is DEV and uses the
-// throwaway library under ~/Library/Caches/PhotoCull-Dev, never the real
-// ~/Pictures/PhotoCull library or ~/.config/photocull config.
+// /Applications/Picnick.app or ~/Applications/Picnick.app (or the legacy
+// PhotoCull.app name), and the bundle identifier must be local.photocull.swift.
+// Everything else — `swift run`, .build/debug/PhotoCull, .build/release/PhotoCull,
+// dist/Picnick.app, an app running from a mounted DMG, any other location — is
+// DEV and uses the throwaway library under ~/Library/Caches/PhotoCull-Dev, never
+// the real ~/Pictures/PhotoCull library or ~/.config/photocull config.
 //
 // Fixture mode (StartupConfiguration's disposable-fixture flow) takes
 // precedence over both and is decided before this gate is consulted.
@@ -47,11 +47,17 @@ public enum LibraryMode: Equatable, Sendable {
         return realBundlePaths().contains(resolved) ? .real : .dev
     }
 
-    /// Canonical (realpath) spellings of the two installed-bundle locations.
+    /// Canonical (realpath) spellings of the installed-bundle locations.
     static func realBundlePaths() -> [String] {
         let userApps = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Applications/PhotoCull.app").path
-        return ["/Applications/PhotoCull.app", userApps].compactMap(canonical)
+            .appendingPathComponent("Applications")
+        let candidates = [
+            "/Applications/Picnick.app",
+            userApps.appendingPathComponent("Picnick.app").path,
+            "/Applications/PhotoCull.app",
+            userApps.appendingPathComponent("PhotoCull.app").path,
+        ]
+        return candidates.compactMap(canonical)
     }
 
     /// Whether `path` (absolute or `~`-relative, existing or not) is contained

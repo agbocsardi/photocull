@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build PhotoCull.app — a real macOS app bundle assembled from the SwiftPM product.
+# Build Picnick.app — a real macOS app bundle assembled from the SwiftPM product.
 # Usage: scripts/build-app.sh [debug|release]
 # Optional env: UNIVERSAL=1 builds arm64+x86_64 (needs Xcode); VERSION=1.2.3 stamps Info.plist.
 set -euo pipefail
@@ -28,7 +28,7 @@ for ARCH in "${ARCHS[@]}"; do
   BINS+=("$(swift build "${FLAGS[@]}" --show-bin-path)/PhotoCull")
 done
 
-APP="$ROOT/dist/PhotoCull.app"
+APP="$ROOT/dist/Picnick.app"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

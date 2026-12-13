@@ -14,10 +14,11 @@ AI agents develop this app on the owner's machine. The owner's real photo librar
 - Dev builds are automatically sandboxed to the dev library at
   `~/Library/Caches/PhotoCull-Dev/` (see `Sources/PhotoCullCore/LibraryMode.swift`
   and the README "Install" section): `swift run`, `.build/*/PhotoCull`,
-  `dist/PhotoCull.app` and DMG-attached copies all resolve to DEV mode and cannot
+  `dist/Picnick.app` and DMG-attached copies all resolve to DEV mode and cannot
   touch the real library or config. The only REAL-mode executable is
-  `/Applications/PhotoCull.app` (or `~/Applications/PhotoCull.app`) with bundle id
-  `local.photocull.swift` — and launching that is the owner's job, not an agent's.
+  `/Applications/Picnick.app` (or `~/Applications/Picnick.app`, plus legacy
+  `PhotoCull.app`) with bundle id `local.photocull.swift` — and launching that
+  is the owner's job, not an agent's.
 - Setting `HOME` provides NO isolation: `NSHomeDirectory()` ignores it. The mode
   gate is the only isolation. After changing startup/config code, verify with
   `find ~/Pictures/PhotoCull ~/.config/photocull -newer <marker>` (marker created
