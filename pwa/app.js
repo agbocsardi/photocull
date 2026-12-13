@@ -441,10 +441,10 @@ function showPairing({ revoked = false } = {}) {
   state.view = 'pair';
   stopPoll();
   setView('pair');
-  el.pairTitle.textContent = revoked ? 'Pairing expired' : 'Open the pairing link';
+  el.pairTitle.textContent = revoked ? 'Pairing expired' : 'Pair with your Mac';
   el.pairBody.textContent = revoked
     ? 'This device is no longer paired. Open the pairing link from PhotoCull on your Mac again.'
-    : 'On your Mac, turn on “Cull from phone” in PhotoCull and open the link it shows (or scan its QR code) on this device.';
+    : 'In PhotoCull on your Mac, turn on “Cull from phone”. Scan the QR code or paste the link below.';
 }
 
 function setView(name) {

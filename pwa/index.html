@@ -23,17 +23,16 @@
 <section id="view-pair" class="view pair" hidden>
   <div class="pair-card">
     <img class="pair-icon" src="./icons/icon-192.png" alt="" width="64" height="64">
-    <h1 id="pair-title">Open the pairing link</h1>
+    <h1 id="pair-title">Pair with your Mac</h1>
     <p id="pair-body">
-      On your Mac, turn on <strong>Cull from phone</strong> in PhotoCull and open the link
-      it shows (or scan its QR code) on this device.
+      In PhotoCull on your Mac, turn on <strong>Cull from phone</strong>. Scan the QR code or paste the link below.
     </p>
     <form id="pair-form" class="pair-form" autocomplete="off">
-      <input id="pair-input" type="password" placeholder="Or paste the token or pairing link"
+      <input id="pair-input" type="password" placeholder="Paste a link or token"
              autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Token or pairing link">
-      <button id="pair-submit" class="mini-btn" type="submit">Pair</button>
+      <button id="pair-submit" class="mini-btn" type="submit">Pair this device</button>
     </form>
-    <p id="pair-error" class="pair-error" hidden></p>
+    <p id="pair-error" role="alert" class="pair-error" hidden></p>
   </div>
 </section>
 

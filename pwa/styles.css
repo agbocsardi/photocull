@@ -1,4 +1,4 @@
-/* PhotoCull remote — mobile-first dark UI.
+/* PhotoCull remote — adaptive library, dark review canvas.
    Ink palette and accents mirror the Mac app icon (icon/NOTES.md):
    ink #2B322E → #191F1C, blades teal → green, amber for crop. */
 
@@ -749,20 +749,65 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
   .frame.animate, .session, .btn { transition: none; }
 }
 
-/* Warm the library and invitation only. Review and crop stay neutral. */
-.pair, .sessions {
+/* The review canvas has its own fixed colors. Follow appearance outside it. */
+.pair, .sessions, body:has(.pair:not([hidden]), .sessions:not([hidden])) .status-backdrop {
+  color-scheme: dark;
   --ink-0: #1d2924;
   --ink-1: #293831;
+  --ink-2: #34473b;
+  --ink-3: #405449;
   --text: #faf6e9;
   --text-2: #bdc7b5;
-  --text-3: #a9b8a5;
+  --text-3: #adbea9;
   --accent: #b3cd98;
+  --on-accent: #1d2924;
+  --line: #4e6256;
+  --line-strong: #718678;
+  --radius: 16px;
+  --radius-sm: 12px;
   background: var(--ink-0);
   color: var(--text);
 }
+@media (prefers-color-scheme: light) {
+  .pair, .sessions, body:has(.pair:not([hidden]), .sessions:not([hidden])) .status-backdrop {
+    color-scheme: light;
+    --ink-0: #faf6e9;
+    --ink-1: #fffaeb;
+    --ink-2: #f0eddd;
+    --ink-3: #e3e5d4;
+    --text: #243529;
+    --text-2: #34473b;
+    --text-3: #646a58;
+    --accent: #48683d;
+    --on-accent: #fffaeb;
+    --line: #bfc1a9;
+    --line-strong: #858e76;
+    --keep: #48683d;
+    --reject: #a23829;
+    --amber: #904729;
+  }
+}
+.sessions .bar { background: var(--line); }
+.sessions :is(.head-line.sub, .s-counts, .s-meta) { flex-wrap: wrap; }
 .pair-card h1, .sessions .page-head h1 {
   font: 500 1.5rem/1.2 Georgia, serif;
   letter-spacing: -.035em;
 }
-.pair-card h1 { font-size: 1.8rem; }
 .pair { overflow-y: auto; justify-content: safe center; }
+.pair-card { width: 100%; max-width: 24rem; }
+.pair-card h1 { font-size: 1.8rem; }
+.pair-form { flex-direction: column; gap: 12px; }
+.pair-form input { flex: none; padding: 0 16px; }
+.pair-form input::placeholder { color: var(--text-3); opacity: 1; }
+.pair-form input, .pair-form button, #list-error-retry { min-height: 48px; }
+.pair-form button, #list-error-retry {
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 1rem;
+  font-weight: 600;
+}
+.pair-form button:disabled { opacity: .6; cursor: progress; }
+.pair-form button:active, #list-error-retry:active { opacity: .8; }
+:is(.pair, .sessions) :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
