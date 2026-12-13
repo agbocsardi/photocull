@@ -548,7 +548,13 @@ async function loadSessions({ silent = false } = {}) {
   refreshParked();
   const token = state.token;
   const authGen = state.authGen;
-  if (!silent) el.listError.hidden = true;
+  if (!silent) {
+    el.listError.hidden = true;
+    if (!state.sessions.length) {
+      el.sessionEmpty.textContent = 'Loading sessions…';
+      el.sessionEmpty.hidden = false;
+    }
+  }
   try {
     const sessions = await state.api.sessions();
     if (authGen !== state.authGen) return;
@@ -649,7 +655,7 @@ function renderSessions() {
   }
 
   el.sessionList.append(rows);
-  el.sessionEmpty.hidden = shown.length > 0;
+  el.sessionEmpty.hidden = !el.listError.hidden || shown.length > 0;
   el.sessionEmpty.textContent = state.sessions.length
     ? `No ${el.sessionFilter.selectedOptions[0].textContent.toLowerCase()} sessions.`
     : 'No sessions in the inbox yet.';
