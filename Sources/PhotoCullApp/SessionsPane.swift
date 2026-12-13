@@ -90,14 +90,24 @@ private struct NoSessionsState: View {
 
     var body: some View {
         VStack(spacing: Metric.elementGap + 2) {
-            Image(systemName: "leaf.fill")
-                .font(Typo.iconLarge)
-                .foregroundStyle(Palette.moss)
-                .accessibilityHidden(true)
-            Text(app.sessionListState == .failed ? "Check your library connection." : "Sessions appear here by capture date.")
-                .font(Typo.callout)
-                .foregroundStyle(Palette.secondary)
-                .multilineTextAlignment(.center)
+            if app.sessionListState == .loading {
+                ProgressView("Loading sessions…")
+                    .controlSize(.small)
+            } else {
+                let failed = app.sessionListState == .failed
+                Image(systemName: failed ? "exclamationmark.triangle" : "leaf.fill")
+                    .font(Typo.iconLarge)
+                    .foregroundStyle(failed ? Palette.warning : Palette.moss)
+                    .accessibilityHidden(true)
+                Text(failed ? "Sessions unavailable" : "Sessions appear here by capture date.")
+                    .font(Typo.callout)
+                    .foregroundStyle(Palette.secondary)
+                    .multilineTextAlignment(.center)
+                if failed && app.client != nil {
+                    Button("Try again") { app.reloadLibrary() }
+                        .tint(Palette.moss)
+                }
+            }
             SettingsLink { Label("Settings…", systemImage: "gearshape") }
             Text(inboxPath)
                 .font(Typo.mono)
@@ -123,16 +133,14 @@ private struct FilteredSessionsState: View {
         VStack(spacing: Metric.elementGap + 2) {
             Image(systemName: "line.3.horizontal.decrease.circle")
                 .font(Typo.iconLarge)
-                .foregroundStyle(Palette.quaternary)
-            Text("No Sessions Match")
+                .foregroundStyle(Palette.moss)
+                .accessibilityHidden(true)
+            Text("No sessions match “\(filterLabel)”.")
                 .font(Typo.title3)
-                .foregroundStyle(Palette.secondary)
-            Text("The \(filterLabel) filter hides every session right now.")
-                .font(Typo.callout)
-                .foregroundStyle(Palette.tertiary)
+                .foregroundStyle(Palette.label)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
-            Button("Show All") { app.selectFilter(.all) }
+            Button("Show all sessions") { app.selectFilter(.all) }
                 .buttonStyle(ToolbarButtonStyle())
                 .help("Clear the session filter (Tab cycles it when Sessions is focused)")
                 .padding(.top, 2)

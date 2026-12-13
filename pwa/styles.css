@@ -285,6 +285,7 @@ button {
 }
 .notice.subtle { border: 0; background: none; color: var(--text-3); }
 .notice p { margin: 0 0 12px; }
+#session-empty { max-width: 32rem; margin: 2rem auto; line-height: 1.5; }
 .cull-head { min-width: 0; }
 .cull-notice {
   margin: 0;
@@ -799,8 +800,8 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
 .pair-form { flex-direction: column; gap: 12px; }
 .pair-form input { flex: none; padding: 0 16px; }
 .pair-form input::placeholder { color: var(--text-3); opacity: 1; }
-.pair-form input, .pair-form button, #list-error-retry { min-height: 48px; }
-.pair-form button, #list-error-retry {
+.pair-form input, .pair-form button, :is(#list-error-retry, #session-show-all) { min-height: 48px; }
+.pair-form button, :is(#list-error-retry, #session-show-all) {
   border: none;
   border-radius: 999px;
   background: var(--accent);
@@ -809,5 +810,5 @@ select.mini-btn { padding: 0 10px; appearance: auto; }
   font-weight: 600;
 }
 .pair-form button:disabled { opacity: .6; cursor: progress; }
-.pair-form button:active, #list-error-retry:active { opacity: .8; }
+.pair-form button:active, :is(#list-error-retry, #session-show-all):active { opacity: .8; }
 :is(.pair, .sessions) :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

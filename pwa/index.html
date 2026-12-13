@@ -79,7 +79,10 @@
       <button id="list-immich-retry" class="mini-btn" type="button">Retry</button>
     </div>
     <div id="session-list" class="session-list"></div>
-    <p id="session-empty" role="status" class="notice subtle" hidden>No sessions in the inbox yet.</p>
+    <div id="session-empty" class="notice subtle" hidden>
+      <p id="session-empty-message" role="status"></p>
+      <button id="session-show-all" class="mini-btn" type="button" hidden>Show all sessions</button>
+    </div>
     <!-- Out of the way at the end of the list, not a pinned footer. -->
     <div class="list-foot">
       <button id="unpair" class="mini-btn danger" type="button">Unpair this device</button>

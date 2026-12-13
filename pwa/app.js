@@ -148,7 +148,7 @@ function cacheElements() {
     'view-pair', 'view-sessions', 'view-cull',
     'pair-title', 'pair-body', 'pair-form', 'pair-input', 'pair-submit', 'pair-error',
     'host-name', 'list-sync', 'refresh', 'session-sort', 'session-filter', 'session-scroll', 'session-list',
-    'session-empty', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
+    'session-empty', 'session-empty-message', 'session-show-all', 'list-error', 'list-error-text', 'list-error-retry', 'unpair',
     'list-parked', 'list-parked-text', 'list-parked-discard',
     'list-immich', 'list-immich-text', 'list-immich-retry',
     'back', 'cull-date', 'cull-pos', 'cull-stem', 'cull-raw', 'cull-badge', 'sync-pill',
@@ -214,6 +214,11 @@ function wireEvents() {
       renderSessions();
     });
   }
+  el.sessionShowAll.addEventListener('click', () => {
+    el.sessionFilter.value = 'all';
+    el.sessionFilter.dispatchEvent(new Event('change'));
+    el.sessionFilter.focus();
+  });
   el.refresh.addEventListener('click', () => {
     loadSessions();
     loadHealth(); // the Immich queue line too
@@ -551,7 +556,8 @@ async function loadSessions({ silent = false } = {}) {
   if (!silent) {
     el.listError.hidden = true;
     if (!state.sessions.length) {
-      el.sessionEmpty.textContent = 'Loading sessions…';
+      el.sessionShowAll.hidden = true;
+      el.sessionEmptyMessage.textContent = 'Loading sessions…';
       el.sessionEmpty.hidden = false;
     }
   }
@@ -656,9 +662,10 @@ function renderSessions() {
 
   el.sessionList.append(rows);
   el.sessionEmpty.hidden = !el.listError.hidden || shown.length > 0;
-  el.sessionEmpty.textContent = state.sessions.length
+  el.sessionShowAll.hidden = !state.sessions.length || el.sessionEmpty.hidden;
+  el.sessionEmptyMessage.textContent = state.sessions.length
     ? `No ${el.sessionFilter.selectedOptions[0].textContent.toLowerCase()} sessions.`
-    : 'No sessions in the inbox yet.';
+    : 'No sessions yet. Add photos to the inbox on your Mac, then tap Refresh.';
 }
 
 function countSpan(kind, value) {
